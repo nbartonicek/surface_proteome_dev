@@ -1,0 +1,289 @@
+---
+title: "Run report: LK-1"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  proj: "/Volumes/bioinf_scratch/users/nbartonicek/projects/amgen"
+  run: "260522_VH01624_461_222JLJVNX"
+---
+
+<!--
+# ------------------------------------------------------------------
+# Run report: LK-1 - step 02 of 02
+#
+# Renders the lab archive report from the outputs of step 01.
+# Render with ./render_report.sh.
+# ------------------------------------------------------------------
+-->
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE, fig.width = 9)
+
+suppressPackageStartupMessages({
+  library(dplyr); library(tidyr); library(readr); library(stringr)
+  library(purrr); library(knitr); library(ggplot2); library(scales)
+})
+theme_set(theme_bw(base_size = 12))
+options(scipen = 999)
+
+HAS_PDFTOOLS <- requireNamespace("pdftools", quietly = TRUE)
+
+embed_pdf_figure <- function(pdf_path, dpi = 120, page = 1, width_pct = 100) {
+  if (is.na(pdf_path) || !file.exists(pdf_path)) return(invisible(NULL))
+  if (!HAS_PDFTOOLS) return(invisible(NULL))
+  png_path <- tempfile(fileext = ".png")
+  ok <- tryCatch({
+    pdftools::pdf_convert(pdf_path, format = "png", pages = page, dpi = dpi,
+                          filenames = png_path, verbose = FALSE); TRUE
+  }, error = function(e) {
+    cat(sprintf("\n_(could not rasterise `%s`: %s)_\n\n",
+                basename(pdf_path), conditionMessage(e)))
+    FALSE
+  })
+  if (ok) cat(sprintf('\n<img src="%s" style="width:%d%%"/>\n\n', png_path, width_pct))
+}
+
+show_fig <- function(path, note = NULL, width_pct = 100, dpi = 120) {
+  if (is.null(path) || is.na(path) || !file.exists(path)) return(invisible(NULL))
+  cat(sprintf("\n**`%s`**\n\n", basename(path)))
+  if (!is.null(note)) cat(note, "\n\n")
+  embed_pdf_figure(path, dpi = dpi, width_pct = width_pct)
+}
+
+read_if <- function(path, ...) {
+  if (is.null(path) || is.na(path) || !file.exists(path)) return(NULL)
+  out <- try(suppressMessages(readr::read_delim(path, show_col_types = FALSE, ...)), silent = TRUE)
+  if (inherits(out, "try-error")) NULL else out
+}
+
+# Pandoc reads $...$ as inline math, so a path like ${run}/08_annotate turns the
+# underscore into a subscript. Wrap such cells in backticks so pandoc leaves
+# them alone.
+as_code <- function(x) {
+  x <- as.character(x)
+  ifelse(is.na(x) | x == "", x, paste0("`", x, "`"))
+}
+needs_code <- function(x) any(grepl("[$_]", as.character(x)[!is.na(x)]))
+
+show_table <- function(df, caption = NULL, n = Inf, code = NULL) {
+  if (is.null(df) || nrow(df) == 0) return(invisible(NULL))
+  if (is.finite(n)) df <- head(df, n)
+  df <- as.data.frame(df)
+  for (nm in names(df)) {
+    if (nm %in% code || (is.null(code) && needs_code(df[[nm]]))) df[[nm]] <- as_code(df[[nm]])
+  }
+  cat("\n"); print(kable(df, caption = caption)); cat("\n\n")
+}
+
+proj      <- params$proj
+run       <- params$run
+bench_dir <- file.path(proj, "results", "benchmarking", "run_report_LK1")
+res_nf    <- file.path(proj, "results_nf", run)
+
+all_pdfs <- function(root) {
+  if (!dir.exists(root)) return(character(0))
+  f <- list.files(root, pattern = "\\.pdf$", recursive = TRUE, full.names = TRUE)
+  f[!grepl("(^|/)\\._", f)]
+}
+
+FIGS <- all_pdfs(bench_dir)
+FIGS <- FIGS[file.exists(FIGS) & file.info(FIGS)$size > 0]
+analysis_finished <- if (length(FIGS)) max(as.Date(file.info(FIGS)$mtime)) else NA
+
+t_funnel  <- read_if(file.path(bench_dir, "01_cell_funnel.csv"))
+t_lost    <- read_if(file.path(bench_dir, "02_cells_lost_by_step.csv"))
+t_ovl     <- read_if(file.path(bench_dir, "03_cell_caller_overlap.csv"))
+t_lineage <- read_if(file.path(bench_dir, "04_cells_lost_by_lineage.csv"))
+t_calls   <- read_if(file.path(bench_dir, "05_malignant_fraction_by_caller.csv"))
+t_numbat  <- read_if(file.path(bench_dir, "06_numbat_summary.csv"))
+t_copykat <- read_if(file.path(bench_dir, "07_copykat_summary.csv"))
+t_sig     <- read_if(file.path(bench_dir, "08_numbat_signal_strength.csv"))
+t_conf    <- read_if(file.path(bench_dir, "09_numbat_confidence.csv"))
+t_comp    <- read_if(file.path(bench_dir, "11_celltype_composition.csv"))
+
+n_final <- if (!is.null(t_funnel)) {
+  v <- t_funnel$n_cells[t_funnel$step == "Annotated & mapping QC pass"]
+  if (length(v)) scales::comma(v[1]) else "n/a"
+} else "n/a"
+```
+
+**Run:** `` `r run` `` - LK1-GEX, four donors pooled in one GEM well: MOLM13,
+HBDN206-MN-pCT, HBDN392-MDS, HBDN501-KMT2A.
+
+**Analysis finished:** `r if (is.na(analysis_finished)) "n/a" else format(analysis_finished)` -
+the most recent of the `r length(FIGS)` figures shown below.
+
+**Report generated:** `r Sys.Date()` by `02.lk1_run_report.Rmd`, from the outputs of step 01
+in this folder.
+
+This is a result, not a benchmark. Reports 01-09 asked how each step should be done; this one
+says what the answer was for LK1. Everything here comes from the Nextflow pipeline's published
+output for the re-sequenced run, end to end from FASTQ to an annotated object with CNV calls.
+
+For full report, download `lk1_run_report.html` in the attachment and open in a browser.
+
+Code used - attached and in the github repository:
+<https://github.com/nbartonicek/surface_proteome_dev/tree/main/lab_archives/10.Run_report-LK-1>
+
+# Aim
+
+Report the finished LK1 run:
+
+- how many cells survived, and where the rest went
+- what cell types are present, per donor
+- what fraction of each donor is malignant, and how well supported that call is
+
+# Conclusions
+
+- **the run produced `r n_final` annotated, QC-passing cells** across four donors, from 23,569
+  Cell Ranger cells. The pipeline completed every stage
+- **both CNV callers completed for all four donors**, which the standalone scripts did not -
+  Numbat failed for two of them there. The two callers agree on the ordering of donors and
+  broadly on magnitude, with Numbat consistently the more liberal of the two
+- **MOLM13 is 100% malignant by Numbat and 89.3% by CopyKAT**, which is the expected answer
+  for an AML cell line and is the closest thing this run has to a positive control. CopyKAT's
+  11% shortfall is the better measure of its false-negative rate here
+- **HBDN206-MN-pCT is 92.5% malignant by Numbat and 87.0% by CopyKAT**, on strong evidence -
+  10 CNV segments, median segment LLR 44, and 0.1% of cells ambiguous. Its name carries no AML
+  designation, but the data does not look like a normal donor
+- **HBDN392-MDS's 65.6% should not be quoted without its caveat.** Numbat called only 3
+  segments for it, and **81.5% of its cells have an ambiguous `p_cnv`** - against 0-2.8% for
+  the other three donors. Only 19% of its tumour calls are high confidence. The percentage is
+  real but the evidence behind it is thin
+- **demultiplexing is the largest single loss**, 1,199 cells, but LK1 is mild compared with
+  LK2 - the four donors separate cleanly
+- **the two cell callers agree well here**: 91.9% Jaccard, against 74.5% in LK2. CellBender
+  calls 1,177 barcodes emptyDrops does not, and emptyDrops 841 that CellBender does not
+
+# 1. Cells
+
+```{r funnel, results='asis'}
+show_table(t_funnel %>% dplyr::select(sample, step, n_cells), "Cells at each stage")
+show_fig(file.path(bench_dir, "01_cell_funnel.pdf"))
+show_table(t_lost %>% dplyr::select(sample, step, n_cells_lost), "Cells lost at each transition")
+```
+
+EmptyDrops and CellBender both run on the same Cell Ranger output, so the funnel rises between
+them rather than falling - they are alternative cell calls, not sequential filters. CellBender's
+barcodes are what the pipeline carries forward; emptyDrops' barcodes define the background
+droplets DSB needs.
+
+```{r ovl, results='asis'}
+show_table(t_ovl, "Cell caller overlap")
+```
+
+At 91.9% Jaccard the two callers substantially agree on LK1. That is worth noting because the
+same comparison in LK2 is 74.5% - the disagreement between callers is a property of the sample,
+not a constant.
+
+```{r lineage, results='asis'}
+show_fig(file.path(bench_dir, "02_cells_lost_by_lineage.pdf"),
+  paste("Which lineages the losses come from. Losses are not spread evenly - what a stage",
+        "removes says something about what it is removing."))
+show_table(t_lineage %>% dplyr::select(step, lineage, n_cells_lost),
+           "Cells lost by lineage")
+```
+
+# 2. Cell types
+
+```{r comp, results='asis'}
+show_fig(file.path(bench_dir, "06_celltype_composition.pdf"))
+show_table(t_comp, "Composition per donor", n = 40)
+```
+
+# 3. How much of each donor is malignant
+
+```{r calls, results='asis'}
+show_table(t_calls, "Malignant fraction, both callers")
+show_fig(file.path(bench_dir, "03_malignant_fraction_by_caller.pdf"))
+```
+
+```{r caller-detail, results='asis'}
+show_table(t_numbat, "Numbat, per donor")
+show_table(t_copykat, "CopyKAT, per donor")
+```
+
+MOLM13 is the control. It is an AML cell line, so every cell should be malignant, and Numbat
+says every cell is. CopyKAT finds 89.3%, so roughly one cell in nine is called diploid when it
+cannot be - that is a direct read on CopyKAT's false-negative rate on this data, and it is the
+reason the two callers' numbers should not be averaged.
+
+Numbat is higher than CopyKAT for every donor, by 3 to 11 points. That matches report 08's
+finding on the pilot, where Numbat called malignant and CopyKAT called normal far more often
+than the reverse.
+
+# 4. How much to trust those numbers
+
+The percentages above are only as good as the CNV evidence underneath them, and that evidence
+is not equal across donors.
+
+```{r sig, results='asis'}
+show_table(t_sig, "Numbat signal strength, per donor")
+show_fig(file.path(bench_dir, "04_numbat_signal_strength.pdf"))
+show_table(t_conf, "Confidence of the calls that were made")
+show_fig(file.path(bench_dir, "05_numbat_confidence.pdf"))
+```
+
+Three donors are on firm ground. HBDN206-MN-pCT has 10 CNV segments at a median LLR of 44 with
+0.1% ambiguous cells; MOLM13 has 11 segments and 0% ambiguous; HBDN501-KMT2A has 6 segments and
+2.8%. All three call over 97% of their tumour cells at high confidence.
+
+**HBDN392-MDS is the exception and the number to be careful with.** Numbat found only 3
+segments in it, and 81.5% of its cells come back with an ambiguous `p_cnv` - two orders of
+magnitude more than any other donor. Only 19% of its tumour calls are high confidence, and its
+normal compartment sits at a median `p_cnv` of 0.283 rather than 0. So its 65.6% malignant
+fraction is the weakest claim in this run. MDS with a quiet karyotype would look exactly like
+this, and so would a failed CNV inference; this run does not distinguish them.
+
+# 5. What was run
+
+```{r steps, results='asis'}
+steps <- tibble::tribble(
+  ~Step, ~Script, ~What,
+  "01", "01.assemble_lk1_run_summary.R",
+  "Gathers the pipeline's per-run summary tables for 260522 and draws the run-level figures.",
+  "02", "02.lk1_run_report.Rmd",
+  "This report."
+)
+show_table(steps, code = "Script")
+```
+
+There are no analysis scripts to collate here. The Nextflow pipeline produced everything -
+see report 09 for what it is and how it is configured. Step 01 reads its published output.
+
+# 6. Data locations
+
+```{r locations, results='asis'}
+locs <- tibble::tribble(
+  ~What, ~Where,
+  "Pipeline output, all stages", sprintf("results_nf/%s/", run),
+  "Final annotated object", sprintf("results_nf/%s/11_final/LK1-GEX/", run),
+  "Pipeline's own QC report", sprintf("results_nf/%s/QC_report_%s.html", run, run),
+  "Per-run summary tables", sprintf("results_nf/%s/%s_*.csv", run, run),
+  "Tables and figures for this report", "results/benchmarking/run_report_LK1"
+)
+show_table(locs, code = "Where")
+```
+
+# 7. Caveats
+
+- **this run is `260522` only.** That is the re-sequenced LK1 library. The `260423` pilot is a
+  shallower sequencing of the same library and is not included here - reports 01, 07 and 08
+  used it for method benchmarking and its numbers should not be mixed with these. Nothing is
+  merged across the two: Cell Ranger was pointed at the re-sequencing FASTQs alone
+- the donor names here are the pipeline's - `HBDN206-MN-pCT`, `HBDN392-MDS`,
+  `HBDN501-KMT2A`. The standalone analyses use `HBDN206-MNpCT`, `HBDN392-AML-MDS`,
+  `HBDN501-AML-KMT2A` for the same people, so joins between the two output trees will not
+  match on donor
+- annotation here ran at `MAD_threshold = 4`, the pipeline's setting. The standalone reports
+  used 2.5. Report 07 measured what that costs; the QC-pass count above is at 4
+- CopyKAT's per-donor cell counts are larger than Numbat's for every donor, because the two
+  processes filter their input differently. The percentages are within-caller and comparable;
+  the absolute counts are not
+- everything here is the pipeline's own published summary, read as written. Nothing was
+  recomputed from the objects
