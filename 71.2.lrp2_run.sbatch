@@ -18,13 +18,11 @@
 #       git clone https://github.com/sheynkman-lab/LRP2.git && cd LRP2 && git checkout 9825c3f8e0
 #     (newer than release v2.0.0, which lacks the DIA test and a fix for
 #     transcripts that share a junction chain, as Bambu transcripts can)
+#   - 71.1.1 finished (FragPipe tools and GENCODE references)
 #   - 71.0 and 71.1 finished (not needed for MODE=test)
-#   - FragPipe academic licence accepted and a 6-digit token requested (see the
-#     LRP2 README). The token expires quickly, so request it just before
-#     submitting. It is only needed until the FragPipe tools are downloaded.
 #
 # Submit from amgen/scripts:
-#   sbatch --export=ALL,LRP2_DIR=/path/to/LRP2,MODE=test,FRAGPIPE_TOKEN=123456 71.2.lrp2_run.sbatch
+#   sbatch --export=ALL,LRP2_DIR=/path/to/LRP2,MODE=test 71.2.lrp2_run.sbatch
 #   sbatch --export=ALL,LRP2_DIR=/path/to/LRP2,MODE=HBDN206 71.2.lrp2_run.sbatch
 #   sbatch --export=ALL,LRP2_DIR=/path/to/LRP2,MODE=all 71.2.lrp2_run.sbatch
 # If a run stops, submit the same line again: it continues where it stopped.
@@ -48,13 +46,11 @@ LRP2_COMMIT="9825c3f8e0"
 HEAD_COMMIT="$(git -C "${LRP2_DIR}" rev-parse HEAD)"
 [[ "${HEAD_COMMIT}" == "${LRP2_COMMIT}"* ]] || { echo "LRP2 is at ${HEAD_COMMIT}, expected ${LRP2_COMMIT}" >&2; exit 1; }
 
-# The FragPipe tools are downloaded once into the LRP2 folder. Until they are
-# there, a token is required.
-TOKEN_ARGS=()
-if ! ls "${LRP2_DIR}"/fragpipe_tools/msfragger/MSFragger*.jar >/dev/null 2>&1; then
-  : "${FRAGPIPE_TOKEN:?FragPipe tools not downloaded yet: set FRAGPIPE_TOKEN}"
-  TOKEN_ARGS=(--fragpipe_token "${FRAGPIPE_TOKEN}")
-fi
+# The FragPipe tools must be in place, in versions that work with FragPipe 24.0,
+# so LRP2 skips its own download of the latest ones.
+for JAR in msfragger/MSFragger-4.4.1.jar diatracer/diaTracer-2.2.1.jar; do
+  [ -s "${LRP2_DIR}/fragpipe_tools/${JAR}" ] || { echo "${JAR} not set up: run 71.1.1 first" >&2; exit 1; }
+done
 
 # Input and output folders. HBDN206 and all share one work folder, so the
 # transcript steps are not repeated.
@@ -68,11 +64,13 @@ INPUT="${RESULTS}/input"
 case "${MODE}" in
   test)
     RUN_DIR="${RESULTS}/run_test"
+    RELEASE=50
     PROFILE="test_dia,singularity,slurm"
     RUN_ARGS=(--outdir "${RESULTS}/test")
     ;;
   HBDN206|all)
     RUN_DIR="${RESULTS}/run_default_filters"
+    RELEASE=44
     PROFILE="singularity,slurm"
     SHEET="${INPUT}/samplesheet_${MODE}.csv"
     for f in "${SHEET}" "${INPUT}/isoforms.lrp2.gtf.gz" "${INPUT}/counts.lrp2.tsv"; do
@@ -97,16 +95,50 @@ case "${MODE}" in
     ;;
 esac
 
+# Local GENCODE files (71.1.1). Check that LRP2 will really use them, rather
+# than download its own copies.
+REF_DIR="/scratch/users/nbartonicek/projects/amgen/annotation/gencode/v${RELEASE}"
+REF_CONFIG="${REF_DIR}/lrp2_references.config"
+[ -s "${REF_CONFIG}" ] || { echo "References not set up: run 71.1.1 first" >&2; exit 1; }
+SETTINGS="$(nextflow -c "${REF_CONFIG}" config "${LRP2_DIR}" -profile "${PROFILE}" -flat)"
+for want in "params.gtf = '${REF_DIR}/gencode.v${RELEASE}.annotation.gtf.gz'" \
+            "params.fasta = '${REF_DIR}/GRCh38.primary_assembly.genome.fa.gz'" \
+            "protein_fasta = '${REF_DIR}/gencode.v${RELEASE}.pc_translations.fa.gz'"; do
+  grep -qF "${want}" <<< "${SETTINGS}" || { echo "LRP2 did not pick up: ${want}" >&2; exit 1; }
+done
+
 # Record the versions used, then run. Nextflow keeps its log and work files in
 # the folder it is started from.
 mkdir -p "${RUN_DIR}"
 cd "${RUN_DIR}"
+# LRP2's test sample sheet uses paths relative to the folder it is started from.
+if [ "${MODE}" = "test" ]; then ln -sfn "${LRP2_DIR}/test_data" test_data; fi
+
+# Memory for the FragPipe search in our own runs. LRP2 asks for 500 GB, then
+# 1,000 GB on a retry. The long_partition limit is 1,024 GB over all of a
+# user's jobs, so 1,000 GB could never start next to this job (40 GB), and
+# 500 GB could not start next to a 512 GB weekly_nf job. LRP2 also switches off
+# retries for FragPipe, so switch one back on for when the job is killed for
+# using too much memory (exit code 137). LRP2's test sets its own, smaller limits.
+CONFIGS=(-c "${REF_CONFIG}")
+if [ "${MODE}" != "test" ]; then
+  cat > lrp2_memory.config <<'EOC'
+process {
+    withName: 'FRAGPIPE' {
+        memory        = { task.attempt == 1 ? 360.GB : 740.GB }
+        errorStrategy = { task.exitStatus == 137 ? 'retry' : 'finish' }
+        maxRetries    = 1
+    }
+}
+EOC
+  CONFIGS+=(-c "${RUN_DIR}/lrp2_memory.config")
+fi
+
 echo "LRP2 commit: ${HEAD_COMMIT}"
 nextflow -version
-nextflow run "${LRP2_DIR}" \
+nextflow "${CONFIGS[@]}" run "${LRP2_DIR}" \
   -profile "${PROFILE}" \
   -work-dir "${RUN_DIR}/work" \
   -resume \
   --hpc_queue rhel_long \
-  "${RUN_ARGS[@]}" \
-  ${TOKEN_ARGS[@]+"${TOKEN_ARGS[@]}"}
+  "${RUN_ARGS[@]}"
