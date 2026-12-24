@@ -1,0 +1,1809 @@
+---
+title: "Myeloid / DC lineage: AML vs normal in dendritic cells and CD16 monocytes"
+subtitle: "LK1-LK6, 19 donors (5 normals, 14 AML); report 50's analysis and report 51's isoform analysis, run on the 62.0 myeloid/DC groups with joint DSB CITE-seq"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  # Which report this is: the id is the figure prefix, the lineage is the
+  # 'report' value of script 62.0's group table.
+  report_id: "62.M"
+  lineage: "62.M  myeloid / DC"
+  lineage_name: "myeloid / DC"
+  # Script 62.0's cell type -> analysis group table (render 62.0 first).
+  groups_csv: "../results/lineage_groups/tables/lineage_groups_62.csv"
+  dsb_cache: "../results/DSB_normalisation/cache"
+  # Per-run slim Seurat objects with raw RNA counts (report 32), the source
+  # of the lineage embedding, as in script 44.
+  joint_cache: "../results/joint_umap/cache"
+  # The CITE_v2 object (53b): its CITE_DSB_joint assay is the adopted CITE
+  # normalisation (report 53). Read once, then cached for the lineage cells.
+  cite_object: "../results/joint_umap/cache/joint_LK1-6_harmony_CITE_v2.rds"
+  onco_dir: "../results/oncoprint"
+  iso_dir: "../results/isoforms"
+  iso_cache: "../results/isoform_qc/cache"
+  protein_db: "../proteome/protein_db"
+  ref_gtf: "../annotation/refdata-gex-GRCh38-2024-A/genes/genes.gtf.gz"
+  genome: "../annotation/refdata-gex-GRCh38-2024-A/fasta/genome.fa"
+  out_dir: "../results/lineage_62M"
+  # HBDN498-TP53 = B-ALL; AWEI486 = removed from cohort; MOLM13 = cell line;
+  # normal-CD34-01 = CD34-depleted, not whole marrow.
+  exclude_donors: !r c("HBDN498-TP53", "AWEI486", "MOLM13", "normal-CD34-01")
+  expected_normals: !r c("normal-01", "normal-02", "HBDN557", "HBDN619", "HBDN601")
+  # AML-donor cells with a numbat CNV clone are leukaemic by definition and
+  # are removed from the lineage before anything is computed. On in this
+  # report: monocytic and DC-like blasts carry the myeloid/DC labels.
+  drop_cnv_clone_cells: TRUE
+  # Embedding (script 44's settings): HVGs, PCs, Harmony on run, dims used
+  # for UMAP and neighbours, Louvain resolution.
+  n_hvg: 2000
+  n_pcs: 50
+  n_dims: 30
+  cluster_resolution: 0.8
+  rebuild: FALSE
+  # Section 4 (RNA markers of the analysis groups): FindAllMarkers settings
+  # (max_cells = cells per group used by the test, for speed), genes and
+  # cells shown in the heatmap and on UMAPs.
+  marker_logfc: 0.25
+  marker_min_pct: 0.1
+  marker_max_cells: 2000
+  n_top_markers: 10
+  heatmap_cells_per_group: 300
+  n_umap_markers: 3
+  rebuild_markers: FALSE
+  # Section 5 (pseudobulk DE, AML vs normal per analysis group): pseudobulk
+  # floor, cut-offs, and the genotype groups also compared on their own.
+  pb_min_cells: 10
+  fdr_cutoff: 0.05
+  logfc_cutoff: 1
+  genotype_contrasts: !r c("TP53", "FLT3", "KRAS/NRAS")
+  gsea_min_size: 15
+  gsea_max_size: 500
+  n_pathways_plot: 8
+  aml_gene_sets: "../annotation/aml_biology_gene_sets.csv"
+  aml_sets_min_size: 5
+  aucell_max_rank: 0.05
+  aucell_chunk: 2000
+  # Section 6 (CITE-seq, joint DSB): antibodies on the UMAPs and violins;
+  # donor x group medians need at least cite_min_cells cells (report 53).
+  cite_markers: !r c("CD11c", "CD1c", "CD123", "BDCA-2", "HLA-DR", "CD14", "CD16", "CD163", "CD64", "CX3CR1", "CD33", "biotin")
+  cite_min_cells: 20
+  # Biotin staining failed in these runs: their cells are left out of every
+  # biotin value, plot and test.
+  biotin_failed_runs: !r c("LK1", "LK2")
+  # Section 7 (novel isoforms, script 51 / 51.1 rules).
+  iso_drop_categories: !r c("UTR")
+  min_counts: 10
+  max_normal_pct: 1
+  min_fold: 5
+  pseudo_pct: 0.1
+  spat_min: 8
+  n_per_group: 5
+  sweep_normal_pct: !r c(0, 0.1, 0.5, 1, 2, 5)
+  sweep_min_pen: !r c(1, 5, 10, 20)
+  extra_follow_up: !r c()
+  usage_min_share: 0.03
+  # Section 8 (predicted protein, script 51.2 rules).
+  extra_isoforms: !r c()
+  min_orf_aa: 50
+  nmd_dist: 50
+  junction_flank: 25
+  n_ref_tx_plot: 4
+---
+
+```{r setup, include=FALSE}
+# Every figure is a PNG in the HTML plus a PDF in the shared figure folder,
+# prefixed with the report id.
+PDF_DIR <- "../results/figures/pdfs"
+dir.create(PDF_DIR, recursive = TRUE, showWarnings = FALSE)
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 7, dev = c("png", "pdf"), dpi = 150,
+                      fig.path = file.path(PDF_DIR, paste0(params$report_id, "_")))
+
+# Packages: Seurat/harmony for the embedding (script 44), ComplexHeatmap,
+# edgeR/limma, fgsea and AUCell for report 50's analysis, Matrix/data.table
+# for the isoform matrix (script 51), and the sequence packages for the
+# protein predictions (script 51.2).
+suppressPackageStartupMessages({
+  library(Seurat); library(SeuratObject); library(harmony); library(Matrix); library(data.table)
+  library(dplyr); library(tidyr); library(tibble); library(stringr); library(purrr)
+  library(ggplot2); library(scales); library(readxl); library(patchwork)
+  library(ComplexHeatmap); library(DT); library(ggrepel); library(edgeR); library(limma); library(fgsea)
+  library(GenomicRanges); library(Rsamtools); library(Biostrings); library(pwalign); library(jsonlite)
+})
+# Biostrings / GenomicRanges / data.table mask dplyr verbs; re-bind the ones
+# used here (as script 51.2).
+select <- dplyr::select; filter <- dplyr::filter; slice <- dplyr::slice; rename <- dplyr::rename
+first <- dplyr::first; desc <- dplyr::desc; between <- dplyr::between
+set.seed(1234)
+theme_set(theme_bw(base_size = 12))
+
+# Output folders: this report's own.
+OUT_DIR <- params$out_dir; CACHE_DIR <- file.path(OUT_DIR, "cache"); TAB_DIR <- file.path(OUT_DIR, "tables")
+UNI_DIR <- file.path(OUT_DIR, "uniprot")
+for (d in c(OUT_DIR, CACHE_DIR, TAB_DIR, UNI_DIR)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+# Shared bespoke cell type palette (Stromal = grey25) and lineage_of().
+source("lab_archives/7.Benchmarking-cell_type_annotation/00.celltype_palette.R")
+
+# Group colours carried over from scripts 40 and 50.
+run_cols  <- setNames(RColorBrewer::brewer.pal(6, "Dark2"), paste0("LK", 1:6))
+cat_cols  <- c(Cancer = "#E31A1C", Normal = "#2171B5")
+geno_cols <- c(Normal = "#2171B5", TP53 = "#B2182B", FLT3 = "#E08214", `KRAS/NRAS` = "#7B3294", Other = "grey50")
+numbat_cols <- c(`CNV clone assigned` = "#B2182B", `No CNV clone` = "grey75")
+copykat_cols <- c(aneuploid = "#B2182B", diploid = "#2166AC", not.defined = "grey75", `not run` = "grey90")
+
+# Draws points in random order so no group is systematically on top.
+shuffle_rows <- function(d) d[sample.int(nrow(d)), , drop = FALSE]
+
+# Genes removed from every gene list (script 50): bare Ensembl IDs and
+# ribosomal protein genes / pseudogenes; and the unannotated-gene regex used
+# for the pseudobulks (scripts 40-50).
+DROP_GENES <- "^ENSG|^RP[SL][0-9]+[AXYL]{0,2}[0-9]*(P[0-9]+)?$|^RP[SL]P[0-2]$|^RPSA[0-9]*$"
+UNANNOTATED <- "^(ENSG|AC[0-9]+[.]|AL[0-9]+[.]|AP[0-9]+[.]|LINC[0-9]|RP[0-9]+-|MIR[0-9]|SNOR[AD]|Z[0-9]{5}[.]|[A-Z]+[0-9]+[.][0-9]+$)"
+# Isotype controls (script 50): left out of every CITE-seq test.
+ISOTYPE <- "^((Mouse|Rat|Armenian)[-_].*Ig.*|IgG[-_]Fc)$"
+```
+
+```{r legends, include=FALSE}
+# Numbered legends for every figure and table (report 53's scheme). Each
+# entry is the one-line finding, then the method; numbers that depend on the
+# data are added at the chunk through `extra`. figcap() / tabcap() / dtcap()
+# number in order of appearance, figures and tables counted separately, and
+# stop if a key comes out of the order below. Keys in LOOP_KEYS are drawn
+# several times (one per loop pass) and get letters (5a, 5b, ...).
+FIG_ORDER <- c("umap-celltype", "umap-group", "umap-meta", "umap-tumour", "umap-cluster", "cluster-composition",
+               "donor-composition", "marker-heatmap", "marker-umaps", "pb-donors-cells-plot", "pb-de-dotplot",
+               "pb-volcano", "pb-heatmap-logfc", "pb-heatmap-expr", "gsea-heatmap", "gsea-aml-heatmap",
+               "panel-score-heatmap", "panel-score-donors", "aucell-umaps", "cite-umaps", "cite-violin",
+               "cite-marker-heatmap", "cite-de-volcano", "cite-de-heatmap", "iso-pen-scatter", "iso-sweep-plot",
+               "iso-donor-support", "iso-umaps", "iso-gene-vs-cond", "iso-usage", "prot-structure", "prot-plot")
+TAB_ORDER <- c("exclusions", "tumour-calls", "donor-table", "group-cells", "marker-summary", "marker-dt",
+               "pb-donors", "pb-de-summary", "pb-sig-dt", "pb-top-genes", "gsea-summary", "gsea-dt", "aml-sizes",
+               "aml-dt", "cite-coverage", "cite-markers-summary", "cite-markers-dt", "cite-de-summary", "cite-de-dt",
+               "iso-depth", "iso-sweep", "iso-pass", "iso-top-surface", "iso-top-any", "iso-context", "prot-candidates",
+               "prot-junctions", "prot-orfs", "prot-blocks", "prot-topology", "prot-verdict-count", "prot-verdict")
+LOOP_KEYS <- c("gsea-heatmap", "iso-sweep", "prot-structure")
+
+# Phrases shared by many legends.
+COH <- "19 retained donors (14 AML, 5 normal; HBDN498-TP53, AWEI486, MOLM13 and normal-CD34-01 excluded)"
+LIN <- sprintf("%s lineage cells (script 62.0's groups; cell types from BoneMarrowMap RNA projection)", params$lineage_name)
+CNV <- if (params$drop_cnv_clone_cells) "; AML-donor cells with a numbat CNV clone removed" else ""
+PB  <- sprintf("donor x analysis-group pseudobulks of raw RNA counts (>= %d cells; ribosomal protein genes and unannotated genes removed)", params$pb_min_cells)
+VOOM <- "limma-voom with sample quality weights, ~ group, one fit per contrast (normal donors of the same group vs AML donors of that group)"
+JDSB <- "joint DSB (one DSB over LK1-LK6, no pooled clipping; CITE_DSB_joint of the CITE_v2 object, report 53)"
+BIOT <- sprintf("biotin values from %s removed (staining failed)", paste(params$biotin_failed_runs, collapse = " and "))
+
+LEG <- list(
+  # ---- figures -------------------------------------------------------------
+  `umap-celltype` = c("Broad and fine cell types of the lineage on its own RNA UMAP.",
+    paste0("De-novo embedding of the ", LIN, CNV, ", ", COH, ": log-normalised RNA, ", params$n_hvg, " variable genes,",
+           " ", params$n_pcs, " PCs, Harmony on run, UMAP on ", params$n_dims, " Harmony dims (script 44's settings). Left:",
+           " BoneMarrowMap broad label in the project palette; right: fine label (`predicted_CellType`).")),
+  `umap-group` = c("The analysis groups on the lineage UMAP, one panel each.",
+    "Same embedding and cells. Analysis groups from script 62.0 (fine types pooled per population); panel titles carry the cell count; grey = all lineage cells."),
+  `umap-meta` = c("Sample type, genotype group and run on the lineage UMAP.",
+    "Same embedding and cells. Genotype group per donor with priority TP53 > FLT3 > KRAS/NRAS (oncoprint table, script 40); run = sequencing batch."),
+  `umap-tumour` = c("Tumour-cell calls on the lineage UMAP.",
+    paste0("Same embedding and cells. Numbat: CNV clone assigned vs none (per-cell call from report 36's metadata); copyKAT:",
+           " aneuploid / diploid / not defined. Both are weak in CNV-quiet AML (script 44)", CNV, ".")),
+  `umap-cluster` = c("Louvain clusters of the lineage embedding.",
+    sprintf("Same embedding and cells; clusters on the Harmony SNN graph at resolution %g, labelled at their median position (clusters >= 100 cells).", params$cluster_resolution)),
+  `cluster-composition` = c("What each cluster is made of.",
+    "Per cluster: % of its cells by analysis group, sample type, genotype group and run. Same cells as the UMAPs."),
+  `donor-composition` = c("How each donor's lineage cells split between the analysis groups.",
+    "One bar per donor (normals first, then by genotype group): % of the donor's lineage cells in each analysis group; number above = lineage cells. Same cells as the UMAPs."),
+  `marker-heatmap` = c("Top RNA markers of each analysis group.",
+    paste0("Seurat FindAllMarkers (Wilcoxon, positive only, log2FC >= ", params$marker_logfc, ", detected in >= ",
+           params$marker_min_pct * 100, "% of the group, at most ", params$marker_max_cells, " cells per group),",
+           " each group against all other lineage groups; top ", params$n_top_markers, " per group by log2FC among",
+           " adjusted p < 0.05, each gene once. Columns: up to ", params$heatmap_cells_per_group, " random cells per group;",
+           " log-normalised expression z-scored per gene, clipped at +/-2.5. Cell-level test: descriptive, not AML vs normal.")),
+  `marker-umaps` = c("The strongest markers of each group on the lineage UMAP.",
+    sprintf("Top %d heatmap genes per group; log-normalised expression, cells drawn in order of expression. Title colour = the group the gene marks.", params$n_umap_markers)),
+  `pb-donors-cells-plot` = c("Donors and cells behind each AML vs normal comparison.",
+    paste0("One bar per donor pseudobulk (cells, log scale), red = AML side, blue = normal side; faded = below ",
+           params$pb_min_cells, " cells (dashed line) and not used. One panel per analysis group, all AML donors.")),
+  `pb-de-dotplot` = c("Number of DE genes per contrast.",
+    paste0("y = genes at FDR < ", params$fdr_cutoff, " and |log2FC| >= ", params$logfc_cutoff, " (up + down); dot size = cells",
+           " in the used pseudobulks (both sides). ", PB, "; ", VOOM, ". Contrasts with < 2 usable donors on a side are not shown.")),
+  `pb-volcano` = c("AML vs normal DE per analysis group (all AML donors).",
+    paste0(PB, "; ", VOOM, ". Coloured: FDR < ", params$fdr_cutoff, " and |log2FC| >= ", params$logfc_cutoff,
+           "; the 12 strongest each way labelled. Positive log2FC = higher in AML.")),
+  `pb-heatmap-logfc` = c("Top DE genes and how they behave in every contrast, including the genotype groups.",
+    paste0("Top 10 up and 10 down genes (by FDR, significant) of each all-AML contrast, each gene once (lowest FDR).",
+           " Fill: log2FC in every contrast (white = not tested there), capped at +/-4; dot = significant in that contrast.",
+           " Genotype contrasts: AML donors of that genotype only vs the same normals.")),
+  `pb-heatmap-expr` = c("The same genes on the donor pseudobulks.",
+    "TMM-normalised logCPM of every used pseudobulk of the all-AML contrasts, z-scored per gene across the shown pseudobulks (capped at +/-2.5); columns split by group and side, labelled by donor; bar = cells."),
+  `gsea-heatmap` = c("Pathways (GSEA) per contrast.",
+    paste0("Pre-ranked fgsea on the limma moderated t of every tested gene, per contrast (gene-set size ", params$gsea_min_size,
+           "-", params$gsea_max_size, "). Rows: the ", params$n_pathways_plot, " strongest significant pathways up and down",
+           " in each all-AML contrast; NES in every contrast (grey = not tested), capped at +/-3; * = padj < ",
+           params$fdr_cutoff, ". Ribosomal protein genes are not ranked (setup).")),
+  `gsea-aml-heatmap` = c("All curated AML biology panels in every contrast (fgsea).",
+    sprintf("30 curated panels (annotation/aml_biology_gene_sets.csv, 6-10 representative genes each), tested when >= %d genes are ranked; NES capped at +/-3; * = padj < %g; grey = not tested. Rows grouped by panel category.", params$aml_sets_min_size, params$fdr_cutoff)),
+  `panel-score-heatmap` = c("AML biology panels: donor-level score test.",
+    paste0("Panel score per pseudobulk = mean over panel genes of z-scored logCPM across that contrast's pseudobulks;",
+           " limma ~ group on the scores, BH within contrast. Fill: mean AML minus mean normal score (z units), capped",
+           " at +/-1.5; * = FDR < ", params$fdr_cutoff, ".")),
+  `panel-score-donors` = c("Per-donor scores of the significant panels.",
+    "One point per donor pseudobulk (size = cells), red = AML, blue = normal; up to 12 panels significant in any contrast."),
+  `aucell-umaps` = c("Where each AML biology panel is active on the lineage UMAP (AUCell).",
+    sprintf("AUCell on raw counts of every lineage cell (genes detected in the lineage; hit = panel gene in the cell's top %g%% of genes); each panel on its own scale, capped at its 99th percentile. Descriptive, not a test.", params$aucell_max_rank * 100)),
+  `cite-umaps` = c("Lineage surface markers (joint DSB) on the lineage UMAP.",
+    paste0(JDSB, " for lineage cells with joint values; floored at 0 (background) and capped at the marker's 99th",
+           " percentile, each panel on its own scale; grey = no ADT values. ", BIOT, ".")),
+  `cite-violin` = c("The same markers per analysis group, AML vs normal cells.",
+    paste0(JDSB, ", uncapped; violins width-scaled, box = median and IQR; dashed line = 0. ", BIOT, ". Cell-level:",
+           " the donor-level test is further down.")),
+  `cite-marker-heatmap` = c("Top surface-protein markers of each analysis group.",
+    paste0("One-vs-rest Wilcoxon on ", JDSB, " (isotype controls left out; ", BIOT, "), positive markers with padj < 0.05",
+           " (BH within group) ranked by difference in mean DSB; top ", params$n_top_markers, " per group, each once. Same",
+           " sampled cells as the RNA marker heatmap; DSB z-scored per antibody, clipped at +/-2.5.")),
+  `cite-de-volcano` = c("Surface protein, AML vs normal per analysis group (donor-level).",
+    paste0("Per donor and group the median ", JDSB, " over >= ", params$cite_min_cells, " cells; limma ~ run + category",
+           " (report 53's rule: the run term stays in because joint DSB corrects only part of the run gain), BH within",
+           " group. x = difference in median DSB (AML - normal); black = FDR < ", params$fdr_cutoff, ", labelled with the",
+           " 5 lowest p values. Isotype controls left out; ", BIOT, ".")),
+  `cite-de-heatmap` = c("Surface-protein t statistics across the analysis groups.",
+    sprintf("Same fits. Columns: the 30 antibodies with the largest |t| in any group; fill = t (red = higher in AML); dot = FDR < %g.", params$fdr_cutoff)),
+  `iso-pen-scatter` = c("Penetrance of novel isoforms in AML cells against normal cells of the same group.",
+    paste0("Novel isoforms of known genes (Hiep's classification; novel genes and UTR-only removed) with >= ", params$min_counts,
+           " counts in the AML cells of a group. x = % of normal-donor cells of the same group with >= 1 count (+",
+           params$pseudo_pct, "), y = % of the group's AML cells; dotted line = ", params$min_fold, "-fold. Red = gene with",
+           " Bordeleau 2024 surfaceome SPAT > ", params$spat_min, ".")),
+  `iso-sweep-plot` = c("Surface candidates as the normal side is relaxed.",
+    sprintf("Novel surface-gene isoforms per group with penetrance >= the line's minimum and normal penetrance <= x in both the matched normal cells and all normal-donor cells. Dotted line: %d per group.", params$n_per_group)),
+  `iso-donor-support` = c("Per-donor penetrance of the surface candidates.",
+    "One point per donor (size = cells): AML donors' cells in the group (red) and normal donors' cells in the same group (blue)."),
+  `iso-umaps` = c("The surface candidates on the lineage UMAP.",
+    "Cells with >= 1 count coloured by count, others grey. Subtitle: isoform, group, AML vs matched-normal penetrance."),
+  `iso-gene-vs-cond` = c("Gene penetrance vs conditional isoform penetrance of each focus isoform.",
+    "x = % of cells expressing the gene (any isoform), y = % of gene-expressing cells carrying the focus isoform; lines join AML cells of the group to normal cells of the same group. An isoform switch moves up, a gene-level change moves right."),
+  `iso-usage` = c("Isoform usage of the follow-up genes.",
+    sprintf("Share of the gene's counts per isoform and population (AML and normal cells of each group, all normal-donor cells); isoforms below %g of the gene's counts everywhere pooled; number above bar = %% cells expressing the gene. Full isoform matrix (script 46 cache).", params$usage_min_share)),
+  `prot-structure` = c("Transcript structure of the candidate isoform.",
+    sprintf("Novel isoform (red) against the canonical transcript and up to %d other protein-coding transcripts (Cell Ranger GRCh38-2024-A GTF); thick = CDS; introns to scale.", params$n_ref_tx_plot)),
+  `prot-plot` = c("Where each predicted novel protein differs from the canonical protein.",
+    "Bar = canonical protein on UniProt coordinates coloured by UniProt topology; black = canonical residues lost; triangle = residues inserted (orange frameshifted, red new sequence, purple both). Codon-level comparison by genomic position (script 51.2)."),
+  # ---- tables --------------------------------------------------------------
+  exclusions = c("Samples removed before anything is computed.", "Oncoprint table (newest), with the reason for each."),
+  `donor-table` = c("The retained cohort.",
+    "Per donor: run, sample type, genotype group (TP53 > FLT3 > KRAS/NRAS), disease state, BM blast %, and the lineage cells kept here."),
+  `tumour-calls` = c("Tumour-cell calls per analysis group.",
+    paste0("All ", params$lineage_name, " cells of the retained donors before any removal: % with a numbat CNV clone and",
+           " % copyKAT aneuploid, AML vs normal donors.", if (params$drop_cnv_clone_cells) " AML cells with a CNV clone are removed after this table." else "")),
+  `group-cells` = c("Cells and donors per analysis group.", paste0(LIN, CNV, ", ", COH, ".")),
+  `marker-summary` = c("RNA markers per analysis group.", "Significant positive markers (adjusted p < 0.05) and how many are in the heatmap."),
+  `marker-dt` = c("All significant positive RNA markers.", "FindAllMarkers output (settings in the heatmap legend)."),
+  `pb-donors` = c("Donor pseudobulks.", sprintf("Per analysis group and donor: cells; used = >= %d cells.", params$pb_min_cells)),
+  `pb-de-summary` = c("Pseudobulk DE per contrast.",
+    paste0(VOOM, "; up = higher in AML; significant = FDR < ", params$fdr_cutoff, " and |log2FC| >= ", params$logfc_cutoff,
+           ". A contrast needs >= 2 usable donors per side.")),
+  `pb-sig-dt` = c("Significant genes, all contrasts.", "Same fits and cut-offs."),
+  `pb-top-genes` = c("Genes in the DE heatmaps.", "Top 10 up / down per all-AML contrast, each gene once."),
+  `gsea-summary` = c("Significant pathways per contrast.", sprintf("fgsea, Hallmark / Reactome / AML biology, padj < %g.", params$fdr_cutoff)),
+  `gsea-dt` = c("All significant pathways.", "Same fgsea runs; leading edge truncated."),
+  `aml-sizes` = c("AML biology panels: genes listed and genes ranked per contrast.", sprintf("Blank = fewer than %d genes ranked; not tested.", params$aml_sets_min_size)),
+  `aml-dt` = c("Every AML biology panel in every contrast.", "fgsea NES, padj and leading edge."),
+  `cite-coverage` = c("Lineage cells with joint DSB values.", paste0(JDSB, ", per analysis group and sample type.")),
+  `cite-markers-summary` = c("Surface-protein markers per analysis group.", "One-vs-rest Wilcoxon on joint DSB; positive and padj < 0.05."),
+  `cite-markers-dt` = c("All significant positive surface-protein markers.", "delta_dsb = mean in group minus mean in the other groups; auc = U / (n1 n2)."),
+  `cite-de-summary` = c("Surface protein, AML vs normal per analysis group.",
+    sprintf("Donor medians (>= %d cells) of joint DSB, limma ~ run + category; significant = FDR < %g.", params$cite_min_cells, params$fdr_cutoff)),
+  `cite-de-dt` = c("Significant antibodies, all groups.", "Same fits; logFC = difference in median joint DSB."),
+  `iso-depth` = c("Cells and isoform counts per cell per population.", "Long-read isoform counts (script 46 cache); deeper populations detect more isoforms per cell, which raises penetrance."),
+  `iso-sweep` = c("Novel isoforms per group across thresholds.", "Penetrance >= row minimum; normal penetrance <= column maximum in both the matched normal cells and all normal-donor cells."),
+  `iso-pass` = c("Isoforms passing the selection rule per group.",
+    sprintf("Normal penetrance <= %g%% (matched normal cells and all normal-donor cells) and penetrance >= %g x normal (pseudo %g).", params$max_normal_pct, params$min_fold, params$pseudo_pct)),
+  `iso-top-surface` = c("Top surface-gene novel isoforms per group.", sprintf("Up to %d per group passing the rule, ranked by score (penetrance - matched-normal penetrance); SPAT > %g.", params$n_per_group, params$spat_min)),
+  `iso-top-any` = c("Top novel isoforms per group, any gene.", "Same rule and ranking."),
+  `iso-context` = c("Focus isoforms in their gene context.", "Gene penetrance, isoform penetrance, conditional penetrance and share of the gene's counts, in the group's AML cells, normal cells of the same group and all normal-donor cells (values in %, share as fraction)."),
+  `prot-candidates` = c("Candidate isoforms for the protein predictions.", "Surface candidates of section 7 (and any extra isoforms in params), with the groups they were picked in."),
+  `prot-junctions` = c("Junctions absent from every annotated transcript of the gene.", sprintf("Spliced flanking sequence, %d nt each side ('|' = junction), for junction-specific assays.", params$junction_flank)),
+  `prot-orfs` = c("Predicted ORFs.", sprintf("Canonical start codon when the isoform keeps it, else the longest ATG ORF; < %d aa = no protein; NMD = stop > %d nt upstream of the last junction.", params$min_orf_aa, params$nmd_dist)),
+  `prot-blocks` = c("Change blocks per novel protein.", "Canonical residues lost, and frameshifted / new-sequence residues inserted (codon-level, by genomic position)."),
+  `prot-topology` = c("Changed segments with the UniProt topology and domains they touch.", "Reviewed human UniProt entry per gene (cached); only gene names are sent to UniProt."),
+  `prot-verdict-count` = c("Candidates per class.", "Classes as defined in the table above the verdicts."),
+  `prot-verdict` = c("Verdict per candidate isoform.", "tm = Kyte-Doolittle TM-like segments; hydN = hydrophobic N-terminus (indicative only).")
+)
+stopifnot(setequal(names(LEG), c(FIG_ORDER, TAB_ORDER)))
+
+# Caption state and the three caption makers (kable / fig.cap use markdown
+# bold; DT captions need HTML).
+.capst <- new.env()
+.capst$fig <- list(n = 0L, key = NA_character_, sub = 0L); .capst$tab <- .capst$fig
+cap_make <- function(kind, key, extra = NULL, html = FALSE) {
+  ord <- if (kind == "fig") FIG_ORDER else TAB_ORDER
+  pos <- match(key, ord)
+  if (is.na(pos)) stop("Legend key '", key, "' is not in the ", kind, " order")
+  st <- .capst[[kind]]
+  if (identical(key, st$key)) {
+    if (!key %in% LOOP_KEYS) stop("Legend '", key, "' used twice but is not a loop legend")
+    st$sub <- st$sub + 1L
+  } else {
+    if (!is.na(st$key) && pos <= match(st$key, ord)) stop("Legend order drifted at '", key, "'")
+    st$n <- st$n + 1L; st$key <- key; st$sub <- 1L
+  }
+  .capst[[kind]] <- st
+  num <- if (key %in% LOOP_KEYS) paste0(st$n, letters[st$sub]) else as.character(st$n)
+  head <- sprintf("%s %s.", if (kind == "fig") "Figure" else "Table", num)
+  head <- if (html) sprintf("<b>%s</b>", head) else sprintf("**%s**", head)
+  paste(c(head, LEG[[key]], extra), collapse = " ")
+}
+figcap <- function(key, extra = NULL) cap_make("fig", key, extra)
+tabcap <- function(key, extra = NULL) cap_make("tab", key, extra)
+dtcap  <- function(key, extra = NULL) htmltools::tags$caption(style = "caption-side: top; text-align: left;",
+                                                             htmltools::HTML(cap_make("tab", key, extra, html = TRUE)))
+```
+
+# Aim
+
+Report 50 compared AML and normal **stem/progenitor** cells; scripts 51, 51.1 and 51.2
+looked for novel isoforms in those groups and predicted their proteins. This report
+runs the same analysis on the **`r params$lineage_name` lineage**, in the cell types
+script 62.0 assigns to it:
+
+- **dendritic cells:** cDC (cDC1, cDC2, ASDC) and pDC, plus their precursors
+  (Pre-cDC, Pre-pDC) as separate, flagged groups, because AML blasts with a DC-like
+  profile fall into them;
+- **CD16 monocytes** (BoneMarrowMap label, RNA only) as the closest population to
+  macrophages, which the BoneMarrowMap reference does not contain.
+
+CD14 monocytes and pro-monocytes are left out, because monocytic AML blasts are
+labelled as monocytes. `r if (params$drop_cnv_clone_cells) "AML-donor cells with a numbat CNV clone are also removed: they are leukaemic whatever their label." else ""`
+The questions are:
+
+1. how the lineage looks on its own RNA embedding, and whether AML and normal cells of
+   each group sit together;
+2. which genes and pathways differ between AML and normal cells of each group, on donor
+   pseudobulks (and per genotype group);
+3. which surface proteins differ, on the adopted joint DSB CITE-seq normalisation;
+4. which novel isoforms of surface genes are common in AML cells of a group and rare
+   in normal cells, and what protein they would make.
+
+# Conclusions
+
+- Removing numbat CNV-clone cells takes out 3,739 of 5,543 AML-donor cells (67%), but
+  the groups still carry a leukaemic programme. In FLT3 donors, cDC, Pre-cDC and Pre-pDC
+  score higher than normal for the HOXA/MEIS1 and NPM1-mutant programmes (panel test
+  FDR 0.001-0.05), with MEIS1, PBX3 and HOXA9 among the top up genes. The AML "DCs" are
+  at least partly blasts that numbat cannot see.
+- AML vs normal DCs: 31 DE genes in cDC, 37 in Pre-cDC and 160 in Pre-pDC (FDR < 0.05,
+  |log2FC| >= 1). The recurrent pattern is interferon alpha/gamma and TNFa/NF-kB up, and
+  oxidative phosphorylation, MYC and E2F targets and monocytic maturation down. pDC
+  could not be tested (one AML donor with enough cells).
+- CD16 monocytes barely differ from normal overall (6 genes). In KRAS/NRAS donors
+  (83 genes) MEIS1, PBX3 and FLT3 are again up.
+- CITE-seq (joint DSB): only cDC and Pre-cDC had enough donors to test, and no antibody
+  differs at FDR < 0.05.
+- No novel isoform makes new extracellular sequence. LRRC25 (CD16 Mono, 7 of 11 AML
+  donors) has the best donor support but is predicted NMD; CD83, MEGF9, IGHM and CNST
+  lose their anchor or signal peptide.
+
+# 1. Cohort and lineage cells
+
+```{r cohort}
+# Per-cell metadata of all six runs (report 36's caches) and the newest
+# oncoprint table, as in script 50.
+RUNS <- paste0("LK", 1:6)
+md_raw <- bind_rows(lapply(RUNS, function(r) readRDS(file.path(params$dsb_cache, paste0("slim_", r, ".rds")))$md))
+onco_files <- sort(list.files(params$onco_dir, pattern = "^AML_cohort_oncoprint_table_.*\\.xlsx$", full.names = TRUE))
+onco <- as.data.frame(read_excel(tail(onco_files, 1), sheet = 1))
+
+# What is removed and why.
+knitr::kable(onco %>% filter(Donor_ID %in% params$exclude_donors) %>%
+               transmute(donor = Donor_ID, run = Run, category = Sample_category,
+                         reason = recode(Donor_ID, `HBDN498-TP53` = "B-ALL, not AML", AWEI486 = "removed from cohort",
+                                         MOLM13 = "cell line", `normal-CD34-01` = "CD34-depleted, not whole marrow")),
+             caption = tabcap("exclusions", sprintf("Oncoprint table: %s.", basename(tail(onco_files, 1)))))
+```
+
+```{r donor-meta}
+# Donor table as in script 50: mutation flags and genotype group (TP53 >
+# FLT3 > KRAS/NRAS > Other), normals "Healthy".
+MUT_COLS <- c("TP53", "KRAS_NRAS", "FLT3", "NPM1", "DNMT3A", "Spliceosome", "KMT2A_translocation", "Complex_karyotype")
+donor_meta <- onco %>%
+  filter(!Donor_ID %in% params$exclude_donors) %>%
+  transmute(donor = Donor_ID, category = Sample_category, disease_state = Disease_state, BM_Blast_pct,
+            across(all_of(MUT_COLS), ~ !is.na(.x) & .x %in% c("Mutant", "Yes"))) %>%
+  mutate(genotype_group = case_when(category == "Normal" ~ "Normal", TP53 ~ "TP53", FLT3 ~ "FLT3", KRAS_NRAS ~ "KRAS/NRAS", TRUE ~ "Other"),
+         genotype_group = factor(genotype_group, levels = names(geno_cols)),
+         disease_state = case_when(category == "Normal" ~ "Healthy", is.na(disease_state) ~ "Unknown", TRUE ~ disease_state))
+
+# Hard checks: exactly the five normals, no cell line.
+normals <- sort(donor_meta$donor[donor_meta$category == "Normal"])
+if (!setequal(normals, params$expected_normals))
+  stop("Normals in cohort (", paste(normals, collapse = ", "), ") differ from expected (", paste(params$expected_normals, collapse = ", "), ")")
+stopifnot(!any(donor_meta$category == "Cell line"), all(donor_meta$category %in% c("Normal", "Cancer")))
+
+# All annotated cells of the retained donors (the "all normal cells"
+# reference of section 7 comes from here), with donor annotation and the
+# two tumour-cell calls (numbat: any segment list = CNV clone, as script 44).
+md <- md_raw %>% filter(sample_name %in% donor_meta$donor, !is.na(predicted_CellType)) %>%
+  mutate(donor = sample_name, run = factor(run, levels = RUNS),
+         numbat = ifelse(is.na(numbat_call) | numbat_call == "unassigned", "No CNV clone", "CNV clone assigned"),
+         copykat = replace_na(copykat_call, "not run")) %>%
+  left_join(donor_meta %>% select(donor, category, genotype_group), by = "donor")
+stopifnot(!any(is.na(md$category)))
+rm(md_raw); invisible(gc(verbose = FALSE))
+
+# Donor order used everywhere: normals, then TP53, FLT3, KRAS/NRAS, other;
+# within a group by run then name (script 40's rule).
+donor_order <- donor_meta %>% left_join(md %>% distinct(donor, run), by = "donor") %>% arrange(genotype_group, run, donor) %>% pull(donor)
+```
+
+```{r lineage-cells}
+# Script 62.0's table: which (broad, fine) cell types belong to this report
+# and their analysis group. The group order is the table's order.
+grp_map <- read.csv(params$groups_csv, stringsAsFactors = FALSE) %>% filter(report == params$lineage)
+if (!nrow(grp_map)) stop("No cell types for '", params$lineage, "' in ", params$groups_csv, ": render script 62.0 first.")
+group_levels <- unique(grp_map$analysis_group)
+lin_all <- md %>% inner_join(grp_map %>% select(broad, fine, analysis_group, role), by = c("predicted_CellType_Broad" = "broad", "predicted_CellType" = "fine")) %>%
+  mutate(analysis_group = factor(analysis_group, levels = group_levels))
+
+# Tumour-cell calls before any removal, per group and sample type.
+knitr::kable(lin_all %>% group_by(analysis_group, category) %>%
+               summarise(cells = n(), `% numbat CNV clone` = round(100 * mean(numbat == "CNV clone assigned"), 1),
+                         `% copyKAT aneuploid` = round(100 * mean(copykat == "aneuploid"), 1), .groups = "drop"),
+             format.args = list(big.mark = ","), caption = tabcap("tumour-calls"))
+
+# AML cells with a CNV clone are removed (params$drop_cnv_clone_cells).
+lin <- if (params$drop_cnv_clone_cells) lin_all %>% filter(!(category == "Cancer" & numbat == "CNV clone assigned")) else lin_all
+cat(sprintf("%s lineage cells; %s AML cells with a CNV clone removed\n", comma(nrow(lin)), comma(nrow(lin_all) - nrow(lin))))
+```
+
+```{r donor-table}
+# The retained cohort, with the lineage cells kept per donor.
+knitr::kable(donor_meta %>% left_join(md %>% distinct(donor, run), by = "donor") %>%
+               left_join(lin %>% count(donor, name = "lineage_cells"), by = "donor") %>%
+               mutate(donor = factor(donor, levels = donor_order), lineage_cells = replace_na(lineage_cells, 0L)) %>% arrange(donor) %>%
+               transmute(donor, run, category, genotype_group, disease_state, BM_Blast_pct, lineage_cells),
+             caption = tabcap("donor-table"))
+```
+
+```{r group-cells}
+# Cells and donors per analysis group, AML vs normal, with the fine types
+# each group pools.
+knitr::kable(lin %>% group_by(analysis_group) %>%
+               summarise(role = first(role), fine_types = paste(unique(predicted_CellType), collapse = ", "),
+                         AML_cells = sum(category == "Cancer"), normal_cells = sum(category == "Normal"),
+                         AML_donors = n_distinct(donor[category == "Cancer"]), normal_donors = n_distinct(donor[category == "Normal"]), .groups = "drop"),
+             format.args = list(big.mark = ","), caption = tabcap("group-cells"))
+```
+
+```{r build-umap}
+# Lineage embedding, built as script 44 builds the stem/progenitor one: per-run
+# slim objects (raw RNA), cells renamed with the run prefix, kept cells only,
+# then normalise, HVGs, PCA, Harmony on run, UMAP and clusters. Cached with
+# the cell set and settings it was built from; rebuilt when either changes.
+SUB_PATH <- file.path(CACHE_DIR, "lineage_harmony.rds")
+build_key <- list(cells = sort(lin$cell), n_hvg = params$n_hvg, n_pcs = params$n_pcs, n_dims = params$n_dims)
+obj <- if (file.exists(SUB_PATH) && !params$rebuild) readRDS(SUB_PATH) else NULL
+if (is.null(obj) || !identical(obj@misc$build_key, build_key)) {
+  objs <- lapply(RUNS, function(r) {
+    o <- RenameCells(readRDS(file.path(params$joint_cache, paste0("slim_", r, ".rds"))), add.cell.id = r)
+    keep <- intersect(colnames(o), lin$cell)
+    if (length(keep) == 0) return(NULL)
+    subset(o, cells = keep)
+  })
+  objs <- objs[!vapply(objs, is.null, logical(1))]
+  obj <- merge(objs[[1]], y = objs[-1]); rm(objs); invisible(gc(verbose = FALSE))
+  obj <- JoinLayers(obj)
+  obj$run <- sub("_.*$", "", colnames(obj))
+  obj <- NormalizeData(obj, verbose = FALSE)
+  obj <- FindVariableFeatures(obj, nfeatures = params$n_hvg, verbose = FALSE)
+  obj <- ScaleData(obj, features = VariableFeatures(obj), verbose = FALSE)
+  obj <- RunPCA(obj, features = VariableFeatures(obj), npcs = params$n_pcs, verbose = FALSE)
+  obj[["RNA"]]$scale.data <- NULL
+  obj <- RunHarmony(obj, group.by.vars = "run", reduction.use = "pca", reduction.save = "harmony", project.dim = FALSE, verbose = FALSE)
+  obj <- RunUMAP(obj, reduction = "harmony", dims = 1:params$n_dims, reduction.name = "umap", verbose = FALSE)
+  obj@misc$build_key <- build_key; obj@misc$cluster_resolution <- NA
+}
+# Clusters re-called when the resolution changed (embedding untouched), as
+# script 44; the cache is re-saved either way when anything was redone.
+if (!identical(obj@misc$cluster_resolution, params$cluster_resolution)) {
+  obj <- FindNeighbors(obj, reduction = "harmony", dims = 1:params$n_dims, verbose = FALSE)
+  obj <- FindClusters(obj, resolution = params$cluster_resolution, cluster.name = "lin_cluster", verbose = FALSE)
+  obj@misc$cluster_resolution <- params$cluster_resolution
+  saveRDS(obj, SUB_PATH)
+}
+stopifnot(setequal(colnames(obj), lin$cell))
+
+# Per-cell plotting table: UMAP, cluster and metadata.
+um <- as.data.frame(Embeddings(obj, "umap")) %>% setNames(c("UMAP1", "UMAP2")) %>% rownames_to_column("cell") %>%
+  mutate(cluster = factor(obj$lin_cluster[cell])) %>%
+  left_join(lin %>% select(cell, donor, run, category, genotype_group, broad = predicted_CellType_Broad, fine = predicted_CellType,
+                           analysis_group, role, numbat, copykat), by = "cell") %>%
+  mutate(donor = factor(donor, levels = donor_order),
+         broad = factor(broad, levels = intersect(celltype_order, unique(broad))),
+         fine = factor(fine, levels = unique(grp_map$fine)))
+write.csv(um, file.path(TAB_DIR, "lineage_umap_cells.csv"), row.names = FALSE)
+
+# Analysis-group colours: each group takes the palette colour of its broad
+# label; groups sharing a broad label get lighter shades of it. Fine types:
+# the same shading within their group.
+shade <- function(base, k) if (k == 1) base else colorRampPalette(c(base, "white"))(k + 2)[seq_len(k)]
+main_broad <- grp_map %>% distinct(analysis_group, broad) %>% group_by(analysis_group) %>% slice(1) %>% ungroup()
+group_cols <- main_broad %>% mutate(analysis_group = factor(analysis_group, levels = group_levels)) %>% arrange(analysis_group) %>%
+  group_by(broad) %>% mutate(col = shade(check_palette(broad)[[broad[1]]], n())) %>% ungroup() %>%
+  { setNames(.$col, as.character(.$analysis_group)) }
+fine_cols <- grp_map %>% mutate(analysis_group = factor(analysis_group, levels = group_levels)) %>% arrange(analysis_group) %>%
+  group_by(analysis_group) %>% mutate(col = shade(group_cols[[as.character(analysis_group[1])]], n())) %>% ungroup() %>%
+  { setNames(.$col, .$fine) }
+celltype_cols <- check_palette(um$broad)
+cat(sprintf("Lineage embedding: %s cells, %d donors, %d clusters (resolution %g)\n",
+            comma(nrow(um)), n_distinct(um$donor), n_distinct(um$cluster), params$cluster_resolution))
+```
+
+# 2. Lineage UMAP
+
+```{r umap-helpers}
+# Plotting helpers (script 50). umap_joint(): all cells coloured by `var`,
+# random order, optional labels at median positions; umap_facet(): one panel
+# per level over a grey background.
+umap_joint <- function(d, var, cols = NULL, title = var, label = FALSE, legend_ncol = 1) {
+  p <- ggplot(shuffle_rows(d), aes(UMAP1, UMAP2, colour = .data[[var]])) + geom_point(size = 0.3, alpha = 0.7) +
+    guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1), ncol = legend_ncol)) +
+    theme_void(base_size = 12) + labs(title = title, colour = NULL)
+  p <- if (is.null(cols)) p + scale_colour_hue() else p + scale_colour_manual(values = cols, drop = FALSE)
+  if (label) {
+    lab <- d %>% group_by(.data[[var]]) %>% summarise(UMAP1 = median(UMAP1), UMAP2 = median(UMAP2), n = n(), .groups = "drop") %>% filter(n >= 100)
+    p <- p + geom_text(data = lab, aes(UMAP1, UMAP2, label = .data[[var]]), colour = "black", size = 3.2, fontface = "bold", inherit.aes = FALSE)
+  }
+  p
+}
+umap_facet <- function(d, var, cols = NULL, ncol = 4, title = var) {
+  d <- d %>% add_count(.data[[var]], name = "n_lvl") %>% mutate(panel = sprintf("%s (n=%s)", .data[[var]], comma(n_lvl)))
+  d$panel <- factor(d$panel, levels = unique(d$panel[order(d[[var]])]))
+  p <- ggplot(d, aes(UMAP1, UMAP2)) + geom_point(data = d %>% select(UMAP1, UMAP2), colour = "grey88", size = 0.2) +
+    geom_point(aes(colour = .data[[var]]), size = 0.3, alpha = 0.8, show.legend = FALSE) +
+    facet_wrap(~ panel, ncol = ncol) + theme_void(base_size = 11) +
+    theme(strip.text = element_text(size = 10, face = "bold", margin = margin(b = 3))) + labs(title = title)
+  if (is.null(cols)) p + scale_colour_hue() else p + scale_colour_manual(values = cols)
+}
+```
+
+```{r umap-celltype, fig.height=7, fig.width=16, fig.cap = figcap("umap-celltype", sprintf("%s cells, %d donors.", comma(nrow(um)), n_distinct(um$donor)))}
+umap_joint(um, "broad", celltype_cols, "Broad cell type", label = TRUE) + umap_joint(um, "fine", fine_cols, "Fine cell type", label = TRUE)
+```
+
+```{r umap-group, fig.height=8, fig.width=13, fig.cap = figcap("umap-group")}
+umap_facet(um, "analysis_group", group_cols, ncol = 3, title = "Analysis groups")
+```
+
+```{r umap-meta, fig.height=6, fig.width=18, fig.cap = figcap("umap-meta")}
+umap_joint(um, "category", cat_cols, "Sample type") + umap_joint(um, "genotype_group", geno_cols, "Genotype group") +
+  umap_joint(um, "run", run_cols, "Run")
+```
+
+```{r umap-tumour, fig.height=6, fig.width=13, fig.cap = figcap("umap-tumour")}
+umap_joint(um, "numbat", numbat_cols, "Numbat CNV clone") + umap_joint(um, "copykat", copykat_cols, "copyKAT call")
+```
+
+## Clusters
+
+```{r umap-cluster, fig.height=7, fig.width=9, fig.cap = figcap("umap-cluster")}
+umap_joint(um, "cluster", NULL, sprintf("Clusters (resolution %g)", params$cluster_resolution), label = TRUE)
+```
+
+```{r cluster-composition, fig.height=9, fig.width=13, fig.cap = figcap("cluster-composition")}
+# % of each cluster's cells by group, sample type, genotype and run.
+comp_bar <- function(var, cols, title) um %>% count(cluster, .data[[var]]) %>% group_by(cluster) %>% mutate(pct = 100 * n / sum(n)) %>%
+  ggplot(aes(cluster, pct, fill = .data[[var]])) + geom_col() + scale_fill_manual(values = cols) +
+  labs(x = "cluster", y = "% of cluster", fill = NULL, title = title)
+(comp_bar("analysis_group", group_cols, "Analysis group") + comp_bar("category", cat_cols, "Sample type")) /
+  (comp_bar("genotype_group", geno_cols, "Genotype group") + comp_bar("run", run_cols, "Run"))
+```
+
+# 3. Analysis groups per donor
+
+```{r donor-composition, fig.height=6, fig.width=13, fig.cap = figcap("donor-composition")}
+# Per donor, the share of its lineage cells in each group; donors in cohort
+# order, faceted by sample type, with the lineage cell count on top.
+dc <- um %>% count(donor, category, analysis_group) %>% group_by(donor) %>% mutate(pct = 100 * n / sum(n), total = sum(n)) %>% ungroup()
+ggplot(dc, aes(donor, pct, fill = analysis_group)) + geom_col() +
+  geom_text(data = dc %>% distinct(donor, category, total), aes(donor, 103, label = comma(total)), inherit.aes = FALSE, size = 2.8) +
+  facet_grid(~ category, scales = "free_x", space = "free_x") + scale_fill_manual(values = group_cols) +
+  scale_y_continuous(limits = c(0, 106)) + labs(x = NULL, y = "% of the donor's lineage cells", fill = NULL) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 8))
+```
+
+# 4. Markers of the analysis groups
+
+Each group is tested against all other groups of the lineage with Seurat
+`FindAllMarkers` (Wilcoxon, positive markers only). AML and normal cells are pooled,
+so these markers check what the groups are. They are not an AML vs normal test. Read
+them as descriptive: the p-values treat cells as replicates.
+
+```{r find-markers}
+# FindAllMarkers on the log-normalised RNA, identities = analysis group;
+# cached with the cell set and settings, recomputed when either changes.
+MARK_PATH <- file.path(CACHE_DIR, "group_markers.rds")
+mark_key <- list(cells = build_key$cells, logfc = params$marker_logfc, min_pct = params$marker_min_pct, max_cells = params$marker_max_cells)
+mark_stale <- !file.exists(MARK_PATH) || params$rebuild_markers || !identical(attr(readRDS(MARK_PATH), "key"), mark_key)
+if (mark_stale) {
+  Idents(obj) <- factor(um$analysis_group[match(colnames(obj), um$cell)], levels = group_levels)
+  markers <- FindAllMarkers(obj, assay = "RNA", only.pos = TRUE, logfc.threshold = params$marker_logfc,
+                            min.pct = params$marker_min_pct, max.cells.per.ident = params$marker_max_cells, random.seed = 1234, verbose = FALSE)
+  attr(markers, "key") <- mark_key
+  saveRDS(markers, MARK_PATH)
+}
+# Ribosomal protein genes / Ensembl IDs removed after loading (script 50).
+markers <- readRDS(MARK_PATH) %>% mutate(cluster = factor(cluster, levels = group_levels)) %>% filter(!grepl(DROP_GENES, gene))
+write.csv(markers, file.path(TAB_DIR, "group_markers.csv"), row.names = FALSE)
+
+# Top n per group by log2FC among adjusted p < 0.05, each gene once (under
+# the group with its highest log2FC).
+top <- markers %>% filter(p_val_adj < 0.05) %>% group_by(cluster) %>%
+  slice_max(avg_log2FC, n = params$n_top_markers, with_ties = FALSE) %>% ungroup() %>%
+  group_by(gene) %>% slice_max(avg_log2FC, n = 1, with_ties = FALSE) %>% ungroup() %>% arrange(cluster, desc(avg_log2FC))
+knitr::kable(markers %>% filter(p_val_adj < 0.05) %>% count(cluster, name = "significant_markers") %>%
+               left_join(top %>% count(cluster, name = "in_heatmap"), by = "cluster") %>% rename(group = cluster),
+             caption = tabcap("marker-summary"))
+DT::datatable(markers %>% filter(p_val_adj < 0.05) %>% arrange(cluster, desc(avg_log2FC)) %>%
+                transmute(group = cluster, gene, avg_log2FC = round(avg_log2FC, 2), pct_in_group = pct.1, pct_in_rest = pct.2, p_val_adj = signif(p_val_adj, 3)),
+              rownames = FALSE, filter = "top", options = list(pageLength = 15), caption = dtcap("marker-dt"))
+```
+
+```{r marker-heatmap, fig.height=12, fig.width=12, fig.cap = figcap("marker-heatmap")}
+# Up to heatmap_cells_per_group random cells per group, z-scored
+# log-normalised expression of the top markers.
+set.seed(1234)
+hm_cells <- um %>% group_by(analysis_group) %>% slice_sample(n = params$heatmap_cells_per_group) %>% ungroup()
+expr <- as.matrix(LayerData(obj, assay = "RNA", layer = "data")[top$gene, hm_cells$cell])
+z <- t(scale(t(expr))); z[is.na(z)] <- 0; z <- pmin(pmax(z, -2.5), 2.5)
+ha <- HeatmapAnnotation(group = hm_cells$analysis_group, sample = hm_cells$category,
+                        col = list(group = group_cols, sample = cat_cols), annotation_name_gp = grid::gpar(fontsize = 8))
+draw(Heatmap(z, name = "z-score", cluster_rows = FALSE, cluster_columns = FALSE, show_column_names = FALSE,
+             column_split = hm_cells$analysis_group, row_split = top$cluster, top_annotation = ha,
+             row_names_gp = grid::gpar(fontsize = 8), row_title_gp = grid::gpar(fontsize = 9), column_title_gp = grid::gpar(fontsize = 9),
+             col = circlize::colorRamp2(c(-2.5, 0, 2.5), c("#2166AC", "white", "#B2182B")),
+             # use_raster = FALSE: the rasteriser crashed when knitting to png + pdf (script 50).
+             use_raster = FALSE))
+```
+
+```{r marker-umaps, fig.height=ceiling(length(group_levels) * params$n_umap_markers / 3) * 3.6, fig.width=13, fig.cap = figcap("marker-umaps")}
+# One UMAP per top gene, cells in order of expression.
+umap_genes <- top %>% group_by(cluster) %>% slice_head(n = params$n_umap_markers) %>% ungroup()
+gexpr <- LayerData(obj, assay = "RNA", layer = "data")[umap_genes$gene, um$cell, drop = FALSE]
+plots <- map(seq_len(nrow(umap_genes)), function(i) {
+  d <- um %>% select(UMAP1, UMAP2) %>% mutate(expr = as.numeric(gexpr[umap_genes$gene[i], ])) %>% arrange(expr)
+  ggplot(d, aes(UMAP1, UMAP2, colour = expr)) + geom_point(size = 0.2) +
+    scale_colour_gradientn(colours = c("grey88", "#FEE08B", "#F46D43", "#A50026"), name = NULL) + theme_void(base_size = 10) +
+    labs(title = umap_genes$gene[i], subtitle = sprintf("marks %s", umap_genes$cluster[i])) +
+    theme(plot.title = element_text(face = "bold", colour = group_cols[[as.character(umap_genes$cluster[i])]]), legend.key.width = unit(0.25, "cm"))
+})
+wrap_plots(plots, ncol = 3)
+```
+
+# 5. Pseudobulk DE: AML vs normal within each group
+
+Within each analysis group, AML cells are compared with **normal-donor cells of the
+same group**, on **donor pseudobulks** (raw RNA counts summed per donor and group), so
+donors are the replicates. Each group gets one contrast with all AML donors. It also
+gets one contrast per genotype group (`r paste(params$genotype_contrasts, collapse = ", ")`),
+using only AML donors of that genotype against the same normals. Each contrast is fitted
+on its own with limma-voom and sample quality weights (report 50). A contrast needs at
+least two donors with >= `r params$pb_min_cells` cells on each side.
+
+**Caveats:**
+- There are five normal donors at most, fewer in the small groups.
+- Run is not in the RNA model (as in report 50). Each normal donor sits in a single
+  run, so a run effect can look like an AML effect in a group whose normals come
+  from one or two runs.
+
+```{r pb-build}
+# One pseudobulk per analysis group x donor, from raw counts of all lineage
+# cells; unannotated and ribosomal protein genes removed first.
+pbc <- um %>% mutate(sample = paste(analysis_group, donor, sep = "||"))
+counts <- LayerData(obj, assay = "RNA", layer = "counts")[, pbc$cell]
+counts <- counts[!grepl(UNANNOTATED, rownames(counts)) & !grepl(DROP_GENES, rownames(counts)), ]
+S <- Matrix::sparse.model.matrix(~ 0 + s, data.frame(s = factor(pbc$sample)))
+pb <- as.matrix(counts %*% S); colnames(pb) <- sub("^s", "", colnames(pb))
+pb_meta <- pbc %>% count(sample, analysis_group, donor, category, genotype_group, name = "n_cells") %>%
+  slice(match(colnames(pb), sample)) %>% mutate(used = n_cells >= params$pb_min_cells)
+stopifnot(identical(pb_meta$sample, colnames(pb)))
+rm(counts, S); invisible(gc(verbose = FALSE))
+knitr::kable(pb_meta %>% arrange(analysis_group, category, desc(n_cells)) %>% select(group = analysis_group, donor, category, genotype_group, n_cells, used),
+             caption = tabcap("pb-donors"))
+```
+
+```{r pb-de}
+# Contrasts: every group x (all AML, each genotype group). AML side = used
+# pseudobulks of AML donors (of that genotype), normal side = used normal
+# pseudobulks of the group; ~ grp with quality weights; skipped and said so
+# with < 2 donors on a side.
+contrasts <- expand_grid(group = group_levels, set = c("AML", params$genotype_contrasts)) %>%
+  mutate(id = sprintf("%s | %s", group, set),
+         label = ifelse(set == "AML", sprintf("%s: AML vs normal", group), sprintf("%s: %s vs normal", group, set)))
+contrast_lab <- setNames(contrasts$label, contrasts$id)
+side_meta <- function(g, s) pb_meta %>% filter(used, analysis_group == g, category == "Normal" | (category == "Cancer" & (s == "AML" | genotype_group == s))) %>%
+  mutate(grp = factor(ifelse(category == "Cancer", "AML", "normal"), levels = c("normal", "AML")))
+de <- list(); de_sum <- list()
+for (k in seq_len(nrow(contrasts))) {
+  g <- contrasts$group[k]; s <- contrasts$set[k]; id <- contrasts$id[k]
+  m <- side_meta(g, s); n_aml <- sum(m$grp == "AML"); n_norm <- sum(m$grp == "normal")
+  if (n_aml < 2 || n_norm < 2) {
+    de_sum[[id]] <- tibble(contrast = contrast_lab[[id]], AML_donors = n_aml, normal_donors = n_norm, genes_tested = NA, up = NA, down = NA, note = "skipped: < 2 donors on a side")
+    next
+  }
+  design <- model.matrix(~ grp, m)
+  y <- DGEList(pb[, m$sample, drop = FALSE]); y <- y[filterByExpr(y, group = m$grp), , keep.lib.sizes = FALSE]; y <- calcNormFactors(y)
+  v <- voomWithQualityWeights(y, design)
+  fit <- eBayes(lmFit(v, design), robust = TRUE)
+  d <- topTable(fit, coef = "grpAML", number = Inf) %>% rownames_to_column("gene") %>% rename(FDR = adj.P.Val) %>% mutate(contrast = id)
+  de[[id]] <- d
+  de_sum[[id]] <- tibble(contrast = contrast_lab[[id]], AML_donors = n_aml, normal_donors = n_norm, genes_tested = nrow(d),
+                         up = sum(d$FDR < params$fdr_cutoff & d$logFC >= params$logfc_cutoff),
+                         down = sum(d$FDR < params$fdr_cutoff & d$logFC <= -params$logfc_cutoff), note = "")
+  write.csv(d, file.path(TAB_DIR, sprintf("pseudobulk_DE_%s.csv", str_replace_all(id, "[^A-Za-z0-9]+", "_"))), row.names = FALSE)
+}
+saveRDS(de, file.path(CACHE_DIR, "pseudobulk_DE_vs_normal.rds"))
+# Fitted contrasts in table order, and the all-AML ones.
+fitted_ids <- intersect(contrasts$id, names(de)); aml_ids <- intersect(contrasts$id[contrasts$set == "AML"], fitted_ids)
+knitr::kable(bind_rows(de_sum), format.args = list(big.mark = ","), caption = tabcap("pb-de-summary"))
+```
+
+```{r pb-donors-cells-plot, fig.height=2.2 * ceiling(length(group_levels) / 2) + 1, fig.width=13, fig.cap = figcap("pb-donors-cells-plot")}
+# Every donor pseudobulk of the all-AML contrasts, by side.
+pb_use <- pb_meta %>% mutate(side = ifelse(category == "Cancer", "AML", "normal"), group = factor(analysis_group, levels = group_levels))
+ggplot(pb_use, aes(n_cells, reorder(paste(donor, side, group, sep = "  "), n_cells), fill = side, alpha = used)) +
+  geom_col() + geom_text(aes(label = comma(n_cells)), hjust = -0.15, size = 2.6, alpha = 1) +
+  geom_vline(xintercept = params$pb_min_cells, linetype = 2, colour = "grey40") +
+  facet_wrap(~ group, scales = "free_y", ncol = 2) +
+  scale_x_log10(labels = comma, expand = expansion(mult = c(0, 0.25))) +
+  scale_y_discrete(labels = function(x) sub("  .*$", "", x)) +
+  scale_fill_manual(values = c(AML = "#E31A1C", normal = "#2171B5")) +
+  scale_alpha_manual(values = c(`TRUE` = 1, `FALSE` = 0.3), labels = c(`TRUE` = "used", `FALSE` = sprintf("dropped (< %d cells)", params$pb_min_cells))) +
+  labs(x = "cells in the pseudobulk (log scale)", y = NULL, fill = NULL, alpha = NULL) +
+  theme(legend.position = "top", axis.text.y = element_text(size = 7))
+```
+
+```{r pb-de-dotplot, fig.height=6, fig.width=13, fig.cap = figcap("pb-de-dotplot")}
+# One dot per fitted contrast: DE genes, sized by cells, labelled with donors.
+dot_d <- bind_rows(de_sum) %>% filter(!is.na(genes_tested)) %>% mutate(contrast = factor(contrast, levels = contrast_lab), n_de = up + down) %>%
+  left_join(map_dfr(fitted_ids, function(id) { cc <- contrasts[contrasts$id == id, ]
+    tibble(contrast = contrast_lab[[id]], cells = sum(side_meta(cc$group, cc$set)$n_cells)) }), by = "contrast") %>%
+  mutate(lab = sprintf("%d/%d donors\n%d up, %d down", AML_donors, normal_donors, up, down))
+ggplot(dot_d, aes(contrast, n_de)) + geom_point(aes(size = cells), colour = "#E31A1C", alpha = 0.75) +
+  geom_text(aes(label = lab), vjust = -1.4, size = 2.6, lineheight = 0.9) +
+  scale_size_area(max_size = 14, labels = comma, name = "cells used") +
+  scale_y_continuous(expand = expansion(mult = c(0.08, 0.35)), limits = c(0, NA)) +
+  labs(x = NULL, y = sprintf("DE genes (FDR < %g, |log2FC| >= %g)", params$fdr_cutoff, params$logfc_cutoff)) +
+  theme(axis.text.x = element_text(angle = 35, hjust = 1, size = 8))
+```
+
+## Volcano plots
+
+```{r pb-volcano, fig.height=4.5 * ceiling(max(1, length(aml_ids)) / 2), fig.width=13, fig.cap = figcap("pb-volcano")}
+# One volcano per all-AML contrast (script 45 style).
+vol <- function(d, title) {
+  d <- d %>% mutate(sig = case_when(FDR < params$fdr_cutoff & logFC >= params$logfc_cutoff ~ "up in AML",
+                                    FDR < params$fdr_cutoff & logFC <= -params$logfc_cutoff ~ "down in AML", TRUE ~ "ns"))
+  ggplot(d, aes(logFC, -log10(FDR), colour = sig)) + geom_point(size = 0.6, alpha = 0.7) +
+    geom_text_repel(data = d %>% filter(sig != "ns") %>% group_by(sig) %>% slice_min(FDR, n = 12, with_ties = FALSE) %>% ungroup(),
+                    aes(label = gene), size = 2.8, max.overlaps = 60, colour = "black") +
+    scale_colour_manual(values = c(`up in AML` = "firebrick3", `down in AML` = "steelblue4", ns = "grey70")) +
+    geom_vline(xintercept = c(-1, 1) * params$logfc_cutoff, linetype = 3) + geom_hline(yintercept = -log10(params$fdr_cutoff), linetype = 3) +
+    labs(title = title, x = "log2 fold change (AML / normal)", y = "-log10 FDR", colour = NULL)
+}
+if (length(aml_ids)) wrap_plots(map(aml_ids, ~ vol(de[[.x]], contrast_lab[[.x]])), ncol = 2) + plot_layout(guides = "collect")
+```
+
+```{r pb-tables}
+DT::datatable(bind_rows(de) %>% filter(FDR < params$fdr_cutoff, abs(logFC) >= params$logfc_cutoff) %>% arrange(contrast, FDR) %>%
+                transmute(contrast = contrast_lab[contrast], gene, logFC = round(logFC, 2), AveExpr = round(AveExpr, 2), FDR = signif(FDR, 3)),
+              rownames = FALSE, filter = "top", options = list(pageLength = 15), caption = dtcap("pb-sig-dt"))
+```
+
+## Heatmaps of the top DE genes
+
+```{r pb-top-genes}
+# Top 10 up / down per all-AML contrast by FDR, each gene once.
+n_top_de <- 10
+top_de <- map_dfr(aml_ids, function(id) { d <- de[[id]]; bind_rows(
+  d %>% filter(FDR < params$fdr_cutoff, logFC >= params$logfc_cutoff) %>% slice_min(FDR, n = n_top_de, with_ties = FALSE) %>% mutate(direction = "up"),
+  d %>% filter(FDR < params$fdr_cutoff, logFC <= -params$logfc_cutoff) %>% slice_min(FDR, n = n_top_de, with_ties = FALSE) %>% mutate(direction = "down")) }) %>%
+  group_by(gene) %>% slice_min(FDR, n = 1, with_ties = FALSE) %>% ungroup() %>%
+  mutate(contrast = factor(contrast, levels = aml_ids), direction = factor(direction, levels = c("up", "down"))) %>%
+  arrange(contrast, direction, desc(abs(logFC))) %>% mutate(row_group = sprintf("%s %s", sub(" \\|.*$", "", contrast), direction))
+HAS_TOP <- nrow(top_de) > 0
+write.csv(top_de, file.path(TAB_DIR, "pseudobulk_top_DE_genes_heatmap.csv"), row.names = FALSE)
+knitr::kable(top_de %>% count(contrast = contrast_lab[as.character(contrast)], direction) %>% pivot_wider(names_from = direction, values_from = n, values_fill = 0),
+             caption = tabcap("pb-top-genes"))
+```
+
+```{r pb-heatmap-logfc, eval = HAS_TOP, fig.height=max(5, 0.13 * nrow(top_de) + 3), fig.width=11, fig.cap = if (HAS_TOP) figcap("pb-heatmap-logfc")}
+# log2FC of every top gene in every fitted contrast; dot = significant there.
+lfc_long <- imap_dfr(de[fitted_ids], ~ .x %>% filter(gene %in% top_de$gene) %>% transmute(gene, contrast = .y, logFC, sig = FDR < params$fdr_cutoff & abs(logFC) >= params$logfc_cutoff))
+wide <- function(v) lfc_long %>% select(gene, contrast, all_of(v)) %>% pivot_wider(names_from = contrast, values_from = all_of(v)) %>%
+  right_join(top_de %>% select(gene), by = "gene") %>% slice(match(top_de$gene, gene)) %>% column_to_rownames("gene") %>% as.matrix()
+lfc_mat <- wide("logFC"); sig_mat <- wide("sig")
+for (id in setdiff(fitted_ids, colnames(lfc_mat))) { lfc_mat <- cbind(lfc_mat, NA); colnames(lfc_mat)[ncol(lfc_mat)] <- id; sig_mat <- cbind(sig_mat, NA); colnames(sig_mat)[ncol(sig_mat)] <- id }
+lfc_mat <- lfc_mat[, fitted_ids, drop = FALSE]; sig_mat <- sig_mat[, fitted_ids, drop = FALSE]
+colnames(lfc_mat) <- contrast_lab[colnames(lfc_mat)]
+draw(Heatmap(pmax(pmin(lfc_mat, 4), -4), name = "log2FC", cluster_rows = FALSE, cluster_columns = FALSE, na_col = "white",
+             col = circlize::colorRamp2(c(-4, 0, 4), c("#2166AC", "white", "#B2182B")),
+             row_split = factor(top_de$row_group, levels = unique(top_de$row_group)), row_title_rot = 0, row_title_gp = grid::gpar(fontsize = 8),
+             column_split = factor(sub(":.*$", "", colnames(lfc_mat)), levels = group_levels), column_title_gp = grid::gpar(fontsize = 8),
+             row_names_gp = grid::gpar(fontsize = 7), column_names_gp = grid::gpar(fontsize = 8), column_names_rot = 40,
+             cell_fun = function(j, i, x, y, w, h, fill) if (isTRUE(sig_mat[i, j])) grid::grid.points(x, y, pch = 16, size = grid::unit(1.2, "mm")),
+             use_raster = FALSE))
+```
+
+```{r pb-heatmap-expr, eval = HAS_TOP, fig.height=max(5, 0.13 * nrow(top_de) + 3), fig.width=14, fig.cap = if (HAS_TOP) figcap("pb-heatmap-expr")}
+# The same genes on every used pseudobulk of the all-AML contrasts.
+hm_meta <- map_dfr(aml_ids, ~ side_meta(contrasts$group[contrasts$id == .x], "AML")) %>% distinct(sample, .keep_all = TRUE) %>%
+  mutate(analysis_group = factor(analysis_group, levels = group_levels), side = factor(ifelse(category == "Cancer", "AML", "normal"), levels = c("normal", "AML"))) %>%
+  arrange(analysis_group, side, desc(n_cells))
+y_hm <- calcNormFactors(DGEList(pb[, hm_meta$sample, drop = FALSE]))
+lc <- cpm(y_hm, log = TRUE, prior.count = 2)[intersect(top_de$gene, rownames(pb)), , drop = FALSE]
+z <- t(scale(t(lc))); z[is.na(z)] <- 0; z <- pmin(pmax(z, -2.5), 2.5)
+rg <- top_de$row_group[match(rownames(z), top_de$gene)]
+ha <- HeatmapAnnotation(side = hm_meta$side, genotype = hm_meta$genotype_group, cells = anno_barplot(hm_meta$n_cells, height = grid::unit(1, "cm")),
+                        col = list(side = c(normal = "#2171B5", AML = "#E31A1C"), genotype = geno_cols), annotation_name_gp = grid::gpar(fontsize = 8))
+draw(Heatmap(z, name = "z-score\n(logCPM)", cluster_rows = FALSE, cluster_columns = FALSE,
+             col = circlize::colorRamp2(c(-2.5, 0, 2.5), c("#2166AC", "white", "#B2182B")),
+             column_split = hm_meta$analysis_group, column_labels = hm_meta$donor, column_names_gp = grid::gpar(fontsize = 6), column_title_gp = grid::gpar(fontsize = 9),
+             row_split = factor(rg, levels = unique(top_de$row_group)), row_title_rot = 0, row_title_gp = grid::gpar(fontsize = 8),
+             row_names_gp = grid::gpar(fontsize = 7), top_annotation = ha, use_raster = FALSE))
+```
+
+## Pathway analysis (GSEA)
+
+Pre-ranked GSEA (fgsea) is run per contrast against MSigDB **Hallmark** and **Reactome**,
+and against the 30 curated **AML biology** panels (report 50). Genes are ranked by
+the limma moderated t. Positive NES means the pathway is higher in AML cells than in
+normal cells of the same group. Ribosomal protein genes are not ranked, so translation
+pathways are weaker by construction.
+
+```{r gsea}
+# Gene sets from msigdbr; AML biology panels from the curated file, tested
+# with their own minimum size (report 50).
+gs_list <- function(...) msigdbr::msigdbr(species = "Homo sapiens", ...) %>% distinct(gs_name, gene_symbol) %>% { split(.$gene_symbol, .$gs_name) }
+aml_sets_tbl <- read.csv(params$aml_gene_sets, stringsAsFactors = FALSE) %>% mutate(genes = str_split(genes, ";") %>% map(~ unique(str_trim(.x[.x != ""]))))
+stopifnot(!anyDuplicated(aml_sets_tbl$pathway))
+gene_sets <- list(Hallmark = gs_list(collection = "H"), Reactome = gs_list(collection = "C2", subcollection = "CP:REACTOME"),
+                  `AML biology` = setNames(aml_sets_tbl$genes, aml_sets_tbl$pathway))
+min_size <- c(Hallmark = params$gsea_min_size, Reactome = params$gsea_min_size, `AML biology` = params$aml_sets_min_size)
+
+# fgsea per contrast and collection (seeded: permutation p values).
+set.seed(1234)
+gsea <- imap_dfr(de, function(d, id) {
+  ranks <- d %>% filter(!is.na(t)) %>% distinct(gene, .keep_all = TRUE) %>% { setNames(.$t, .$gene) } %>% sort(decreasing = TRUE)
+  imap_dfr(gene_sets, ~ fgsea(pathways = .x, stats = ranks, minSize = min_size[[.y]], maxSize = params$gsea_max_size) %>%
+             as_tibble() %>% mutate(collection = .y, contrast = id))
+}) %>% mutate(leadingEdge = map_chr(leadingEdge, paste, collapse = ","),
+              pathway_label = ifelse(collection == "AML biology", pathway,
+                                     str_remove(pathway, "^(HALLMARK|REACTOME)_") %>% str_replace_all("_", " ") %>% str_to_sentence() %>% str_trunc(60)))
+write.csv(gsea, file.path(TAB_DIR, "pseudobulk_GSEA_vs_normal.csv"), row.names = FALSE)
+knitr::kable(gsea %>% filter(padj < params$fdr_cutoff) %>% count(contrast = contrast_lab[contrast], collection, direction = ifelse(NES > 0, "up in AML", "down in AML")) %>%
+               pivot_wider(names_from = direction, values_from = n, values_fill = 0),
+             caption = tabcap("gsea-summary"))
+```
+
+### Pathway heatmaps
+
+```{r gsea-heatmap, fig.height=14, fig.width=12, results="asis"}
+# One heatmap per collection: pathways picked from the all-AML contrasts,
+# NES shown in every fitted contrast, * = padj < fdr_cutoff.
+for (cl in names(gene_sets)) {
+  sig <- gsea %>% filter(collection == cl, padj < params$fdr_cutoff, contrast %in% aml_ids)
+  if (nrow(sig) == 0) { cat(sprintf("\n\nNo significant %s pathways in the all-AML contrasts.\n\n", cl)); next }
+  sel <- sig %>% group_by(contrast, up = NES > 0) %>% slice_max(abs(NES), n = params$n_pathways_plot, with_ties = FALSE) %>% ungroup() %>% pull(pathway) %>% unique()
+  pd <- gsea %>% filter(collection == cl, pathway %in% sel)
+  nes  <- pd %>% select(pathway_label, contrast, NES) %>% pivot_wider(names_from = contrast, values_from = NES) %>% column_to_rownames("pathway_label") %>% as.matrix()
+  padj <- pd %>% select(pathway_label, contrast, padj) %>% pivot_wider(names_from = contrast, values_from = padj) %>% column_to_rownames("pathway_label") %>% as.matrix()
+  cols_present <- intersect(fitted_ids, colnames(nes)); nes <- nes[, cols_present, drop = FALSE]; padj <- padj[rownames(nes), cols_present, drop = FALSE]
+  colnames(nes) <- contrast_lab[colnames(nes)]
+  nes_clust <- nes; nes_clust[is.na(nes_clust)] <- 0
+  cat(sprintf("\n\n#### %s\n\n", cl))
+  draw(Heatmap(nes, name = "NES", na_col = "grey92", col = circlize::colorRamp2(c(-3, 0, 3), c("#2166AC", "white", "#B2182B")),
+               cluster_rows = if (nrow(nes) > 1) hclust(dist(nes_clust)) else FALSE, cluster_columns = FALSE,
+               column_split = factor(sub(":.*$", "", colnames(nes)), levels = group_levels), column_title_gp = grid::gpar(fontsize = 8),
+               cell_fun = function(j, i, x, y, w, h, fill) if (!is.na(padj[i, j]) && padj[i, j] < params$fdr_cutoff)
+                 grid::grid.text("*", x, y, vjust = 0.75, gp = grid::gpar(fontsize = 12)),
+               row_names_gp = grid::gpar(fontsize = 8), row_names_max_width = unit(9, "cm"),
+               column_names_gp = grid::gpar(fontsize = 8), column_names_rot = 40, use_raster = FALSE))
+  cat(sprintf("\n\n%s\n\n", figcap("gsea-heatmap", sprintf("Collection: %s.", cl))))
+}
+```
+
+```{r gsea-table}
+DT::datatable(gsea %>% filter(padj < params$fdr_cutoff) %>% arrange(contrast, collection, desc(abs(NES))) %>%
+                transmute(contrast = contrast_lab[contrast], collection, pathway = pathway_label, NES = round(NES, 2), padj = signif(padj, 3), size, leadingEdge = str_trunc(leadingEdge, 80)),
+              rownames = FALSE, filter = "top", options = list(pageLength = 15, scrollX = TRUE), caption = dtcap("gsea-dt"))
+```
+
+### AML biology panels
+
+```{r gsea-aml-sizes}
+# Genes listed and genes ranked (= tested set size) per panel and contrast.
+aml_res <- gsea %>% filter(collection == "AML biology")
+knitr::kable(aml_sets_tbl %>% transmute(category, pathway, genes_listed = lengths(genes)) %>%
+               left_join(aml_res %>% transmute(pathway, contrast = contrast_lab[contrast], size) %>% pivot_wider(names_from = contrast, values_from = size), by = "pathway"),
+             caption = tabcap("aml-sizes"))
+```
+
+```{r panel-helpers}
+# Panel x contrast matrix in file order, every fitted contrast as a column
+# (NA where not tested).
+panel_matrix <- function(d, value) {
+  m <- d %>% select(pathway, contrast, all_of(value)) %>% pivot_wider(names_from = contrast, values_from = all_of(value)) %>%
+    right_join(aml_sets_tbl %>% select(pathway), by = "pathway") %>% slice(match(aml_sets_tbl$pathway, pathway)) %>% column_to_rownames("pathway") %>% as.matrix()
+  for (id in setdiff(fitted_ids, colnames(m))) { m <- cbind(m, NA); colnames(m)[ncol(m)] <- id }
+  m[, fitted_ids, drop = FALSE]
+}
+panel_heatmap <- function(val, star, name, lim) {
+  colnames(val) <- contrast_lab[colnames(val)]
+  draw(Heatmap(val, name = name, na_col = "grey92", col = circlize::colorRamp2(c(-lim, 0, lim), c("#2166AC", "white", "#B2182B")),
+               cluster_rows = FALSE, cluster_columns = FALSE,
+               row_split = factor(aml_sets_tbl$category, levels = unique(aml_sets_tbl$category)), row_title_rot = 0,
+               column_split = factor(sub(":.*$", "", colnames(val)), levels = group_levels), column_title_gp = grid::gpar(fontsize = 8),
+               row_title_gp = grid::gpar(fontsize = 8), row_names_gp = grid::gpar(fontsize = 8), row_names_max_width = unit(9, "cm"),
+               cell_fun = function(j, i, x, y, w, h, fill) if (!is.na(star[i, j]) && star[i, j] < params$fdr_cutoff)
+                 grid::grid.text("*", x, y, vjust = 0.75, gp = grid::gpar(fontsize = 12)),
+               column_names_gp = grid::gpar(fontsize = 8), column_names_rot = 40, use_raster = FALSE))
+}
+```
+
+```{r gsea-aml-heatmap, fig.height=10, fig.width=12, fig.cap = figcap("gsea-aml-heatmap")}
+panel_heatmap(panel_matrix(aml_res, "NES"), panel_matrix(aml_res, "padj"), "NES", 3)
+```
+
+```{r gsea-aml-table}
+DT::datatable(aml_res %>% left_join(aml_sets_tbl %>% select(pathway, category), by = "pathway") %>% arrange(category, pathway, contrast) %>%
+                transmute(category, pathway, comparison = contrast_lab[contrast], NES = round(NES, 2), padj = signif(padj, 3), size, leadingEdge),
+              rownames = FALSE, filter = "top", options = list(pageLength = 15, scrollX = TRUE), caption = dtcap("aml-dt"))
+```
+
+With 6-10 genes per panel, the fgsea NES is noisy. A more direct test scores each
+donor pseudobulk on the panel and compares the AML and normal donors' scores (report 50):
+
+```{r panel-score}
+# Panel score = mean over the panel's genes of z-scored logCPM across the
+# contrast's pseudobulks; limma ~ grp on the scores, BH within contrast.
+panel_score_test <- function(id) {
+  cc <- contrasts[contrasts$id == id, ]; m <- side_meta(cc$group, cc$set)
+  lc <- cpm(calcNormFactors(DGEList(pb[, m$sample, drop = FALSE])), log = TRUE, prior.count = 2)
+  z <- t(scale(t(lc)))
+  sets <- gene_sets$`AML biology`
+  n_ok <- map_int(sets, ~ sum(.x %in% rownames(z) & is.finite(z[intersect(.x, rownames(z)), 1])))
+  ok <- n_ok >= params$aml_sets_min_size
+  sc <- t(sapply(sets[ok], function(s) { zz <- z[intersect(s, rownames(z)), , drop = FALSE]; colMeans(zz[is.finite(zz[, 1]), , drop = FALSE]) }))
+  tt <- topTable(eBayes(lmFit(sc, model.matrix(~ grp, m))), coef = "grpAML", number = Inf, sort.by = "none")
+  list(test = tibble(pathway = rownames(tt), contrast = id, difference = tt$logFC, P.Value = tt$P.Value, FDR = tt$adj.P.Val, genes_used = n_ok[rownames(tt)]),
+       scores = as_tibble(sc, rownames = "pathway") %>% pivot_longer(-pathway, names_to = "sample", values_to = "score") %>%
+         left_join(m %>% select(sample, donor, grp, n_cells), by = "sample") %>% mutate(contrast = id))
+}
+ps <- map(setNames(fitted_ids, fitted_ids), panel_score_test)
+ps_test <- map_dfr(ps, "test"); ps_scores <- map_dfr(ps, "scores")
+write.csv(ps_test, file.path(TAB_DIR, "aml_biology_panel_score_test.csv"), row.names = FALSE)
+write.csv(ps_scores, file.path(TAB_DIR, "aml_biology_panel_scores_per_donor.csv"), row.names = FALSE)
+sig_panels <- ps_test %>% filter(FDR < params$fdr_cutoff) %>% group_by(pathway) %>% summarise(best = max(abs(difference)), .groups = "drop") %>%
+  arrange(desc(best)) %>% slice_head(n = 12) %>% pull(pathway)
+HAS_SIG_PANELS <- length(sig_panels) > 0
+if (!HAS_SIG_PANELS) cat("No panel score is significant in any contrast.\n")
+```
+
+```{r panel-score-heatmap, fig.height=10, fig.width=12, fig.cap = figcap("panel-score-heatmap")}
+panel_heatmap(panel_matrix(ps_test, "difference"), panel_matrix(ps_test, "FDR"), "score\ndifference\n(z)", 1.5)
+```
+
+```{r panel-score-donors, eval = HAS_SIG_PANELS, fig.height=10, fig.width=14, fig.cap = if (HAS_SIG_PANELS) figcap("panel-score-donors")}
+ggplot(ps_scores %>% filter(pathway %in% sig_panels) %>% mutate(pathway = factor(pathway, levels = sig_panels), comparison = factor(contrast_lab[contrast], levels = contrast_lab)),
+       aes(comparison, score, colour = grp)) +
+  geom_point(aes(size = n_cells), position = position_dodge(width = 0.6), alpha = 0.8) +
+  facet_wrap(~ pathway, ncol = 3, scales = "free_y") +
+  scale_colour_manual(values = c(normal = "#2171B5", AML = "#E31A1C"), name = NULL) +
+  scale_size_area(max_size = 4, labels = comma, name = "cells") + geom_hline(yintercept = 0, linetype = 3) +
+  labs(x = NULL, y = "panel score (mean z of logCPM)") +
+  theme(axis.text.x = element_text(angle = 40, hjust = 1, size = 7), strip.text = element_text(size = 8))
+```
+
+### AML biology panels: AUCell on the UMAP
+
+```{r aucell}
+# AUCell on raw counts of the lineage cells (ranking within each cell),
+# chunked to keep the dense ranking matrix small; cached on panels and cells.
+if (!requireNamespace("AUCell", quietly = TRUE)) stop("AUCell is not installed in this R: BiocManager::install('AUCell')")
+AUC_PATH <- file.path(CACHE_DIR, "aml_biology_aucell.rds")
+auc_key <- list(sets = gene_sets$`AML biology`, cells = sort(um$cell), max_rank = params$aucell_max_rank)
+AUC <- if (file.exists(AUC_PATH)) readRDS(AUC_PATH) else NULL
+if (is.null(AUC) || !identical(AUC$key, auc_key)) {
+  cnt <- LayerData(obj, assay = "RNA", layer = "counts")[, um$cell]
+  cnt <- cnt[Matrix::rowSums(cnt > 0) > 0, ]
+  max_rank <- ceiling(params$aucell_max_rank * nrow(cnt))
+  sets <- purrr::keep(gene_sets$`AML biology`, ~ sum(.x %in% rownames(cnt)) >= params$aml_sets_min_size) %>% map(~ intersect(.x, rownames(cnt)))
+  chunks <- split(colnames(cnt), ceiling(seq_len(ncol(cnt)) / params$aucell_chunk))
+  auc_mat <- do.call(cbind, map(chunks, function(cc) {
+    rk <- AUCell::AUCell_buildRankings(as.matrix(cnt[, cc, drop = FALSE]), plotStats = FALSE, verbose = FALSE)
+    SummarizedExperiment::assay(AUCell::AUCell_calcAUC(sets, rk, aucMaxRank = max_rank, verbose = FALSE))
+  }))
+  rm(cnt); invisible(gc(verbose = FALSE))
+  AUC <- list(key = auc_key, auc = auc_mat, max_rank = max_rank)
+  saveRDS(AUC, AUC_PATH)
+}
+```
+
+```{r aucell-umaps, fig.height=ceiling(nrow(AUC$auc) / 5) * 3.2, fig.width=16, fig.cap = figcap("aucell-umaps")}
+# One UMAP per panel, each on its own scale capped at its 99th percentile.
+panels <- intersect(aml_sets_tbl$pathway, rownames(AUC$auc))
+wrap_plots(map(panels, function(p) {
+  v <- AUC$auc[p, um$cell]
+  d <- um %>% select(UMAP1, UMAP2) %>% mutate(auc = pmin(v, quantile(v, 0.99))) %>% arrange(auc)
+  ggplot(d, aes(UMAP1, UMAP2, colour = auc)) + geom_point(size = 0.1) + scale_colour_viridis_c(option = "B", name = NULL) +
+    theme_void(base_size = 9) + labs(title = p, subtitle = aml_sets_tbl$category[match(p, aml_sets_tbl$pathway)]) +
+    theme(plot.title = element_text(face = "bold", size = 9), legend.key.width = unit(0.2, "cm"))
+}), ncol = 5)
+```
+
+# 6. CITE-seq: joint DSB
+
+All CITE-seq values here are **joint DSB**: one DSB call over the cells and empty droplets
+of all six runs, without pooled clipping. Report 53 adopted it (CITE_v2 objects,
+`CITE_DSB_joint` assay). Following report 53's usage rules:
+
+- AML vs normal is tested on **donor x group medians** with limma `~ run + category`.
+  The run term stays in, because joint DSB corrects only part of the run gain.
+- DSB 3 is **not** a positive gate on the joint scale, so no cells are gated here.
+- Report 53 found that joint DSB widens the run spread for some markers: CD33, CD34,
+  c-Kit, CD123, HLA-DR, CD3, CD4, NCAM and CD235ab. Read their intensities across runs
+  with care.
+
+Biotin staining failed in `r paste(params$biotin_failed_runs, collapse = " and ")`, so
+biotin values from those runs are removed everywhere.
+
+```{r cite-load}
+# Joint DSB of the lineage cells from the CITE_v2 object (assert_cite checks
+# the object carries the adopted normalisation), cached with the cell set
+# and the object's modification time.
+CITE_PATH <- file.path(CACHE_DIR, "joint_dsb_lineage.rds")
+cite_key <- list(cells = sort(um$cell), object_mtime = file.mtime(params$cite_object))
+CJ <- if (file.exists(CITE_PATH)) readRDS(CITE_PATH) else NULL
+if (is.null(CJ) || !identical(CJ$key, cite_key)) {
+  source("53_cite_assert.R")
+  o <- readRDS(params$cite_object)
+  prov <- assert_cite(o)
+  cells <- intersect(um$cell, colnames(o)[o$has_adt_joint])
+  X <- as.matrix(LayerData(o, assay = "CITE_DSB_joint", layer = "data")[, cells, drop = FALSE])
+  rm(o); invisible(gc(verbose = FALSE))
+  CJ <- list(key = cite_key, dsb = X, version = prov$version, caveats = prov$usage[["caveats"]])
+  saveRDS(CJ, CITE_PATH)
+}
+dsb <- CJ$dsb
+stopifnot(all(params$cite_markers %in% rownames(dsb)))
+# Biotin from the failed runs set to NA: dropped from every plot, median and test.
+fail_cells <- um$cell[um$run %in% params$biotin_failed_runs]
+dsb["biotin", intersect(colnames(dsb), fail_cells)] <- NA
+knitr::kable(um %>% mutate(has_joint = cell %in% colnames(dsb)) %>% group_by(analysis_group, category) %>%
+               summarise(cells = n(), with_joint_DSB = sum(has_joint), .groups = "drop"),
+             format.args = list(big.mark = ","), caption = tabcap("cite-coverage", sprintf("Object version %s.", CJ$version)))
+```
+
+```{r cite-umaps, fig.height=3.6 * ceiling(length(params$cite_markers) / 4), fig.width=16, fig.cap = figcap("cite-umaps")}
+# One UMAP per antibody: floor 0, cap at the 99th percentile of the
+# lineage's values; biotin of the failed runs not drawn at all.
+cite_umap <- function(marker) {
+  d <- um %>% select(cell, run, UMAP1, UMAP2) %>% mutate(value = dsb[marker, ][cell])
+  if (marker == "biotin") d <- d %>% filter(!run %in% params$biotin_failed_runs)
+  cap <- quantile(d$value, 0.99, na.rm = TRUE)
+  ggplot(d %>% filter(!is.na(value)) %>% mutate(value = pmin(pmax(value, 0), cap)) %>% arrange(value), aes(UMAP1, UMAP2, colour = value)) +
+    geom_point(data = d %>% filter(is.na(value)), colour = "grey92", size = 0.15) + geom_point(size = 0.15) +
+    scale_colour_viridis_c(option = "D", name = NULL) + theme_void(base_size = 11) +
+    labs(title = marker, subtitle = sprintf("joint DSB, 0 to %.1f", cap)) +
+    theme(plot.title = element_text(face = "bold"), legend.key.width = unit(0.25, "cm"))
+}
+wrap_plots(map(params$cite_markers, cite_umap), ncol = 4)
+```
+
+```{r cite-violin, fig.height=3 * ceiling(length(params$cite_markers) / 3), fig.width=15, fig.cap = figcap("cite-violin")}
+# Per group, AML vs normal cells, uncapped joint DSB.
+cite_long <- as_tibble(t(dsb[params$cite_markers, , drop = FALSE]), rownames = "cell") %>%
+  pivot_longer(-cell, names_to = "marker", values_to = "dsb") %>% filter(!is.na(dsb)) %>%
+  inner_join(um %>% select(cell, analysis_group, category), by = "cell") %>% mutate(marker = factor(marker, levels = params$cite_markers))
+ggplot(cite_long, aes(analysis_group, dsb, fill = category)) + geom_hline(yintercept = 0, linetype = 2, colour = "grey40") +
+  geom_violin(scale = "width", linewidth = 0.2, colour = "grey30", position = position_dodge(width = 0.85)) +
+  geom_boxplot(width = 0.12, outlier.shape = NA, fill = "white", linewidth = 0.3, position = position_dodge(width = 0.85)) +
+  facet_wrap(~ marker, scales = "free_y", ncol = 3) + scale_fill_manual(values = cat_cols, name = NULL) +
+  labs(x = NULL, y = "joint DSB") + theme(axis.text.x = element_text(angle = 30, hjust = 1), legend.position = "top")
+```
+
+## Surface-protein markers of the groups
+
+```{r cite-markers}
+# One-vs-rest Wilcoxon per antibody and group on joint DSB (script 50's base-R
+# implementation), NA values (biotin, failed runs) dropped per antibody.
+adt_keep <- rownames(dsb)[!grepl(ISOTYPE, rownames(dsb))]
+wilcox_ovr <- function(X, grp) {
+  grp <- as.character(grp)
+  map_dfr(rownames(X), function(a) {
+    x <- X[a, ]; ok <- !is.na(x); x <- x[ok]; gg <- grp[ok]; N <- length(x)
+    r <- rank(x); ties <- table(x); tie_corr <- sum(ties^3 - ties) / (N * (N - 1))
+    map_dfr(sort(unique(gg)), function(g) {
+      i <- gg == g; n1 <- sum(i); n2 <- N - n1
+      if (n1 == 0 || n2 == 0) return(NULL)
+      U <- sum(r[i]) - n1 * (n1 + 1) / 2; sd_u <- sqrt(n1 * n2 / 12 * ((N + 1) - tie_corr))
+      tibble(adt = a, group = g, delta_dsb = mean(x[i]) - mean(x[!i]), mean_dsb_group = mean(x[i]),
+             auc = U / (n1 * n2), pval = 2 * pnorm(-abs((U - n1 * n2 / 2) / sd_u)))
+    })
+  })
+}
+mk <- um %>% filter(cell %in% colnames(dsb))
+adt_markers <- wilcox_ovr(dsb[adt_keep, mk$cell], mk$analysis_group) %>% group_by(group) %>% mutate(padj = p.adjust(pval, "BH")) %>% ungroup() %>%
+  mutate(group = factor(group, levels = group_levels))
+write.csv(adt_markers, file.path(TAB_DIR, "group_cite_markers.csv"), row.names = FALSE)
+top_adt <- adt_markers %>% filter(padj < 0.05, delta_dsb > 0) %>% group_by(group) %>%
+  slice_max(delta_dsb, n = params$n_top_markers, with_ties = FALSE) %>% ungroup() %>%
+  group_by(adt) %>% slice_max(delta_dsb, n = 1, with_ties = FALSE) %>% ungroup() %>% arrange(group, desc(delta_dsb))
+knitr::kable(adt_markers %>% filter(padj < 0.05, delta_dsb > 0) %>% count(group, name = "significant_positive") %>%
+               left_join(top_adt %>% count(group, name = "in_heatmap"), by = "group"), caption = tabcap("cite-markers-summary"))
+DT::datatable(adt_markers %>% filter(padj < 0.05, delta_dsb > 0) %>% arrange(group, desc(delta_dsb)) %>%
+                mutate(across(c(delta_dsb, mean_dsb_group, auc), ~ round(.x, 2)), padj = signif(padj, 3)) %>% select(-pval),
+              rownames = FALSE, filter = "top", options = list(pageLength = 15), caption = dtcap("cite-markers-dt"))
+```
+
+```{r cite-marker-heatmap, fig.height=10, fig.width=12, fig.cap = figcap("cite-marker-heatmap")}
+# Same sampled cells as the RNA heatmap (those with joint values).
+hc <- hm_cells %>% filter(cell %in% colnames(dsb))
+z_adt <- t(scale(t(dsb[top_adt$adt, hc$cell, drop = FALSE]))); z_adt[is.na(z_adt)] <- 0; z_adt <- pmin(pmax(z_adt, -2.5), 2.5)
+ha <- HeatmapAnnotation(group = hc$analysis_group, sample = hc$category, col = list(group = group_cols, sample = cat_cols), annotation_name_gp = grid::gpar(fontsize = 8))
+draw(Heatmap(z_adt, name = "z-score\n(joint DSB)", cluster_rows = FALSE, cluster_columns = FALSE, show_column_names = FALSE,
+             column_split = hc$analysis_group, row_split = top_adt$group, top_annotation = ha,
+             row_names_gp = grid::gpar(fontsize = 9), row_title_gp = grid::gpar(fontsize = 9), column_title_gp = grid::gpar(fontsize = 9),
+             col = circlize::colorRamp2(c(-2.5, 0, 2.5), c("#2166AC", "white", "#B2182B")), use_raster = FALSE))
+```
+
+## Surface protein, AML vs normal
+
+```{r cite-de}
+# Per group: donor medians of joint DSB over >= cite_min_cells cells, limma
+# ~ run + category (report 53). NA medians (biotin of failed runs) are
+# handled per antibody by limma. Skipped with < 2 donors on a side or if
+# category is not estimable next to run.
+cite_de <- list(); cite_sum <- list()
+for (g in group_levels) {
+  cg <- um %>% filter(analysis_group == g, cell %in% colnames(dsb))
+  dn <- cg %>% count(donor, run, category) %>% filter(n >= params$cite_min_cells)
+  if (sum(dn$category == "Cancer") < 2 || sum(dn$category == "Normal") < 2) {
+    cite_sum[[g]] <- tibble(group = g, AML_donors = sum(dn$category == "Cancer"), normal_donors = sum(dn$category == "Normal"), proteins = NA, up = NA, down = NA, note = "skipped: < 2 donors on a side"); next }
+  med <- sapply(as.character(dn$donor), function(d) apply(dsb[adt_keep, cg$cell[cg$donor == d], drop = FALSE], 1, median, na.rm = TRUE))
+  med[!is.finite(med)] <- NA
+  dd <- dn %>% mutate(run = droplevels(factor(run)), category = factor(category, levels = c("Normal", "Cancer")))
+  design <- model.matrix(~ run + category, dd)
+  # Few donors: run + category can use up every donor (no residual df) or
+  # absorb category into run; such groups are skipped, not fitted.
+  rk <- qr(design)$rank
+  if (rk < ncol(design) || nrow(design) <= rk) {
+    cite_sum[[g]] <- tibble(group = g, AML_donors = sum(dd$category == "Cancer"), normal_donors = sum(dd$category == "Normal"), proteins = NA, up = NA, down = NA,
+                            note = if (rk < ncol(design)) "skipped: category not estimable next to run" else "skipped: no residual df next to run"); next }
+  fit <- suppressWarnings(eBayes(lmFit(med, design)))
+  tt <- topTable(fit, coef = "categoryCancer", number = Inf) %>% rownames_to_column("adt") %>% rename(FDR = adj.P.Val) %>% mutate(group = g)
+  cite_de[[g]] <- tt
+  cite_sum[[g]] <- tibble(group = g, AML_donors = sum(dd$category == "Cancer"), normal_donors = sum(dd$category == "Normal"), proteins = nrow(tt),
+                          up = sum(tt$FDR < params$fdr_cutoff & tt$logFC > 0), down = sum(tt$FDR < params$fdr_cutoff & tt$logFC < 0),
+                          note = sprintf("runs: %s", paste(levels(dd$run), collapse = ", ")))
+}
+write.csv(bind_rows(cite_de), file.path(TAB_DIR, "cite_joint_dsb_AML_vs_normal.csv"), row.names = FALSE)
+HAS_CITE_DE <- length(cite_de) > 0
+knitr::kable(bind_rows(cite_sum), caption = tabcap("cite-de-summary"))
+DT::datatable(bind_rows(cite_de) %>% filter(FDR < params$fdr_cutoff) %>% arrange(group, FDR) %>%
+                transmute(group, adt, logFC = round(logFC, 2), t = round(t, 2), FDR = signif(FDR, 3)),
+              rownames = FALSE, filter = "top", options = list(pageLength = 15), caption = dtcap("cite-de-dt"))
+```
+
+```{r cite-de-volcano, eval = HAS_CITE_DE, fig.height=4.5 * ceiling(max(1, length(cite_de)) / 2), fig.width=13, fig.cap = if (HAS_CITE_DE) figcap("cite-de-volcano")}
+# One volcano per group; significant antibodies and the 5 lowest p labelled.
+wrap_plots(imap(cite_de, function(d, g) {
+  d <- d %>% mutate(sig = FDR < params$fdr_cutoff)
+  ggplot(d, aes(logFC, -log10(P.Value), colour = sig)) + geom_point(size = 1) +
+    geom_text_repel(data = d %>% filter(sig | rank(P.Value) <= 5), aes(label = adt), size = 2.8, colour = "black", max.overlaps = 40) +
+    scale_colour_manual(values = c(`TRUE` = "black", `FALSE` = "grey65"), guide = "none") + geom_vline(xintercept = 0, linetype = 3) +
+    labs(title = sprintf("%s (%d at FDR < %g)", g, sum(d$sig), params$fdr_cutoff), x = "median joint DSB, AML - normal", y = "-log10 p")
+}), ncol = 2)
+```
+
+```{r cite-de-heatmap, eval = HAS_CITE_DE, fig.height=max(4, 1.2 + 0.5 * length(cite_de)), fig.width=14, fig.cap = if (HAS_CITE_DE) figcap("cite-de-heatmap")}
+# t of the 30 antibodies with the largest |t| in any group; dot = FDR < cut-off.
+cd <- bind_rows(cite_de)
+sel <- cd %>% group_by(adt) %>% summarise(m = max(abs(t)), .groups = "drop") %>% slice_max(m, n = 30, with_ties = FALSE) %>% pull(adt)
+tm <- cd %>% filter(adt %in% sel) %>% select(group, adt, t) %>% pivot_wider(names_from = adt, values_from = t) %>% column_to_rownames("group") %>% as.matrix()
+fm <- cd %>% filter(adt %in% sel) %>% select(group, adt, FDR) %>% pivot_wider(names_from = adt, values_from = FDR) %>% column_to_rownames("group") %>% as.matrix()
+fm <- fm[rownames(tm), colnames(tm), drop = FALSE]
+draw(Heatmap(tm, name = "t", na_col = "grey92", col = circlize::colorRamp2(c(-6, 0, 6), c("#2166AC", "white", "#B2182B")),
+             cluster_rows = FALSE, cluster_columns = ncol(tm) > 1,
+             cell_fun = function(j, i, x, y, w, h, fill) if (!is.na(fm[i, j]) && fm[i, j] < params$fdr_cutoff) grid::grid.points(x, y, pch = 16, size = grid::unit(1.5, "mm")),
+             row_names_gp = grid::gpar(fontsize = 9), column_names_gp = grid::gpar(fontsize = 8), use_raster = FALSE))
+```
+
+# 7. Novel isoforms: common in AML cells of a group, rare in normal cells
+
+This section uses script 51.1's penetrance rules, with each group's AML cells compared
+with **normal-donor cells of the same group**:
+
+- **penetrance:** % of the group's AML cells with at least one count of the isoform;
+- **matched normal penetrance:** the same % in normal-donor cells of the group;
+- **all-normal penetrance:** the same % in every normal-donor cell of any cell type;
+- **score:** penetrance minus matched normal penetrance;
+- **rule:** both normal penetrances at most `r params$max_normal_pct`%, and penetrance
+  at least `r params$min_fold` times the matched normal.
+
+Novel isoforms of known genes only (novel genes and UTR-only isoforms removed). An
+isoform counts as present at >= `r params$min_counts` counts over the group's AML cells.
+"Surface" means a Bordeleau 2024 SPAT score > `r params$spat_min`. There are no tests
+and no batch correction.
+
+```{r iso-sums}
+# One pass over the full isoform matrix (script 46 cache, copied to local
+# disk first because the mount drops, as script 51). Per isoform: summed
+# counts and expressing cells per analysis group x donor (AML and normal),
+# and over all normal-donor cells (also per normal donor); per-cell counts
+# over the lineage for novel isoforms present in an AML group. Cached on the
+# cell set and settings.
+SUM_PATH <- file.path(CACHE_DIR, "isoform_group_sums.rds")
+iso_class <- fread(file.path(params$iso_dir, "isoform_classification.tsv.gz"))
+normal_all_cells <- md$cell[md$category == "Normal"]
+sum_key <- list(cells = sort(um$cell), normal = sort(normal_all_cells), min_counts = params$min_counts, drop = params$iso_drop_categories)
+ISO <- if (file.exists(SUM_PATH)) readRDS(SUM_PATH) else NULL
+if (is.null(ISO) || !identical(ISO$key, sum_key)) {
+  src <- file.path(params$iso_cache, "isoform_counts_all.rds"); local_rds <- tempfile(fileext = ".rds")
+  stopifnot(file.copy(src, local_rds), file.size(local_rds) == file.size(src))
+  counts_all <- readRDS(local_rds); unlink(local_rds)
+  keep_iso <- rownames(counts_all) %in% iso_class$merged_id[!iso_class$category %in% params$iso_drop_categories]
+  ind <- function(f) { X <- Matrix::sparse.model.matrix(~ 0 + f, data.frame(f = factor(f))); colnames(X) <- sub("^f", "", colnames(X)); X }
+  lc_tab <- um %>% filter(cell %in% colnames(counts_all)) %>% mutate(unit = paste(analysis_group, donor, sep = "||"))
+  m <- counts_all[keep_iso, lc_tab$cell]
+  # Isoforms never seen in the lineage or in normal cells are dropped to keep
+  # the dense per-unit matrices small.
+  nall <- md %>% filter(cell %in% normal_all_cells, cell %in% colnames(counts_all))
+  xn <- counts_all[keep_iso, nall$cell]
+  seen <- Matrix::rowSums(m) > 0 | Matrix::rowSums(xn) > 0
+  m <- m[seen, ]; xn <- xn[seen, ]
+  K <- ind(lc_tab$unit); Kn <- ind(nall$donor)
+  sums_unit <- as.matrix(m %*% K); n_expr_unit <- as.matrix((m > 0) %*% K)
+  unit_meta <- tibble(unit = colnames(K), analysis_group = sub("\\|\\|.*$", "", colnames(K)), donor = sub("^.*\\|\\|", "", colnames(K)),
+                      n_cells = colSums(K), lib = colSums(sums_unit)) %>% left_join(donor_meta %>% select(donor, category), by = "donor")
+  normal_all <- list(sum = Matrix::rowSums(xn), n_expr = Matrix::rowSums(xn > 0), n_cells = ncol(xn), lib = sum(xn),
+                     donor_n_expr = as.matrix((xn > 0) %*% Kn), donor_n_cells = colSums(Kn))
+  # Per-cell lineage counts for novel isoforms present in any AML group.
+  aml_cols <- unit_meta$category == "Cancer"
+  present_any <- sapply(group_levels, function(g) rowSums(sums_unit[, aml_cols & unit_meta$analysis_group == g, drop = FALSE])) %>% apply(1, max) >= params$min_counts
+  novel_ids <- iso_class$merged_id[iso_class$novel & iso_class$category != "novel_gene"]
+  prov <- rownames(m)[present_any & rownames(m) %in% novel_ids]
+  ISO <- list(key = sum_key, sums_unit = sums_unit, n_expr_unit = n_expr_unit, unit_meta = unit_meta, normal_all = normal_all,
+              cell_counts = m[prov, , drop = FALSE])
+  rm(counts_all, m, xn); invisible(gc(verbose = FALSE))
+  saveRDS(ISO, SUM_PATH)
+}
+um_iso <- ISO$unit_meta
+
+# Group-level sums for one side (AML or normal donors).
+side_sum <- function(M, g, cat) rowSums(M[, um_iso$analysis_group == g & um_iso$category == cat, drop = FALSE])
+side_n <- function(v, g, cat) sum(um_iso[[v]][um_iso$analysis_group == g & um_iso$category == cat])
+knitr::kable(bind_rows(map_dfr(group_levels, ~ tibble(population = c(paste(.x, "AML"), paste(.x, "normal")),
+                                                      cells = c(side_n("n_cells", .x, "Cancer"), side_n("n_cells", .x, "Normal")),
+                                                      lib = c(side_n("lib", .x, "Cancer"), side_n("lib", .x, "Normal")))),
+                       tibble(population = "all normal-donor cells", cells = ISO$normal_all$n_cells, lib = ISO$normal_all$lib)) %>%
+               mutate(isoform_counts_per_cell = round(lib / pmax(cells, 1))) %>% select(-lib),
+             format.args = list(big.mark = ","), caption = tabcap("iso-depth"))
+```
+
+```{r iso-long}
+# Per novel isoform x group (present in the group's AML cells): penetrance,
+# matched and all-normal penetrance, CPM, donor support, score, fold,
+# surface and gene context (gene silent in all normal cells or not).
+nov_ids <- iso_class$merged_id[iso_class$novel & iso_class$category != "novel_gene"]
+ann <- iso_class %>% select(merged_id, gene_id, gene_name, category, n_exons)
+surf <- fread(file.path(params$protein_db, "proteome_gene_summary.csv")) %>%
+  transmute(gene_name = gene, SPAT = Bordeleau_SPAT_score, bordeleau_pct_AML = Bordeleau_surface_pct_AML, bordeleau_class = Bordeleau_AML_surface_class)
+surface_genes <- surf$gene_name[!is.na(surf$SPAT) & surf$SPAT > params$spat_min]
+gene_norm <- tibble(merged_id = rownames(ISO$sums_unit), s = ISO$normal_all$sum) %>% left_join(ann %>% select(merged_id, gene_id), by = "merged_id") %>%
+  group_by(gene_id) %>% summarise(gene_cpm_all_normal = 1e6 * sum(s) / ISO$normal_all$lib, .groups = "drop")
+long <- map_dfr(group_levels, function(g) {
+  a_sum <- side_sum(ISO$sums_unit, g, "Cancer"); a_exp <- side_sum(ISO$n_expr_unit, g, "Cancer")
+  n_exp <- side_sum(ISO$n_expr_unit, g, "Normal"); n_cells_n <- side_n("n_cells", g, "Normal")
+  aml_units <- um_iso$analysis_group == g & um_iso$category == "Cancer"
+  tibble(merged_id = rownames(ISO$sums_unit), group = g, counts = a_sum, cpm = 1e6 * a_sum / max(side_n("lib", g, "Cancer"), 1),
+         pen = 100 * a_exp / max(side_n("n_cells", g, "Cancer"), 1),
+         pen_normal_matched = if (n_cells_n > 0) 100 * n_exp / n_cells_n else NA_real_,
+         pen_normal_all = 100 * ISO$normal_all$n_expr / ISO$normal_all$n_cells,
+         donors_detected = rowSums(ISO$sums_unit[, aml_units, drop = FALSE] > 0), donors_in_group = sum(aml_units))
+}) %>% filter(merged_id %in% nov_ids, counts >= params$min_counts, !is.na(pen_normal_matched)) %>%
+  left_join(ann, by = "merged_id") %>% left_join(gene_norm, by = "gene_id") %>%
+  mutate(group = factor(group, levels = group_levels), score = pen - pen_normal_matched,
+         fold = (pen + params$pseudo_pct) / (pen_normal_matched + params$pseudo_pct), surface = gene_name %in% surface_genes,
+         gene_context = ifelse(gene_cpm_all_normal == 0, "gene silent in normal", "isoform switch (gene expressed in normal)"))
+cat(sprintf("%s novel isoform x group combinations present (%s distinct isoforms)\n", comma(nrow(long)), comma(n_distinct(long$merged_id))))
+```
+
+```{r iso-pen-scatter, fig.height=5 * ceiling(length(group_levels) / 5), fig.width=3.2 * min(5, length(group_levels)) + 1, fig.cap = figcap("iso-pen-scatter")}
+ggplot(long %>% arrange(surface), aes(pen_normal_matched + params$pseudo_pct, pen + params$pseudo_pct, colour = surface)) +
+  geom_point(size = 0.6, alpha = 0.6) + geom_abline(slope = 1, intercept = log10(params$min_fold), linetype = 3) +
+  scale_x_log10() + scale_y_log10() + facet_wrap(~ group, ncol = 5) +
+  scale_colour_manual(values = c(`TRUE` = "firebrick3", `FALSE` = "grey70"), labels = c(`TRUE` = sprintf("surface (SPAT > %g)", params$spat_min), `FALSE` = "other"), name = NULL) +
+  labs(x = sprintf("%% normal cells of the group with counts (+%g)", params$pseudo_pct), y = sprintf("%% AML cells of the group with counts (+%g)", params$pseudo_pct)) +
+  theme(legend.position = "top")
+```
+
+```{r iso-sweep, results="asis"}
+# Grid of (max normal %, min penetrance) per group, all genes and surface
+# genes; "max normal" applies to both normal sets.
+sweep <- expand_grid(max_normal = params$sweep_normal_pct, min_pen = params$sweep_min_pen) %>%
+  mutate(res = map2(max_normal, min_pen, function(mn, mp) long %>% filter(pen >= mp, pen_normal_matched <= mn, pen_normal_all <= mn) %>%
+                      group_by(group) %>% summarise(all_genes = n(), surface = sum(surface), .groups = "drop"))) %>%
+  unnest(res) %>% complete(max_normal, min_pen, group, fill = list(all_genes = 0L, surface = 0L))
+write.csv(sweep, file.path(TAB_DIR, "isoform_threshold_sweep.csv"), row.names = FALSE)
+for (what in c("all_genes", "surface")) {
+  cat(knitr::kable(sweep %>% mutate(col = factor(sprintf("normal <= %g%%", max_normal), levels = sprintf("normal <= %g%%", params$sweep_normal_pct))) %>%
+                     select(group, min_pen, col, all_of(what)) %>% arrange(col) %>% pivot_wider(names_from = col, values_from = all_of(what)) %>%
+                     arrange(group, min_pen) %>% rename(`min penetrance %` = min_pen),
+                   caption = tabcap("iso-sweep", ifelse(what == "surface", sprintf("Surface genes (SPAT > %g).", params$spat_min), "All genes."))),
+      sep = "\n"); cat("\n\n")
+}
+```
+
+```{r iso-sweep-plot, fig.height=5 * ceiling(length(group_levels) / 5), fig.width=3.2 * min(5, length(group_levels)) + 1, fig.cap = figcap("iso-sweep-plot")}
+ggplot(sweep, aes(max_normal, surface, colour = factor(min_pen))) + geom_line() + geom_point() + facet_wrap(~ group, ncol = 5) +
+  scale_x_continuous(trans = scales::pseudo_log_trans(sigma = 0.1), breaks = params$sweep_normal_pct) +
+  geom_hline(yintercept = params$n_per_group, linetype = 3) + scale_colour_viridis_d(end = 0.85, name = "min\npenetrance %") +
+  labs(x = "max % normal cells with counts (both normal sets)", y = "surface-gene novel isoforms")
+```
+
+```{r iso-select}
+# Candidates passing the rule, ranked by score within group; up to
+# n_per_group surface-gene and any-gene isoforms per group.
+pass <- long %>% filter(pen_normal_matched <= params$max_normal_pct, pen_normal_all <= params$max_normal_pct, fold >= params$min_fold) %>% arrange(group, desc(score))
+top_surface <- pass %>% filter(surface) %>% group_by(group) %>% slice_head(n = params$n_per_group) %>% ungroup() %>% left_join(surf, by = "gene_name")
+top_any <- pass %>% group_by(group) %>% slice_head(n = params$n_per_group) %>% ungroup() %>% left_join(surf, by = "gene_name")
+write.csv(pass %>% left_join(surf, by = "gene_name"), file.path(TAB_DIR, "novel_isoforms_passing_rule.csv"), row.names = FALSE)
+write.csv(top_surface, file.path(TAB_DIR, "top_surface_per_group.csv"), row.names = FALSE)
+write.csv(top_any, file.path(TAB_DIR, "top_any_per_group.csv"), row.names = FALSE)
+HAS_SURF <- nrow(top_surface) > 0
+knitr::kable(pass %>% group_by(group) %>% summarise(passing = n(), passing_surface = sum(surface), genes = n_distinct(gene_id), .groups = "drop") %>%
+               left_join(top_surface %>% count(group, name = "surface_reported"), by = "group"), caption = tabcap("iso-pass"))
+show_cols <- function(d) d %>% transmute(group, gene_name, merged_id, category, n_exons, pen = round(pen, 1),
+                                         pen_normal_matched = round(pen_normal_matched, 2), pen_normal_all = round(pen_normal_all, 2), score = round(score, 1),
+                                         fold = round(fold, 1), cpm = round(cpm, 1), donors = sprintf("%d/%d", donors_detected, donors_in_group),
+                                         SPAT, bordeleau_pct_AML, gene_context)
+DT::datatable(show_cols(top_surface), rownames = FALSE, options = list(pageLength = 25, scrollX = TRUE, dom = "t"), caption = dtcap("iso-top-surface"))
+DT::datatable(show_cols(top_any), rownames = FALSE, options = list(pageLength = 25, scrollX = TRUE, dom = "t"), caption = dtcap("iso-top-any"))
+```
+
+```{r iso-donor-support, eval = HAS_SURF, fig.height=6, fig.width=13, fig.cap = if (HAS_SURF) figcap("iso-donor-support")}
+# Per donor penetrance of each surface candidate in its group, AML vs normal.
+dp <- pmap_dfr(top_surface %>% select(merged_id, group, gene_name), function(merged_id, group, gene_name) {
+  u <- um_iso %>% filter(analysis_group == group)
+  tibble(donor = u$donor, pen = 100 * ISO$n_expr_unit[merged_id, u$unit] / u$n_cells, n = u$n_cells,
+         side = ifelse(u$category == "Cancer", "AML", "normal (same group)")) %>%
+    mutate(label = sprintf("%s\n%s", gene_name, merged_id), group = group)
+})
+ggplot(dp, aes(label, pen, colour = side, size = n)) + geom_point(alpha = 0.7, position = position_jitter(width = 0.15, height = 0, seed = 1)) +
+  facet_wrap(~ group, scales = "free_x", nrow = 1) + scale_size_area(max_size = 5, name = "cells") +
+  scale_colour_manual(values = c(AML = "firebrick3", `normal (same group)` = "steelblue4"), name = NULL) +
+  labs(x = NULL, y = "% of the donor's cells with counts") + theme(axis.text.x = element_text(angle = 60, hjust = 1, size = 7))
+```
+
+```{r iso-umaps, eval = HAS_SURF, fig.height=3.6 * ceiling(max(1, nrow(top_surface)) / 4), fig.width=14, fig.cap = if (HAS_SURF) figcap("iso-umaps")}
+wrap_plots(map(seq_len(nrow(top_surface)), function(i) {
+  id <- top_surface$merged_id[i]; v <- ISO$cell_counts[id, ]
+  d <- um %>% select(cell, UMAP1, UMAP2) %>% mutate(n = replace_na(unname(v[cell]), 0)) %>% arrange(n)
+  ggplot(d, aes(UMAP1, UMAP2)) + geom_point(data = filter(d, n == 0), colour = "grey88", size = 0.15) +
+    geom_point(data = filter(d, n > 0), aes(colour = n), size = 0.5) + scale_colour_viridis_c(option = "C", end = 0.9, name = "counts") +
+    theme_void(base_size = 9) + labs(title = top_surface$gene_name[i], subtitle = sprintf("%s | %s | %.1f%% vs %.2f%%", id, top_surface$group[i], top_surface$pen[i], top_surface$pen_normal_matched[i])) +
+    theme(plot.title = element_text(face = "bold", colour = group_cols[[as.character(top_surface$group[i])]]), legend.key.width = unit(0.2, "cm"))
+}), ncol = 4)
+```
+
+## Gene and isoform context of the candidates
+
+For each surface candidate's gene (plus any genes in `extra_follow_up`), every isoform
+is counted in the group's AML cells, in normal cells of the same group, and in all
+normal-donor cells. This separates an isoform switch from a change in the whole gene
+(script 51.1, section 5).
+
+```{r follow-up}
+# Follow-up genes and all their isoforms (UTR-only removed); focus isoform =
+# the candidate (or, for extra genes, the best-scoring novel isoform).
+fu_genes <- unique(c(top_surface$gene_name, params$extra_follow_up))
+HAS_FU <- length(fu_genes) > 0
+if (HAS_FU) {
+  fu_iso <- iso_class %>% filter(gene_name %in% fu_genes, category != "UTR") %>%
+    mutate(iso_type = case_when(novel ~ "novel", category == "canonical" ~ "canonical", TRUE ~ "annotated"))
+  focus <- bind_rows(top_surface %>% select(gene_name, merged_id, group),
+                     long %>% filter(gene_name %in% setdiff(params$extra_follow_up, top_surface$gene_name)) %>%
+                       group_by(gene_name) %>% slice_max(score, n = 1, with_ties = FALSE) %>% ungroup() %>% select(gene_name, merged_id, group)) %>%
+    mutate(group = as.character(group))
+  # Populations: AML and normal cells of each group, and all normal cells.
+  pops <- c(unlist(map(group_levels, ~ setNames(list(um$cell[um$analysis_group == .x & um$category == "Cancer"],
+                                                     um$cell[um$analysis_group == .x & um$category == "Normal"]),
+                                                c(paste(.x, "AML"), paste(.x, "normal")))), recursive = FALSE),
+            list(`all normal cells` = normal_all_cells))
+  pop_levels <- names(pops)
+  # Per-cell counts of these isoforms from the full matrix (second read,
+  # cached on the isoform and cell sets).
+  FU_PATH <- file.path(CACHE_DIR, "follow_up_isoform_cells.rds")
+  fu_cells <- unique(unlist(pops))
+  fu_key <- list(ids = sort(fu_iso$merged_id), cells = sort(fu_cells))
+  FU <- if (file.exists(FU_PATH)) readRDS(FU_PATH) else NULL
+  if (is.null(FU) || !identical(attr(FU, "key"), fu_key)) {
+    src <- file.path(params$iso_cache, "isoform_counts_all.rds"); local_rds <- tempfile(fileext = ".rds")
+    stopifnot(file.copy(src, local_rds), file.size(local_rds) == file.size(src))
+    counts_all <- readRDS(local_rds); unlink(local_rds)
+    FU <- counts_all[intersect(fu_iso$merged_id, rownames(counts_all)), intersect(fu_cells, colnames(counts_all)), drop = FALSE]
+    attr(FU, "key") <- fu_key
+    rm(counts_all); invisible(gc(verbose = FALSE))
+    saveRDS(FU, FU_PATH)
+  }
+  fu_iso <- fu_iso %>% filter(merged_id %in% rownames(FU))
+  # Gene penetrance, isoform penetrance, share and conditional penetrance per
+  # gene x population.
+  pop_stats <- map_dfr(pop_levels, function(p) {
+    cs <- intersect(pops[[p]], colnames(FU)); X <- FU[, cs, drop = FALSE]
+    map_dfr(fu_genes, function(g) {
+      ids <- fu_iso$merged_id[fu_iso$gene_name == g]
+      if (!length(ids) || !length(cs)) return(NULL)
+      Xg <- X[ids, , drop = FALSE]; gene_tot <- colSums(Xg); gene_pos <- gene_tot > 0
+      tibble(gene_name = g, population = p, merged_id = ids, cells = length(cs), gene_pen = 100 * mean(gene_pos),
+             iso_pen = 100 * Matrix::rowSums(Xg > 0) / length(cs),
+             iso_share = if (sum(gene_tot) > 0) Matrix::rowSums(Xg) / sum(gene_tot) else NA_real_,
+             cond_pen = if (any(gene_pos)) 100 * Matrix::rowSums(Xg[, gene_pos, drop = FALSE] > 0) / sum(gene_pos) else NA_real_)
+    })
+  }) %>% left_join(fu_iso %>% select(merged_id, iso_type), by = "merged_id") %>% mutate(population = factor(population, levels = pop_levels))
+  write.csv(pop_stats, file.path(TAB_DIR, "follow_up_gene_isoform_context.csv"), row.names = FALSE)
+  # Focus isoform: AML cells of its group vs normal cells of the group vs all normal.
+  fs <- focus %>% left_join(pop_stats, by = c("gene_name", "merged_id"), relationship = "many-to-many") %>%
+    mutate(side = case_when(population == paste(group, "AML") ~ "AML", population == paste(group, "normal") ~ "matched normal",
+                            population == "all normal cells" ~ "all normal")) %>% filter(!is.na(side)) %>%
+    select(gene_name, merged_id, group, side, gene_pen, iso_pen, cond_pen, iso_share) %>%
+    pivot_wider(names_from = side, values_from = c(gene_pen, iso_pen, cond_pen, iso_share), names_glue = "{.value}__{side}")
+}
+```
+
+```{r follow-up-table, eval = HAS_FU}
+DT::datatable(fs %>% mutate(across(where(is.numeric), ~ round(.x, 2))), rownames = FALSE, options = list(pageLength = 25, scrollX = TRUE), caption = dtcap("iso-context"))
+```
+
+```{r iso-gene-vs-cond, eval = HAS_FU, fig.height=6, fig.width=12, fig.cap = if (HAS_FU) figcap("iso-gene-vs-cond")}
+gp <- fs %>% select(gene_name, merged_id, group, starts_with("gene_pen__"), starts_with("cond_pen__")) %>%
+  pivot_longer(-c(gene_name, merged_id, group), names_to = c(".value", "side"), names_sep = "__") %>%
+  filter(side %in% c("AML", "matched normal")) %>% mutate(label = paste(gene_name, merged_id))
+ggplot(gp, aes(gene_pen, cond_pen, colour = side, group = paste(label, group))) + geom_line(colour = "grey70") + geom_point(size = 2.5) +
+  ggrepel::geom_text_repel(data = filter(gp, side == "AML"), aes(label = paste0(gene_name, " (", group, ")")), size = 2.8, colour = "black", max.overlaps = 40) +
+  scale_colour_manual(values = c(AML = "firebrick3", `matched normal` = "steelblue4"), name = NULL) +
+  labs(x = "% cells expressing the gene (any isoform)", y = "% of gene-expressing cells with the focus isoform")
+```
+
+```{r iso-usage, eval = HAS_FU, fig.height=4 * ceiling(max(1, length(fu_genes)) / 3), fig.width=15, fig.cap = if (HAS_FU) figcap("iso-usage")}
+major <- pop_stats %>% group_by(merged_id) %>% filter(any(replace_na(iso_share, 0) >= params$usage_min_share)) %>% ungroup() %>% distinct(merged_id) %>% pull()
+us <- pop_stats %>% mutate(iso = ifelse(merged_id %in% major, merged_id, "other isoforms"),
+                           kind = case_when(merged_id %in% focus$merged_id ~ "focus novel", iso == "other isoforms" ~ "other isoforms",
+                                            iso_type == "novel" ~ "other novel", iso_type == "canonical" ~ "canonical", TRUE ~ "annotated")) %>%
+  group_by(gene_name, population, iso, kind) %>% summarise(share = sum(iso_share, na.rm = TRUE), gene_pen = first(gene_pen), .groups = "drop")
+kind_cols <- c(`focus novel` = "#D7301F", `other novel` = "#FDAE61", canonical = "#08306B", annotated = "#6BAED6", `other isoforms` = "grey80")
+ggplot(us, aes(population, share, fill = kind, group = iso)) + geom_col(colour = "white", linewidth = 0.2) +
+  geom_text(data = us %>% distinct(gene_name, population, gene_pen), aes(population, 1.04, label = sprintf("%.0f%%", gene_pen)), inherit.aes = FALSE, size = 2.4) +
+  facet_wrap(~ gene_name, ncol = 3) + scale_fill_manual(values = kind_cols, name = NULL) + scale_y_continuous(labels = percent, limits = c(0, 1.1)) +
+  labs(x = NULL, y = "share of the gene's counts") + theme(axis.text.x = element_text(angle = 50, hjust = 1, size = 7), legend.position = "top")
+```
+
+# 8. Predicted protein of the surface candidates
+
+For each surface candidate from section 7, this section follows script 51.2:
+
+- draws the transcript structure and lists the novel junctions;
+- predicts the ORF and checks for NMD;
+- compares the protein codon by codon with the canonical CDS;
+- maps the differences onto UniProt topology;
+- gives a verdict on whether the **extracellular part** changes.
+
+Everything is predicted from sequence.
+
+```{r prot-candidates, eval = HAS_SURF}
+# Unique candidate isoforms with the groups they were picked in, plus extra
+# isoforms from params.
+cands <- top_surface %>% group_by(merged_id, gene_name) %>% summarise(groups = paste(unique(as.character(group)), collapse = ", "), .groups = "drop") %>%
+  bind_rows(iso_class %>% filter(merged_id %in% params$extra_isoforms) %>% transmute(merged_id, gene_name, groups = "extra")) %>%
+  distinct(merged_id, .keep_all = TRUE) %>%
+  left_join(iso_class %>% select(merged_id, gene_id, canonical_id, category, n_exons, novel_junction, intron_retention), by = "merged_id")
+stopifnot(!anyNA(cands$canonical_id))
+knitr::kable(cands, caption = tabcap("prot-candidates"))
+```
+
+```{r prot-exons, eval = HAS_SURF}
+# Exons of the candidates (isoform GTF) and of all annotated transcripts of
+# their genes (reference GTF), both copied to local disk and grepped for the
+# needed IDs; cached while the candidate set is unchanged (script 51.2).
+EX_PATH <- file.path(CACHE_DIR, "exons_cache.rds")
+ex_cache <- if (file.exists(EX_PATH)) readRDS(EX_PATH) else NULL
+if (!is.null(ex_cache) && setequal(ex_cache$ids, cands$merged_id)) { nov_ex <- ex_cache$nov_ex; ref <- ex_cache$ref } else {
+  attr_val <- function(a, key) str_match(a, sprintf('%s "([^"]+)"', key))[, 2]
+  local_copy <- function(src) { dst <- tempfile(fileext = paste0(".", tools::file_ext(src))); stopifnot(file.copy(src, dst), file.size(dst) == file.size(src)); dst }
+  iso_gtf <- local_copy(file.path(params$iso_dir, "isoforms.gtf")); ref_gtf <- local_copy(params$ref_gtf)
+  ids_file <- tempfile(); writeLines(sprintf('transcript_id "%s";', cands$merged_id), ids_file)
+  nov_ex <- fread(cmd = sprintf("awk -F'\\t' '$3==\"exon\"' '%s' | grep -F -f '%s'", iso_gtf, ids_file),
+                  header = FALSE, sep = "\t", col.names = c("chr", "src", "type", "start", "end", "score", "strand", "frame", "attr")) %>%
+    as_tibble() %>% transmute(tx = attr_val(attr, "transcript_id"), chr, start, end, strand)
+  genes_file <- tempfile(); writeLines(sprintf('gene_id "%s"', unique(cands$gene_id)), genes_file)
+  ref <- fread(cmd = sprintf("gzip -dc '%s' | awk -F'\\t' '$3==\"exon\" || $3==\"CDS\"' | grep -F -f '%s'", ref_gtf, genes_file),
+               header = FALSE, sep = "\t", col.names = c("chr", "src", "type", "start", "end", "score", "strand", "frame", "attr")) %>%
+    as_tibble() %>% mutate(tx = attr_val(attr, "transcript_id"), gene_id = attr_val(attr, "gene_id"), gene_name = attr_val(attr, "gene_name"),
+                           tx_type = attr_val(attr, "transcript_type"), canonical = str_detect(attr, 'tag "Ensembl_canonical"')) %>% select(-attr, -src, -score, -frame)
+  unlink(c(iso_gtf, ref_gtf))
+  saveRDS(list(ids = cands$merged_id, nov_ex = nov_ex, ref = ref), EX_PATH)
+}
+stopifnot(setequal(unique(nov_ex$tx), cands$merged_id), all(cands$canonical_id %in% ref$tx))
+
+# Sequence helpers: exons in transcript order, spliced sequence, genomic
+# coordinate of every transcript nucleotide, introns.
+fa <- FaFile(params$genome)
+order_ex <- function(ex) if (ex$strand[1] == "+") arrange(ex, start) else arrange(ex, desc(start))
+tx_seq <- function(ex) { ex <- order_ex(ex); paste(as.character(getSeq(fa, GRanges(ex$chr, IRanges(ex$start, ex$end), strand = ex$strand))), collapse = "") }
+tx_pos <- function(ex) { ex <- order_ex(ex); unlist(map2(ex$start, ex$end, ~ if (ex$strand[1] == "+") .x:.y else .y:.x)) }
+introns <- function(ex) { ex <- arrange(ex, start); if (nrow(ex) < 2) return(tibble(istart = integer(), iend = integer()))
+                          tibble(istart = head(ex$end, -1) + 1, iend = tail(ex$start, -1) - 1) }
+```
+
+```{r prot-junctions, eval = HAS_SURF}
+# Junctions absent from every annotated transcript of the gene, with the
+# spliced flank either side.
+ann_introns <- ref %>% filter(type == "exon") %>% group_by(gene_id, tx) %>% group_modify(~ introns(.x)) %>% ungroup() %>% distinct(gene_id, istart, iend)
+fl <- params$junction_flank
+jx <- map_dfr(cands$merged_id, function(id) {
+  ex <- nov_ex %>% filter(tx == id); g <- cands$gene_id[cands$merged_id == id]
+  ints <- introns(ex) %>% anti_join(ann_introns %>% filter(gene_id == g), by = c("istart", "iend"))
+  if (!nrow(ints)) return(NULL)
+  s <- tx_seq(ex); pos <- tx_pos(ex)
+  map_dfr(seq_len(nrow(ints)), function(i) {
+    up <- if (ex$strand[1] == "+") which(pos == ints$istart[i] - 1) else which(pos == ints$iend[i] + 1)
+    tibble(merged_id = id, chr = ex$chr[1], strand = ex$strand[1], intron = sprintf("%d-%d", ints$istart[i], ints$iend[i]),
+           junction_seq = paste0(substr(s, max(1, up - fl + 1), up), "|", substr(s, up + 1, up + fl)))
+  })
+})
+write.csv(jx, file.path(TAB_DIR, "novel_junctions_flanks.csv"), row.names = FALSE)
+DT::datatable(jx %>% left_join(cands %>% select(merged_id, gene_name), by = "merged_id") %>% relocate(gene_name),
+              rownames = FALSE, options = list(pageLength = 10, scrollX = TRUE), caption = dtcap("prot-junctions"))
+```
+
+```{r prot-structure, eval = HAS_SURF, fig.height=3.2, fig.width=12, results="asis"}
+# Per candidate: novel isoform, canonical (CDS thick) and up to
+# n_ref_tx_plot other protein-coding transcripts.
+draw_tx <- function(id) {
+  g <- cands$gene_id[cands$merged_id == id]; can <- cands$canonical_id[cands$merged_id == id]
+  others <- ref %>% filter(gene_id == g, tx_type == "protein_coding", tx != can) %>% distinct(tx) %>% head(params$n_ref_tx_plot) %>% pull(tx)
+  lev <- c(id, can, others)
+  d <- bind_rows(nov_ex %>% filter(tx == id) %>% mutate(type = "exon"), ref %>% filter(tx %in% c(can, others)) %>% select(tx, chr, start, end, strand, type)) %>%
+    mutate(tx = factor(tx, levels = rev(lev)), y = as.numeric(tx), h = ifelse(type == "CDS", 0.35, 0.18),
+           role = case_when(tx == id ~ "novel", tx == can ~ "canonical", TRUE ~ "annotated"))
+  span <- d %>% group_by(tx, y, role) %>% summarise(s = min(start), e = max(end), .groups = "drop")
+  ggplot() + geom_segment(data = span, aes(x = s, xend = e, y = y, yend = y), colour = "grey50") +
+    geom_rect(data = d, aes(xmin = start, xmax = end, ymin = y - h, ymax = y + h, fill = role), colour = NA) +
+    scale_y_continuous(breaks = seq_along(rev(lev)), labels = rev(lev)) + scale_x_continuous(labels = comma) +
+    scale_fill_manual(values = c(novel = "#D7301F", canonical = "#08306B", annotated = "#6BAED6"), guide = "none") +
+    labs(x = sprintf("%s (%s strand)", d$chr[1], d$strand[1]), y = NULL, title = sprintf("%s  %s", cands$gene_name[cands$merged_id == id], id))
+}
+for (id in cands$merged_id) {
+  print(draw_tx(id))
+  cat(sprintf("\n\n%s\n\n", figcap("prot-structure", sprintf("%s %s (picked in: %s).", cands$gene_name[cands$merged_id == id], id, cands$groups[cands$merged_id == id]))))
+}
+```
+
+```{r prot-orfs, eval = HAS_SURF}
+# ORF from the canonical start when kept, else the longest ATG ORF; NMD by
+# the 50-nt rule; protein FASTA for structure prediction (script 51.2).
+stops <- c("TAA", "TAG", "TGA")
+orf_from <- function(s, i) { cod <- substring(s, seq(i, nchar(s) - 2, 3), seq(i + 2, nchar(s), 3)); k <- which(cod %in% stops)[1]
+                             list(start = i, end = if (is.na(k)) NA_integer_ else i + 3 * k - 1, len_aa = if (is.na(k)) NA_integer_ else k - 1) }
+longest_orf <- function(s) { atg <- gregexpr("ATG", s)[[1]]; if (atg[1] < 0) return(NULL)
+                             o <- map(atg, ~ orf_from(s, .x)); o <- o[!map_lgl(o, ~ is.na(.x$end))]
+                             if (!length(o)) NULL else o[[which.max(map_int(o, "len_aa"))]] }
+translate_nt <- function(s) as.character(Biostrings::translate(DNAString(s), if.fuzzy.codon = "X"))
+prot <- map_dfr(cands$merged_id, function(id) {
+  can <- cands$canonical_id[cands$merged_id == id]
+  cds <- ref %>% filter(tx == can, type == "CDS")
+  ref_prot <- if (nrow(cds)) sub("\\*$", "", translate_nt(tx_seq(cds))) else NA_character_
+  ref_start <- if (nrow(cds)) tx_pos(cds)[1] else NA
+  ex <- nov_ex %>% filter(tx == id); s <- tx_seq(ex); pos <- tx_pos(ex)
+  i <- match(ref_start, pos)
+  o <- if (!is.na(i) && substr(s, i, i + 2) == "ATG") { r <- orf_from(s, i); r$type <- if (is.na(r$end)) "reference start, no stop" else "reference start"; r } else NULL
+  if (is.null(o) || is.na(o$end)) { lo <- longest_orf(s); if (!is.null(lo)) { lo$type <- "alternative start (longest ORF)"; o <- lo } }
+  ok <- !is.null(o) && !is.na(o$end) && o$len_aa >= params$min_orf_aa
+  ex_len <- order_ex(ex) %>% mutate(l = end - start + 1) %>% pull(l); last_jx <- if (length(ex_len) > 1) sum(head(ex_len, -1)) else NA
+  tibble(merged_id = id, canonical_id = can, tx_len = nchar(s), ref_prot = ref_prot, ref_len = nchar(ref_prot),
+         orf_type = if (ok) o$type else "no ORF >= min length", orf_start = if (ok) o$start else NA, orf_end = if (ok) o$end else NA,
+         nov_prot = if (ok) sub("\\*$", "", translate_nt(substr(s, o$start, o$end))) else NA_character_,
+         nmd = ok && !is.na(last_jx) && (last_jx - o$end) > params$nmd_dist, ref_start_in_isoform = !is.na(i))
+}) %>% mutate(nov_len = nchar(nov_prot))
+knitr::kable(prot %>% left_join(cands %>% select(merged_id, gene_name), by = "merged_id") %>%
+               transmute(gene_name, merged_id, ref_start_in_isoform, orf_type, ref_len, nov_len, nmd), caption = tabcap("prot-orfs"))
+fa_out <- prot %>% filter(!is.na(nov_prot)) %>% left_join(cands %>% select(merged_id, gene_name), by = "merged_id")
+writeLines(c(rbind(sprintf(">%s|%s|novel", fa_out$merged_id, fa_out$gene_name), fa_out$nov_prot),
+             rbind(sprintf(">%s|%s|canonical", fa_out$canonical_id, fa_out$gene_name), fa_out$ref_prot)), file.path(OUT_DIR, "candidate_proteins.fasta"))
+```
+
+```{r prot-blocks, eval = HAS_SURF}
+# Codon-level comparison with the canonical CDS by genomic position: kept /
+# frameshifted / new sequence per codon, and change blocks between kept
+# codons (script 51.2).
+codon_blocks <- function(id) {
+  p <- prot[prot$merged_id == id, ]
+  pos <- tx_pos(nov_ex %>% filter(tx == id)); cpos <- tx_pos(ref %>% filter(tx == p$canonical_id, type == "CDS"))
+  starts <- seq(p$orf_start, p$orf_end - 3, by = 3); aa <- strsplit(p$nov_prot, "")[[1]]
+  stopifnot(length(aa) == length(starts))
+  c1 <- match(pos[starts], cpos); c2 <- match(pos[starts + 1], cpos); c3 <- match(pos[starts + 2], cpos)
+  kept <- !is.na(c1) & !is.na(c2) & !is.na(c3) & (c1 - 1) %% 3 == 0 & c2 == c1 + 1 & c3 == c1 + 2
+  status <- ifelse(kept, "kept", ifelse(!is.na(c1) | !is.na(c2) | !is.na(c3), "frameshifted", "new sequence"))
+  ref_res <- ifelse(kept, (c1 + 2) / 3, NA)
+  L <- p$ref_len; ki <- which(kept); nk <- length(ki); gap <- cumsum(kept)
+  blocks <- map_dfr(0:nk, function(g) {
+    prev_r <- if (g == 0) 0 else ref_res[ki[g]]; next_r <- if (g == nk) L + 1 else ref_res[ki[g + 1]]
+    ins <- which(!kept & gap == g); n_lost <- max(0, next_r - prev_r - 1)
+    if (!length(ins) && n_lost == 0) return(NULL)
+    n_fs <- sum(status[ins] == "frameshifted"); n_ns <- sum(status[ins] == "new sequence")
+    tibble(anchor = prev_r, ref_from = if (n_lost > 0) prev_r + 1 else prev_r, ref_to = if (n_lost > 0) next_r - 1 else prev_r,
+           n_ref_changed = n_lost, n_frameshift = n_fs, n_new_seq = n_ns, n_new = length(ins), new_seq = paste(aa[ins], collapse = ""),
+           kind = case_when(length(ins) == 0 ~ "deletion", n_fs > 0 & n_ns > 0 ~ "frameshift + new sequence",
+                            n_fs > 0 ~ if (n_lost > 0) "frameshift (replaces canonical)" else "frameshift (inserted)",
+                            TRUE ~ if (n_lost > 0) "new sequence (replaces canonical)" else "new sequence (inserted)"))
+  })
+  list(blocks = blocks, identity = length(unique(ref_res[kept])) / L,
+       codons = tibble(merged_id = id, nov_res = seq_along(aa), aa = aa, status = status, ref_res = ref_res))
+}
+al <- prot %>% filter(!is.na(nov_prot), !is.na(ref_prot)) %>% mutate(a = map(merged_id, codon_blocks))
+seg_tab <- al %>% transmute(merged_id, s = map(a, "blocks")) %>% unnest(s)
+prot <- prot %>% left_join(al %>% transmute(merged_id, identity = map_dbl(a, "identity")), by = "merged_id")
+write.csv(bind_rows(map(al$a, "codons")), file.path(TAB_DIR, "novel_protein_residue_status.csv"), row.names = FALSE)
+knitr::kable(seg_tab %>% left_join(cands %>% select(merged_id, gene_name), by = "merged_id") %>%
+               transmute(gene_name, merged_id, kind, canonical_lost = ifelse(n_ref_changed > 0, sprintf("%d-%d", ref_from, ref_to), sprintf("after %d", anchor)),
+                         n_ref_changed, n_frameshift, n_new_seq), caption = tabcap("prot-blocks"))
+```
+
+```{r prot-topology, eval = HAS_SURF}
+# UniProt (reviewed human entry per gene name, cached; the render stops if a
+# gene can neither be fetched nor read from the cache). Only gene names are
+# sent, never project sequences.
+uni_fetch <- function(g) {
+  f <- file.path(UNI_DIR, paste0(g, ".json"))
+  if (!file.exists(f)) {
+    url <- sprintf("https://rest.uniprot.org/uniprotkb/search?query=gene_exact:%s+AND+organism_id:9606+AND+reviewed:true&fields=accession,sequence,ft_signal,ft_topo_dom,ft_transmem,ft_intramem,ft_lipid,ft_propep,ft_domain&format=json", g)
+    ok <- tryCatch({ download.file(url, f, quiet = TRUE); TRUE }, error = function(e) FALSE)
+    if (!ok) stop("UniProt fetch failed for ", g, " and no cached copy exists")
+  }
+  r <- fromJSON(f, simplifyVector = FALSE)$results
+  if (!length(r)) return(NULL)
+  r <- r[[1]]
+  feats <- map_dfr(r$features, ~ tibble(type = .x$type, start = as.integer(.x$location$start$value), end = as.integer(.x$location$end$value),
+                                       note = ifelse(is.null(.x$description), "", .x$description)))
+  list(acc = r$primaryAccession, seq = r$sequence$value, feats = feats)
+}
+uni <- set_names(map(unique(cands$gene_name), uni_fetch), unique(cands$gene_name))
+# Topology label per UniProt residue (topological domains, TM, signal; GPI
+# proteins without domains: mature chain extracellular, C-propeptide removed).
+topo_vec <- function(u) {
+  L <- nchar(u$seq); lab <- rep("unannotated", L); f <- u$feats
+  put <- function(rows, value) for (k in seq_len(nrow(rows))) lab[rows$start[k]:rows$end[k]] <<- value
+  td <- f %>% filter(type == "Topological domain", !is.na(start), !is.na(end))
+  for (k in seq_len(nrow(td))) lab[td$start[k]:td$end[k]] <- tolower(word(td$note[k], 1))
+  gpi <- f %>% filter(type == "Lipidation", str_detect(note, "GPI")); sig <- f %>% filter(type == "Signal", !is.na(end))
+  if (nrow(gpi) && !nrow(td)) { s0 <- if (nrow(sig)) sig$end[1] + 1 else 1; lab[s0:gpi$start[1]] <- "extracellular (GPI-anchored)"
+                                if (gpi$start[1] < L) lab[(gpi$start[1] + 1):L] <- "propeptide (removed)" }
+  put(f %>% filter(type %in% c("Transmembrane", "Intramembrane"), !is.na(start), !is.na(end)), "transmembrane")
+  put(sig, "signal peptide")
+  lab
+}
+# Canonical (Ensembl) residue -> UniProt residue through a global alignment.
+map_pos <- function(refp, useq) { a <- pairwiseAlignment(refp, useq, substitutionMatrix = "BLOSUM62", gapOpening = 10, gapExtension = 0.5, type = "global")
+  pa <- strsplit(as.character(alignedPattern(a)), "")[[1]]; sa <- strsplit(as.character(alignedSubject(a)), "")[[1]]
+  m <- rep(NA_integer_, nchar(refp)); rp <- cumsum(pa != "-"); up <- cumsum(sa != "-"); keep <- pa != "-" & sa != "-"; m[rp[keep]] <- up[keep]; m }
+seg_topo <- seg_tab %>% left_join(prot %>% select(merged_id, ref_prot), by = "merged_id") %>% left_join(cands %>% select(merged_id, gene_name), by = "merged_id") %>%
+  mutate(topo = pmap_chr(list(gene_name, ref_prot, ref_from, ref_to), function(g, refp, a, b) {
+    u <- uni[[g]]; if (is.null(u)) return("no UniProt entry")
+    tv <- topo_vec(u); m <- map_pos(refp, u$seq); up <- na.omit(m[a:b]); if (!length(up)) up <- na.omit(m[max(1, a - 1):min(length(m), b + 1)])
+    if (!length(up)) return("outside UniProt sequence")
+    paste(unique(tv[up]), collapse = " + ") }),
+    domains = pmap_chr(list(gene_name, ref_prot, ref_from, ref_to), function(g, refp, a, b) {
+      u <- uni[[g]]; if (is.null(u)) return("")
+      m <- map_pos(refp, u$seq); up <- suppressWarnings(range(na.omit(m[a:b]))); if (!all(is.finite(up))) return("")
+      d <- u$feats %>% filter(type == "Domain", start <= up[2], end >= up[1]); paste(unique(d$note), collapse = ", ") }))
+write.csv(seg_topo %>% select(-ref_prot), file.path(TAB_DIR, "protein_change_segments.csv"), row.names = FALSE)
+DT::datatable(seg_topo %>% transmute(gene_name, merged_id, kind, ref_from, ref_to, n_ref_changed, n_frameshift, n_new_seq, new_seq = str_trunc(new_seq, 60), topo, domains),
+              rownames = FALSE, options = list(pageLength = 15, scrollX = TRUE), caption = dtcap("prot-topology"))
+```
+
+| Class | Rule |
+|---|---|
+| no protein / NMD | no ORF of at least `r params$min_orf_aa` aa, or NMD-prone |
+| identical protein | no residue changed |
+| anchor or signal lost | changes hit the signal peptide, a transmembrane segment or the GPI site |
+| **new extracellular sequence** | new-sequence residues inside an extracellular region, anchors intact |
+| frameshifted extracellular sequence | extracellular region replaced by out-of-frame residues, anchors intact |
+| extracellular deletion | only a deletion inside the extracellular region (junction neo-epitope) |
+| intracellular-only change | all changes cytoplasmic, lumenal or in the removed propeptide |
+| unresolved | topology not annotated where the change is |
+
+```{r prot-verdict, eval = HAS_SURF}
+# Kyte-Doolittle cross-check (TM-like windows, hydrophobic N-terminus), then
+# one class per isoform (script 51.2's rules).
+kd <- c(A = 1.8, R = -4.5, N = -3.5, D = -3.5, C = 2.5, Q = -3.5, E = -3.5, G = -0.4, H = -3.2, I = 4.5, L = 3.8, K = -3.9, M = 1.9, F = 2.8, P = -1.6, S = -0.8, T = -0.7, W = -0.9, Y = -1.3, V = 4.2)
+win <- function(p, w) { v <- kd[strsplit(p, "")[[1]]]; v[is.na(v)] <- 0; if (length(v) < w) return(numeric()); as.numeric(stats::filter(v, rep(1 / w, w), sides = 1))[w:length(v)] }
+n_tm <- function(p) { x <- win(p, 19) >= 1.6; if (!length(x)) return(0L); sum(diff(c(FALSE, x)) == 1) }
+hyd_n <- function(p) { x <- win(substr(p, 1, 30), 8); length(x) > 0 && max(x) >= 1.8 }
+prot <- prot %>% mutate(tm_ref = map_int(ref_prot, ~ if (is.na(.x)) NA_integer_ else n_tm(.x)), tm_nov = map_int(nov_prot, ~ if (is.na(.x)) NA_integer_ else n_tm(.x)),
+                        hydN_ref = map_lgl(ref_prot, ~ !is.na(.x) && hyd_n(.x)), hydN_nov = map_lgl(nov_prot, ~ !is.na(.x) && hyd_n(.x)))
+cls <- prot %>% left_join(cands %>% select(merged_id, gene_name, groups, category), by = "merged_id") %>%
+  left_join(seg_topo %>% group_by(merged_id) %>% summarise(topos = paste(unique(unlist(str_split(topo, " \\+ "))), collapse = "; "),
+                                                           new_ec = any(n_new_seq > 0 & str_detect(topo, "extracellular")),
+                                                           fs_ec = any(n_frameshift > 0 & str_detect(topo, "extracellular")),
+                                                           del_ec = any(n_new == 0 & str_detect(topo, "extracellular")),
+                                                           anchor_hit = any(str_detect(topo, "signal|transmembrane")),
+                                                           segments = paste(sprintf("%s %d-%d (%s%s)", kind, ref_from, ref_to,
+                                                                                    ifelse(n_new > 0, sprintf("+%d fs / +%d new aa, ", n_frameshift, n_new_seq), ""), topo), collapse = "; "),
+                                                           n_changed = sum(n_ref_changed), n_new = sum(n_new), .groups = "drop"), by = "merged_id") %>%
+  mutate(gpi_lost = map2_lgl(gene_name, merged_id, function(g, id) { u <- uni[[g]]; if (is.null(u)) return(FALSE)
+           gp <- u$feats %>% filter(type == "Lipidation", str_detect(note, "GPI")); if (!nrow(gp)) return(FALSE)
+           s <- seg_topo %>% filter(merged_id == id); refp <- prot$ref_prot[prot$merged_id == id]; m <- map_pos(refp, u$seq)
+           any(map2_lgl(s$ref_from, s$ref_to, ~ gp$start[1] %in% na.omit(m[.x:.y]))) }),
+         class = case_when(is.na(nov_prot) | nmd ~ "no protein / NMD",
+                           is.na(n_changed) | (n_changed == 0 & n_new == 0) ~ "identical protein",
+                           anchor_hit | gpi_lost ~ "anchor or signal lost",
+                           new_ec ~ "new extracellular sequence",
+                           fs_ec ~ "frameshifted extracellular sequence",
+                           del_ec ~ "extracellular deletion",
+                           str_detect(topos, "^(cytoplasmic|propeptide \\(removed\\)|lumenal)(; (cytoplasmic|propeptide \\(removed\\)|lumenal))*$") ~ "intracellular-only change",
+                           TRUE ~ "unresolved"))
+write.csv(cls, file.path(TAB_DIR, "candidate_protein_verdicts.csv"), row.names = FALSE)
+knitr::kable(cls %>% count(class, name = "isoforms"), caption = tabcap("prot-verdict-count"))
+DT::datatable(cls %>% transmute(gene_name, merged_id, groups, class, orf_type, ref_len, nov_len, identity = round(identity, 3), nmd, tm_ref, tm_nov, hydN_ref, hydN_nov, segments),
+              rownames = FALSE, filter = "top", options = list(pageLength = 25, scrollX = TRUE), caption = dtcap("prot-verdict"))
+```
+
+```{r prot-plot, eval = HAS_SURF, fig.height=0.55 * max(1, if (HAS_SURF) nrow(cands) else 1) + 2, fig.width=12, fig.cap = if (HAS_SURF) figcap("prot-plot")}
+# One bar per candidate on UniProt coordinates: topology, residues lost,
+# residues inserted (script 51.2).
+topo_cols <- c(extracellular = "#1B9E77", `extracellular (GPI-anchored)` = "#66C2A5", cytoplasmic = "#E6AB02", transmembrane = "#7570B3",
+               `signal peptide` = "#E7298A", `propeptide (removed)` = "grey60", lumenal = "#A6761D", unannotated = "grey85")
+pbar <- map_dfr(seq_len(nrow(cls)), function(k) {
+  u <- uni[[cls$gene_name[k]]]; if (is.null(u)) return(NULL)
+  r <- rle(topo_vec(u)); e <- cumsum(r$lengths)
+  tibble(row = k, start = e - r$lengths + 1, end = e, topo = r$values)
+})
+mkr <- map_dfr(seq_len(nrow(cls)), function(k) {
+  u <- uni[[cls$gene_name[k]]]; s <- seg_topo %>% filter(merged_id == cls$merged_id[k])
+  if (is.null(u) || !nrow(s) || is.na(cls$ref_prot[k])) return(NULL)
+  m <- map_pos(cls$ref_prot[k], u$seq); at <- function(i) { i <- min(max(as.integer(i), 1L), length(m)); m[i] }
+  tibble(row = k, from = map_int(s$ref_from, at), to = map_int(s$ref_to, at), n_new = s$n_new, lost = s$n_ref_changed > 0,
+         ins_kind = case_when(s$n_frameshift > 0 & s$n_new_seq > 0 ~ "frameshift + new sequence", s$n_frameshift > 0 ~ "frameshifted", TRUE ~ "new sequence")) %>%
+    filter(!is.na(from), !is.na(to))
+})
+ggplot() + geom_rect(data = pbar, aes(xmin = start - 0.5, xmax = end + 0.5, ymin = row - 0.25, ymax = row + 0.25, fill = topo)) +
+  geom_rect(data = filter(mkr, lost), aes(xmin = from - 0.5, xmax = to + 0.5, ymin = row + 0.28, ymax = row + 0.4), fill = "black") +
+  geom_point(data = filter(mkr, n_new > 0), aes(x = from, y = row + 0.47, size = n_new, colour = ins_kind), shape = 17) +
+  scale_colour_manual(values = c(frameshifted = "#F16913", `new sequence` = "#D7301F", `frameshift + new sequence` = "#6A3D9A"), name = "inserted residues") +
+  scale_y_continuous(breaks = seq_len(nrow(cls)), labels = sprintf("%s %s [%s]", cls$gene_name, cls$merged_id, cls$class)) +
+  scale_fill_manual(values = topo_cols, name = "UniProt topology") + scale_size_area(max_size = 5, name = "inserted residues") +
+  labs(x = "UniProt residue", y = NULL) + theme(axis.text.y = element_text(size = 8), panel.grid.minor = element_blank())
+```
+
+# Caveats
+
+- **Labels are from RNA.** Every cell type comes from the BoneMarrowMap projection.
+  CD16 Mono is an RNA label, used as a stand-in for macrophages. No protein gate was
+  applied.
+- **Blasts in the groups.** Removing CNV-clone cells takes out only the leukaemic cells
+  numbat can see. In CNV-quiet AML, blasts with a DC-like or monocyte-like profile stay
+  in the groups. The precursor groups (Pre-cDC, Pre-pDC) are the most exposed.
+- **Few normal donors.** There are five at most, and fewer with enough cells in the
+  small groups. The genotype contrasts rest on two to five AML donors each.
+- **Run.** It is in the protein model (report 53), not in the RNA model (report 50).
+- **Isoforms.** Penetrance depends on depth (isoform-depth table in section 7). A
+  candidate seen in one donor only may be private to that patient. SPAT is gene-level
+  surface evidence, not isoform-level.
+
+```{r session}
+sessionInfo()
+```

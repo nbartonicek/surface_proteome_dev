@@ -1,0 +1,485 @@
+---
+title: "Novel AML isoforms: transcript structure, predicted protein and surface topology"
+subtitle: "Candidates from script 51.1; ORF, NMD, protein difference to the canonical protein, and where the difference sits relative to the extracellular part (UniProt topology)"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  # Candidate isoforms: script 51.1's top surface candidates per group, plus
+  # any extra novel isoform IDs (merged_id) to include.
+  candidates: "../results/novel_isoforms_scored/tables/top_surface_per_group.csv"
+  extra_isoforms: !r c()
+  iso_dir: "../results/isoforms"
+  ref_gtf: "../annotation/refdata-gex-GRCh38-2024-A/genes/genes.gtf.gz"
+  genome: "../annotation/refdata-gex-GRCh38-2024-A/fasta/genome.fa"
+  out_dir: "../results/novel_isoform_proteins"
+  # ORFs shorter than this (amino acids) are treated as "no protein".
+  min_orf_aa: 50
+  # NMD rule: stop codon more than this many nt upstream of the last
+  # exon-exon junction (the standard 50-55 nt rule).
+  nmd_dist: 50
+  # Junction flank (nt each side) written out for junction-specific assays.
+  junction_flank: 25
+  # Annotated protein-coding isoforms drawn per gene besides the canonical one.
+  n_ref_tx_plot: 4
+---
+
+```{r setup, include=FALSE}
+# Figures as PNG in the HTML plus a PDF copy with prefix "51.2_" in the
+# shared figure folder.
+PDF_DIR <- "../results/figures/pdfs"
+dir.create(PDF_DIR, recursive = TRUE, showWarnings = FALSE)
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 7, dev = c("png", "pdf"), dpi = 150,
+                      fig.path = file.path(PDF_DIR, "51.2_"))
+
+# Packages (Biostrings/Rsamtools/pwalign/jsonlite are new in this project):
+# Rsamtools reads exon sequence from the indexed genome FASTA, Biostrings
+# translates, pwalign aligns proteins, jsonlite parses UniProt responses.
+suppressPackageStartupMessages({
+  library(data.table); library(dplyr); library(tidyr); library(tibble); library(stringr); library(purrr)
+  library(ggplot2); library(scales); library(DT); library(patchwork)
+  library(GenomicRanges); library(Rsamtools); library(Biostrings); library(pwalign); library(jsonlite)
+})
+# Biostrings / GenomicRanges mask dplyr verbs; re-bind the ones used here.
+select <- dplyr::select; filter <- dplyr::filter; slice <- dplyr::slice; rename <- dplyr::rename; first <- dplyr::first; desc <- dplyr::desc
+set.seed(1234)
+theme_set(theme_bw(base_size = 12))
+
+# Output folders; UniProt responses are cached so re-renders work offline.
+OUT_DIR <- params$out_dir; TAB_DIR <- file.path(OUT_DIR, "tables"); UNI_DIR <- file.path(OUT_DIR, "uniprot")
+for (d in c(OUT_DIR, TAB_DIR, UNI_DIR)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+```
+
+# Aim
+
+Script 51.1 found novel isoforms of surface genes that are enriched in AML groups.
+Those genes are already on the surface of normal cells. What matters is whether a novel
+isoform produces a **protein whose extracellular part is different**: a new epitope
+that an antibody or CAR could tell apart from the normal protein. For each candidate,
+this report:
+
+1. **Transcript structure:** draws the novel exons against the canonical and other
+   annotated isoforms, and lists the junctions not seen in any annotated transcript
+   (flanking sequence given for junction-specific assays).
+2. **Predicted protein:** finds the ORF, starting from the canonical start codon when
+   the isoform keeps it and from the longest ORF otherwise. Calls NMD with the 50-nt
+   rule and translates the ORF.
+3. **Difference from the canonical protein:** maps every codon of the novel ORF back to
+   the genome and compares it with the canonical CDS. A codon at the same genomic
+   position and in the same frame is **kept**. One inside the canonical CDS but in
+   another frame is **frameshifted**. One outside the canonical CDS (new exon, retained
+   intron, extended exon, UTR read into) is **new sequence**. Canonical residues with no
+   kept codon are **lost**. A frameshift therefore shows up as one block, not as
+   scattered chance alignment matches.
+4. **Surface topology:** maps the differences onto UniProt's annotation for the gene
+   (signal peptide, extracellular / cytoplasmic domains, transmembrane segments, GPI
+   anchor, domains). Classifies each isoform as a **new extracellular sequence**, an
+   **extracellular deletion** (junction neo-epitope), an **intracellular-only change**,
+   **anchor or signal lost** (probably not on the surface), **NMD**, or **no change**.
+
+All of this is predicted from sequence. Read-level junction support and experimental
+protein evidence are not part of this report. The protein sequences are written out
+for structure prediction (AlphaFold) as a next step.
+
+# Conclusions
+
+*To be filled in once the results have been reviewed.*
+
+# 1. Candidates
+
+```{r candidates}
+# Candidate isoforms: unique merged_id with the groups it was picked in.
+cand_tab <- fread(params$candidates)
+iso_class <- fread(file.path(params$iso_dir, "isoform_classification.tsv.gz"))
+cands <- cand_tab %>% group_by(merged_id, gene_name) %>% summarise(groups = paste(unique(group), collapse = ", "), .groups = "drop") %>%
+  bind_rows(iso_class %>% filter(merged_id %in% params$extra_isoforms) %>% transmute(merged_id, gene_name, groups = "extra")) %>%
+  distinct(merged_id, .keep_all = TRUE) %>%
+  left_join(iso_class %>% select(merged_id, gene_id, canonical_id, category, n_exons, novel_junction, intron_retention), by = "merged_id")
+stopifnot(nrow(cands) > 0, !anyNA(cands$canonical_id))
+knitr::kable(cands, caption = sprintf("%d candidate isoforms in %d genes", nrow(cands), n_distinct(cands$gene_name)))
+```
+
+```{r exons}
+# Exons of the candidate isoforms (Hiep's isoform GTF) and of every
+# annotated transcript of the same genes (Cell Ranger reference GTF: exons,
+# CDS, transcript type, canonical tag). Both read with awk on the gene /
+# transcript IDs, so only the needed lines are parsed.
+# Streaming both GTFs over the network mount takes ~10 min, so the parsed
+# exons are cached in out_dir and reused while the candidate set is the same.
+EX_PATH <- file.path(OUT_DIR, "exons_cache.rds")
+ex_cache <- if (file.exists(EX_PATH)) readRDS(EX_PATH) else NULL
+if (!is.null(ex_cache) && setequal(ex_cache$ids, cands$merged_id)) { nov_ex <- ex_cache$nov_ex; ref <- ex_cache$ref } else {
+attr_val <- function(a, key) str_match(a, sprintf('%s "([^"]+)"', key))[, 2]
+# The share has dropped mid-stream, so both GTFs are copied to local disk
+# first (size checked) and parsed there.
+local_copy <- function(src) { dst <- tempfile(fileext = paste0(".", tools::file_ext(src))); stopifnot(file.copy(src, dst), file.size(dst) == file.size(src)); dst }
+iso_gtf <- local_copy(file.path(params$iso_dir, "isoforms.gtf")); ref_gtf <- local_copy(params$ref_gtf)
+ids_file <- tempfile(); writeLines(sprintf('transcript_id "%s";', cands$merged_id), ids_file)
+nov_ex <- fread(cmd = sprintf("awk -F'\\t' '$3==\"exon\"' '%s' | grep -F -f '%s'", iso_gtf, ids_file),
+                header = FALSE, sep = "\t", col.names = c("chr", "src", "type", "start", "end", "score", "strand", "frame", "attr")) %>%
+  as_tibble() %>% transmute(tx = attr_val(attr, "transcript_id"), chr, start, end, strand)
+genes_file <- tempfile(); writeLines(sprintf('gene_id "%s"', unique(cands$gene_id)), genes_file)
+ref <- fread(cmd = sprintf("gzip -dc '%s' | awk -F'\\t' '$3==\"exon\" || $3==\"CDS\"' | grep -F -f '%s'", ref_gtf, genes_file),
+             header = FALSE, sep = "\t", col.names = c("chr", "src", "type", "start", "end", "score", "strand", "frame", "attr")) %>%
+  as_tibble() %>% mutate(tx = attr_val(attr, "transcript_id"), gene_id = attr_val(attr, "gene_id"), gene_name = attr_val(attr, "gene_name"),
+                         tx_type = attr_val(attr, "transcript_type"), canonical = str_detect(attr, 'tag "Ensembl_canonical"')) %>% select(-attr, -src, -score, -frame)
+unlink(c(iso_gtf, ref_gtf))
+saveRDS(list(ids = cands$merged_id, nov_ex = nov_ex, ref = ref), EX_PATH)
+}
+stopifnot(setequal(unique(nov_ex$tx), cands$merged_id), all(cands$canonical_id %in% ref$tx))
+cat(sprintf("%d novel exons; %d annotated transcripts (%d protein-coding) in %d genes\n", nrow(nov_ex),
+            n_distinct(ref$tx), n_distinct(ref$tx[ref$tx_type == "protein_coding"]), n_distinct(ref$gene_id)))
+```
+
+# 2. Transcript structure
+
+```{r tx-helpers}
+# Sequence helpers. Exons are put in transcript order (ascending on +,
+# descending on -); getSeq with the strand returns the reverse complement
+# on -, so concatenating in that order gives the spliced mRNA. tx_pos()
+# gives the genomic coordinate of every transcript nucleotide.
+fa <- FaFile(params$genome)
+order_ex <- function(ex) if (ex$strand[1] == "+") arrange(ex, start) else arrange(ex, desc(start))
+tx_seq <- function(ex) { ex <- order_ex(ex); paste(as.character(getSeq(fa, GRanges(ex$chr, IRanges(ex$start, ex$end), strand = ex$strand))), collapse = "") }
+tx_pos <- function(ex) { ex <- order_ex(ex); unlist(map2(ex$start, ex$end, ~ if (ex$strand[1] == "+") .x:.y else .y:.x)) }
+introns <- function(ex) { ex <- arrange(ex, start); if (nrow(ex) < 2) return(tibble(istart = integer(), iend = integer()))
+                          tibble(istart = head(ex$end, -1) + 1, iend = tail(ex$start, -1) - 1) }
+```
+
+```{r junctions}
+# Junctions of each candidate not found in any annotated transcript of the
+# gene (reference GTF), with the spliced flanking sequence across the
+# junction (upstream exon end | downstream exon start, in transcript
+# orientation) for junction-specific PCR / probes.
+ann_introns <- ref %>% filter(type == "exon") %>% group_by(gene_id, tx) %>% group_modify(~ introns(.x)) %>% ungroup() %>% distinct(gene_id, istart, iend)
+fl <- params$junction_flank
+jx <- map_dfr(cands$merged_id, function(id) {
+  ex <- nov_ex %>% filter(tx == id); g <- cands$gene_id[cands$merged_id == id]
+  ints <- introns(ex) %>% anti_join(ann_introns %>% filter(gene_id == g), by = c("istart", "iend"))
+  if (!nrow(ints)) return(NULL)
+  s <- tx_seq(ex); pos <- tx_pos(ex)
+  map_dfr(seq_len(nrow(ints)), function(i) {
+    # Transcript index of the last base before the junction.
+    up <- if (ex$strand[1] == "+") which(pos == ints$istart[i] - 1) else which(pos == ints$iend[i] + 1)
+    tibble(merged_id = id, chr = ex$chr[1], strand = ex$strand[1], intron = sprintf("%d-%d", ints$istart[i], ints$iend[i]),
+           junction_seq = paste0(substr(s, max(1, up - fl + 1), up), "|", substr(s, up + 1, up + fl)))
+  })
+})
+write.csv(jx, file.path(TAB_DIR, "novel_junctions_flanks.csv"), row.names = FALSE)
+DT::datatable(jx %>% left_join(cands %>% select(merged_id, gene_name), by = "merged_id") %>% relocate(gene_name),
+              rownames = FALSE, options = list(pageLength = 10, scrollX = TRUE),
+              caption = sprintf("Junctions absent from all annotated transcripts of the gene, with %d nt each side ('|' = junction)", fl))
+```
+
+```{r structure-plot, fig.height=3.2, fig.width=12, results="asis"}
+# Per candidate: canonical transcript (CDS drawn thick), up to
+# n_ref_tx_plot other protein-coding transcripts, and the novel isoform
+# (its predicted ORF is added after section 3; here exons only). Introns
+# are drawn to scale, so long genes compress small exons - the junction
+# table above gives the exact coordinates.
+draw_tx <- function(id) {
+  g <- cands$gene_id[cands$merged_id == id]; can <- cands$canonical_id[cands$merged_id == id]
+  others <- ref %>% filter(gene_id == g, tx_type == "protein_coding", tx != can) %>% distinct(tx) %>% head(params$n_ref_tx_plot) %>% pull(tx)
+  lev <- c(id, can, others)
+  d <- bind_rows(nov_ex %>% filter(tx == id) %>% mutate(type = "exon"), ref %>% filter(tx %in% c(can, others)) %>% select(tx, chr, start, end, strand, type)) %>%
+    mutate(tx = factor(tx, levels = rev(lev)), y = as.numeric(tx), h = ifelse(type == "CDS", 0.35, 0.18),
+           role = case_when(tx == id ~ "novel", tx == can ~ "canonical", TRUE ~ "annotated"))
+  span <- d %>% group_by(tx, y, role) %>% summarise(s = min(start), e = max(end), .groups = "drop")
+  ggplot() + geom_segment(data = span, aes(x = s, xend = e, y = y, yend = y), colour = "grey50") +
+    geom_rect(data = d, aes(xmin = start, xmax = end, ymin = y - h, ymax = y + h, fill = role), colour = NA) +
+    scale_y_continuous(breaks = seq_along(rev(lev)), labels = rev(lev)) + scale_x_continuous(labels = comma) +
+    scale_fill_manual(values = c(novel = "#D7301F", canonical = "#08306B", annotated = "#6BAED6"), guide = "none") +
+    labs(x = sprintf("%s (%s strand)", d$chr[1], d$strand[1]), y = NULL, title = sprintf("%s  %s", cands$gene_name[cands$merged_id == id], id),
+         subtitle = "thick = CDS (annotated transcripts); red = novel isoform exons")
+}
+for (id in cands$merged_id) { print(draw_tx(id)); cat("\n\n") }
+```
+
+# 3. Predicted protein
+
+```{r orfs}
+# Reference protein: the canonical transcript's CDS (reference GTF; Ensembl
+# CDS excludes the stop codon) translated. Novel ORF: if the novel isoform
+# contains the canonical start codon (same genomic position, ATG in the
+# isoform), translate from it to the first in-frame stop ("reference
+# start"); otherwise the longest ATG-initiated ORF ("alternative start").
+# NMD: stop codon end more than nmd_dist nt upstream of the last exon-exon
+# junction of the isoform.
+stops <- c("TAA", "TAG", "TGA")
+orf_from <- function(s, i) { cod <- substring(s, seq(i, nchar(s) - 2, 3), seq(i + 2, nchar(s), 3)); k <- which(cod %in% stops)[1]
+                             list(start = i, end = if (is.na(k)) NA_integer_ else i + 3 * k - 1, len_aa = if (is.na(k)) NA_integer_ else k - 1) }
+longest_orf <- function(s) { atg <- gregexpr("ATG", s)[[1]]; if (atg[1] < 0) return(NULL)
+                             o <- map(atg, ~ orf_from(s, .x)); o <- o[!map_lgl(o, ~ is.na(.x$end))]
+                             if (!length(o)) NULL else o[[which.max(map_int(o, "len_aa"))]] }
+translate_nt <- function(s) as.character(Biostrings::translate(DNAString(s), if.fuzzy.codon = "X"))
+
+prot <- map_dfr(cands$merged_id, function(id) {
+  can <- cands$canonical_id[cands$merged_id == id]
+  cds <- ref %>% filter(tx == can, type == "CDS")
+  ref_prot <- if (nrow(cds)) sub("\\*$", "", translate_nt(tx_seq(cds))) else NA_character_
+  ref_start <- if (nrow(cds)) tx_pos(cds)[1] else NA
+  ex <- nov_ex %>% filter(tx == id); s <- tx_seq(ex); pos <- tx_pos(ex)
+  i <- match(ref_start, pos)
+  o <- if (!is.na(i) && substr(s, i, i + 2) == "ATG") { r <- orf_from(s, i); r$type <- if (is.na(r$end)) "reference start, no stop" else "reference start"; r } else NULL
+  if (is.null(o) || is.na(o$end)) { lo <- longest_orf(s); if (!is.null(lo)) { lo$type <- "alternative start (longest ORF)"; o <- lo } }
+  ok <- !is.null(o) && !is.na(o$end) && o$len_aa >= params$min_orf_aa
+  # Last exon-exon junction in transcript coordinates.
+  ex_len <- order_ex(ex) %>% mutate(l = end - start + 1) %>% pull(l); last_jx <- if (length(ex_len) > 1) sum(head(ex_len, -1)) else NA
+  tibble(merged_id = id, canonical_id = can, tx_len = nchar(s), ref_prot = ref_prot, ref_len = nchar(ref_prot),
+         orf_type = if (ok) o$type else "no ORF >= min length", orf_start = if (ok) o$start else NA, orf_end = if (ok) o$end else NA,
+         nov_prot = if (ok) sub("\\*$", "", translate_nt(substr(s, o$start, o$end))) else NA_character_,
+         nmd = ok && !is.na(last_jx) && (last_jx - o$end) > params$nmd_dist,
+         ref_start_in_isoform = !is.na(i))
+}) %>% mutate(nov_len = nchar(nov_prot))
+knitr::kable(prot %>% left_join(cands %>% select(merged_id, gene_name), by = "merged_id") %>%
+               transmute(gene_name, merged_id, ref_start_in_isoform, orf_type, ref_len, nov_len, nmd),
+             caption = "Predicted ORFs (lengths in amino acids)")
+
+# Protein FASTA (novel + canonical) for structure prediction.
+fa_out <- prot %>% filter(!is.na(nov_prot)) %>% left_join(cands %>% select(merged_id, gene_name), by = "merged_id")
+writeLines(c(rbind(sprintf(">%s|%s|novel", fa_out$merged_id, fa_out$gene_name), fa_out$nov_prot),
+             rbind(sprintf(">%s|%s|canonical", fa_out$canonical_id, fa_out$gene_name), fa_out$ref_prot)), file.path(OUT_DIR, "candidate_proteins.fasta"))
+```
+
+# 4. Difference from the canonical protein
+
+```{r align}
+# Codon-level comparison with the canonical CDS, by genomic position (replaces
+# an earlier protein alignment, which split frameshifted tails into many small
+# chance-match segments). Each codon of the novel ORF (stop excluded) is:
+#   kept         - its three nucleotides are consecutive canonical-CDS
+#                  nucleotides starting at a codon boundary (same position,
+#                  same frame, so the same amino acid as canonical residue r);
+#   frameshifted - at least one nucleotide lies in the canonical CDS but the
+#                  codon is not in the canonical frame (or spans a new junction);
+#   new sequence - none of its nucleotides is in the canonical CDS (new exon,
+#                  retained intron, extended exon, or canonical UTR read into).
+# Blocks: between two consecutive kept codons (and before the first / after
+# the last), the canonical residues skipped are "lost" and the non-kept novel
+# codons there are "inserted"; each such gap is one block, anchored after the
+# last kept canonical residue (0 = before residue 1).
+codon_blocks <- function(id) {
+  p <- prot[prot$merged_id == id, ]
+  pos <- tx_pos(nov_ex %>% filter(tx == id))
+  cpos <- tx_pos(ref %>% filter(tx == p$canonical_id, type == "CDS"))
+  starts <- seq(p$orf_start, p$orf_end - 3, by = 3)
+  aa <- strsplit(p$nov_prot, "")[[1]]
+  stopifnot(length(aa) == length(starts))
+  c1 <- match(pos[starts], cpos); c2 <- match(pos[starts + 1], cpos); c3 <- match(pos[starts + 2], cpos)
+  kept <- !is.na(c1) & !is.na(c2) & !is.na(c3) & (c1 - 1) %% 3 == 0 & c2 == c1 + 1 & c3 == c1 + 2
+  status <- ifelse(kept, "kept", ifelse(!is.na(c1) | !is.na(c2) | !is.na(c3), "frameshifted", "new sequence"))
+  ref_res <- ifelse(kept, (c1 + 2) / 3, NA)
+  L <- p$ref_len; ki <- which(kept); nk <- length(ki)
+  gap <- cumsum(kept)
+  blocks <- map_dfr(0:nk, function(g) {
+    prev_r <- if (g == 0) 0 else ref_res[ki[g]]
+    next_r <- if (g == nk) L + 1 else ref_res[ki[g + 1]]
+    ins <- which(!kept & gap == g)
+    n_lost <- max(0, next_r - prev_r - 1)
+    if (!length(ins) && n_lost == 0) return(NULL)
+    n_fs <- sum(status[ins] == "frameshifted"); n_ns <- sum(status[ins] == "new sequence")
+    tibble(anchor = prev_r, ref_from = if (n_lost > 0) prev_r + 1 else prev_r, ref_to = if (n_lost > 0) next_r - 1 else prev_r,
+           n_ref_changed = n_lost, n_frameshift = n_fs, n_new_seq = n_ns, n_new = length(ins),
+           new_seq = paste(aa[ins], collapse = ""),
+           kind = case_when(length(ins) == 0 ~ "deletion",
+                            n_fs > 0 & n_ns > 0 ~ "frameshift + new sequence",
+                            n_fs > 0 ~ if (n_lost > 0) "frameshift (replaces canonical)" else "frameshift (inserted)",
+                            TRUE ~ if (n_lost > 0) "new sequence (replaces canonical)" else "new sequence (inserted)"))
+  })
+  list(blocks = blocks, identity = length(unique(ref_res[kept])) / L,
+       codons = tibble(merged_id = id, nov_res = seq_along(aa), aa = aa, status = status, ref_res = ref_res))
+}
+al <- prot %>% filter(!is.na(nov_prot), !is.na(ref_prot)) %>% mutate(a = map(merged_id, codon_blocks))
+seg_tab <- al %>% transmute(merged_id, s = map(a, "blocks")) %>% unnest(s)
+prot <- prot %>% left_join(al %>% transmute(merged_id, identity = map_dbl(a, "identity")), by = "merged_id")
+# Per-residue status of every novel protein (kept / frameshifted / new
+# sequence, with the canonical residue for kept ones), for inspection.
+write.csv(bind_rows(map(al$a, "codons")), file.path(TAB_DIR, "novel_protein_residue_status.csv"), row.names = FALSE)
+knitr::kable(seg_tab %>% left_join(cands %>% select(merged_id, gene_name), by = "merged_id") %>%
+               transmute(gene_name, merged_id, kind, canonical_lost = ifelse(n_ref_changed > 0, sprintf("%d-%d", ref_from, ref_to), sprintf("after %d", anchor)),
+                         n_ref_changed, n_frameshift, n_new_seq),
+             caption = "Change blocks per novel protein (canonical residue numbers): canonical residues lost, and frameshifted / new-sequence residues inserted")
+```
+
+# 5. Surface topology (UniProt)
+
+```{r uniprot}
+# Reviewed human UniProt entry per gene (exact gene name), with signal
+# peptide, topological domains, transmembrane / intramembrane segments,
+# lipidation (GPI anchor), propeptides and domains. Responses are cached in
+# out_dir/uniprot; the render stops if a gene cannot be fetched and is not
+# cached (no silent gaps). Only gene names are sent to UniProt, never
+# sequences from this project.
+uni_fetch <- function(g) {
+  f <- file.path(UNI_DIR, paste0(g, ".json"))
+  if (!file.exists(f)) {
+    url <- sprintf("https://rest.uniprot.org/uniprotkb/search?query=gene_exact:%s+AND+organism_id:9606+AND+reviewed:true&fields=accession,sequence,ft_signal,ft_topo_dom,ft_transmem,ft_intramem,ft_lipid,ft_propep,ft_domain&format=json", g)
+    ok <- tryCatch({ download.file(url, f, quiet = TRUE); TRUE }, error = function(e) FALSE)
+    if (!ok) stop("UniProt fetch failed for ", g, " and no cached copy exists")
+  }
+  r <- fromJSON(f, simplifyVector = FALSE)$results
+  if (!length(r)) return(NULL)
+  r <- r[[1]]
+  feats <- map_dfr(r$features, ~ tibble(type = .x$type, start = as.integer(.x$location$start$value), end = as.integer(.x$location$end$value),
+                                       note = ifelse(is.null(.x$description), "", .x$description)))
+  list(acc = r$primaryAccession, seq = r$sequence$value, feats = feats)
+}
+uni <- set_names(map(unique(cands$gene_name), uni_fetch), unique(cands$gene_name))
+
+# Topology label for every residue of the UniProt sequence: topological
+# domain notes (Extracellular / Cytoplasmic / Lumenal), transmembrane,
+# signal peptide; for GPI-anchored proteins without topological domains
+# the mature chain (after the signal, up to the GPI site) is extracellular
+# and the C-terminal propeptide is removed.
+topo_vec <- function(u) {
+  L <- nchar(u$seq); lab <- rep("unannotated", L); f <- u$feats
+  put <- function(rows, value) for (k in seq_len(nrow(rows))) lab[rows$start[k]:rows$end[k]] <<- value
+  td <- f %>% filter(type == "Topological domain", !is.na(start), !is.na(end))
+  for (k in seq_len(nrow(td))) lab[td$start[k]:td$end[k]] <- tolower(word(td$note[k], 1))
+  gpi <- f %>% filter(type == "Lipidation", str_detect(note, "GPI"))
+  sig <- f %>% filter(type == "Signal", !is.na(end))
+  if (nrow(gpi) && !nrow(td)) { s0 <- if (nrow(sig)) sig$end[1] + 1 else 1; lab[s0:gpi$start[1]] <- "extracellular (GPI-anchored)"
+                                if (gpi$start[1] < L) lab[(gpi$start[1] + 1):L] <- "propeptide (removed)" }
+  put(f %>% filter(type %in% c("Transmembrane", "Intramembrane"), !is.na(start), !is.na(end)), "transmembrane")
+  put(sig, "signal peptide")
+  lab
+}
+
+# Map canonical (Ensembl) residue positions to UniProt positions via an
+# alignment (usually identical sequences), then label every changed segment
+# with the topology of the residues it touches and any UniProt domain it
+# overlaps.
+map_pos <- function(refp, useq) { a <- pairwiseAlignment(refp, useq, substitutionMatrix = "BLOSUM62", gapOpening = 10, gapExtension = 0.5, type = "global")
+  pa <- strsplit(as.character(alignedPattern(a)), "")[[1]]; sa <- strsplit(as.character(alignedSubject(a)), "")[[1]]
+  m <- rep(NA_integer_, nchar(refp)); rp <- cumsum(pa != "-"); up <- cumsum(sa != "-"); keep <- pa != "-" & sa != "-"; m[rp[keep]] <- up[keep]; m }
+seg_topo <- seg_tab %>% left_join(prot %>% select(merged_id, ref_prot), by = "merged_id") %>% left_join(cands %>% select(merged_id, gene_name), by = "merged_id") %>%
+  mutate(topo = pmap_chr(list(gene_name, ref_prot, ref_from, ref_to), function(g, refp, a, b) {
+    u <- uni[[g]]; if (is.null(u)) return("no UniProt entry")
+    tv <- topo_vec(u); m <- map_pos(refp, u$seq); up <- na.omit(m[a:b]); if (!length(up)) up <- na.omit(m[max(1, a - 1):min(length(m), b + 1)])
+    if (!length(up)) return("outside UniProt sequence")
+    paste(unique(tv[up]), collapse = " + ") }),
+    domains = pmap_chr(list(gene_name, ref_prot, ref_from, ref_to), function(g, refp, a, b) {
+      u <- uni[[g]]; if (is.null(u)) return("")
+      m <- map_pos(refp, u$seq); up <- range(na.omit(m[a:b]), na.rm = TRUE); if (!all(is.finite(up))) return("")
+      d <- u$feats %>% filter(type == "Domain", start <= up[2], end >= up[1]); paste(unique(d$note), collapse = ", ") }))
+write.csv(seg_topo %>% select(-ref_prot), file.path(TAB_DIR, "protein_change_segments.csv"), row.names = FALSE)
+DT::datatable(seg_topo %>% transmute(gene_name, merged_id, kind, ref_from, ref_to, n_ref_changed, n_frameshift, n_new_seq, new_seq = str_trunc(new_seq, 60), topo, domains),
+              rownames = FALSE, options = list(pageLength = 15, scrollX = TRUE),
+              caption = "Changed segments of each novel protein (canonical residue numbers), with the UniProt topology and domains they touch")
+```
+
+```{r hydropathy}
+# Sequence-only cross-check of membrane features on the predicted proteins:
+# Kyte-Doolittle hydropathy, transmembrane-like segments = windows of 19
+# with mean >= 1.6, and a hydrophobic N-terminus (an 8-residue window with
+# mean >= 1.8 within the first 30 residues, a crude signal-peptide proxy).
+# Indicative only; UniProt annotation above is the main evidence.
+kd <- c(A = 1.8, R = -4.5, N = -3.5, D = -3.5, C = 2.5, Q = -3.5, E = -3.5, G = -0.4, H = -3.2, I = 4.5, L = 3.8, K = -3.9, M = 1.9, F = 2.8, P = -1.6, S = -0.8, T = -0.7, W = -0.9, Y = -1.3, V = 4.2)
+win <- function(p, w) { v <- kd[strsplit(p, "")[[1]]]; v[is.na(v)] <- 0; if (length(v) < w) return(numeric()); as.numeric(stats::filter(v, rep(1 / w, w), sides = 1))[w:length(v)] }
+n_tm <- function(p) { x <- win(p, 19) >= 1.6; if (!length(x)) return(0L); sum(diff(c(FALSE, x)) == 1) }
+hyd_n <- function(p) { x <- win(substr(p, 1, 30), 8); length(x) > 0 && max(x) >= 1.8 }
+prot <- prot %>% mutate(tm_ref = map_int(ref_prot, ~ if (is.na(.x)) NA_integer_ else n_tm(.x)), tm_nov = map_int(nov_prot, ~ if (is.na(.x)) NA_integer_ else n_tm(.x)),
+                        hydN_ref = map_lgl(ref_prot, ~ !is.na(.x) && hyd_n(.x)), hydN_nov = map_lgl(nov_prot, ~ !is.na(.x) && hyd_n(.x)))
+```
+
+# 6. Verdict per candidate
+
+| Class | Rule |
+|---|---|
+| no protein / NMD | no ORF of at least `r params$min_orf_aa` aa, or NMD-prone |
+| identical protein | no residue changed (the change is in the UTR or synonymous) |
+| anchor or signal lost | changed residues include the signal peptide, a transmembrane segment or the GPI site, so the protein is probably not on the surface |
+| **new extracellular sequence** | new-sequence residues (encoded outside the canonical CDS: new exon, retained intron, extended exon) inside an extracellular region, with the anchors intact: a candidate isoform-specific epitope |
+| frameshifted extracellular sequence | the extracellular region is replaced by residues translated from canonical CDS in another frame, with the anchors intact: new sequence too, but it usually also changes everything downstream |
+| extracellular deletion | only a deletion inside the extracellular region, with the anchors intact; the new junction across the deletion is a possible neo-epitope |
+| intracellular-only change | all changes in cytoplasmic or propeptide regions: the surface part is unchanged |
+| unresolved | the topology is not annotated where the change is |
+
+```{r verdict}
+# Combine ORF, NMD, segments and topology into one class per isoform.
+cls <- prot %>% left_join(cands %>% select(merged_id, gene_name, groups, category), by = "merged_id") %>%
+  left_join(seg_topo %>% group_by(merged_id) %>% summarise(topos = paste(unique(unlist(str_split(topo, " \\+ "))), collapse = "; "),
+                                                           new_ec = any(n_new_seq > 0 & str_detect(topo, "extracellular")),
+                                                           fs_ec = any(n_frameshift > 0 & str_detect(topo, "extracellular")),
+                                                           del_ec = any(n_new == 0 & str_detect(topo, "extracellular")),
+                                                           anchor_hit = any(str_detect(topo, "signal|transmembrane")),
+                                                           # segments text first: it must use each segment's own
+                                                           # n_new, before n_new is overwritten by the total.
+                                                           segments = paste(sprintf("%s %d-%d (%s%s)", kind, ref_from, ref_to,
+                                                                                    ifelse(n_new > 0, sprintf("+%d fs / +%d new aa, ", n_frameshift, n_new_seq), ""), topo), collapse = "; "),
+                                                           n_changed = sum(n_ref_changed), n_new = sum(n_new),
+                                                           .groups = "drop"), by = "merged_id") %>%
+  mutate(gpi_lost = map2_lgl(gene_name, merged_id, function(g, id) { u <- uni[[g]]; if (is.null(u)) return(FALSE)
+           gp <- u$feats %>% filter(type == "Lipidation", str_detect(note, "GPI")); if (!nrow(gp)) return(FALSE)
+           s <- seg_topo %>% filter(merged_id == id); refp <- prot$ref_prot[prot$merged_id == id]; m <- map_pos(refp, u$seq)
+           any(map2_lgl(s$ref_from, s$ref_to, ~ gp$start[1] %in% na.omit(m[.x:.y]))) }),
+         class = case_when(is.na(nov_prot) | nmd ~ "no protein / NMD",
+                           is.na(n_changed) | (n_changed == 0 & n_new == 0) ~ "identical protein",
+                           anchor_hit | gpi_lost ~ "anchor or signal lost",
+                           new_ec ~ "new extracellular sequence",
+                           fs_ec ~ "frameshifted extracellular sequence",
+                           del_ec ~ "extracellular deletion",
+                           str_detect(topos, "^(cytoplasmic|propeptide \\(removed\\)|lumenal)(; (cytoplasmic|propeptide \\(removed\\)|lumenal))*$") ~ "intracellular-only change",
+                           TRUE ~ "unresolved"))
+write.csv(cls, file.path(TAB_DIR, "candidate_protein_verdicts.csv"), row.names = FALSE)
+knitr::kable(cls %>% count(class, name = "isoforms"), caption = "Candidates per class")
+DT::datatable(cls %>% transmute(gene_name, merged_id, groups, class, orf_type, ref_len, nov_len, identity = round(identity, 3), nmd,
+                                tm_ref, tm_nov, hydN_ref, hydN_nov, segments),
+              rownames = FALSE, filter = "top", options = list(pageLength = 25, scrollX = TRUE),
+              caption = "Verdict per candidate isoform (tm = Kyte-Doolittle TM-like segments; hydN = hydrophobic N-terminus)")
+```
+
+```{r protein-plot, fig.height=0.55 * nrow(cands) + 2, fig.width=12}
+# One bar per candidate on its UniProt coordinate system: residues coloured
+# by topology, canonical residues lost marked in black above the bar, and
+# inserted residues as one triangle per block (size = number of residues;
+# orange = frameshifted, red = new sequence, purple = both).
+topo_cols <- c(extracellular = "#1B9E77", `extracellular (GPI-anchored)` = "#66C2A5", cytoplasmic = "#E6AB02", transmembrane = "#7570B3",
+               `signal peptide` = "#E7298A", `propeptide (removed)` = "grey60", lumenal = "#A6761D", unannotated = "grey85")
+pb <- map_dfr(seq_len(nrow(cls)), function(k) {
+  u <- uni[[cls$gene_name[k]]]; if (is.null(u)) return(NULL)
+  tv <- topo_vec(u); r <- rle(tv); e <- cumsum(r$lengths)
+  tibble(row = k, label = sprintf("%s %s [%s]", cls$gene_name[k], cls$merged_id[k], cls$class[k]), start = e - r$lengths + 1, end = e, topo = r$values)
+})
+mk <- map_dfr(seq_len(nrow(cls)), function(k) {
+  u <- uni[[cls$gene_name[k]]]; s <- seg_topo %>% filter(merged_id == cls$merged_id[k])
+  if (is.null(u) || !nrow(s) || is.na(cls$ref_prot[k])) return(NULL)
+  m <- map_pos(cls$ref_prot[k], u$seq)
+  # Insertions before canonical residue 1 are anchored at position 0, so
+  # positions are clamped into 1..length before the lookup.
+  at <- function(i) { i <- min(max(as.integer(i), 1L), length(m)); m[i] }
+  tibble(row = k, from = map_int(s$ref_from, at), to = map_int(s$ref_to, at), n_new = s$n_new, lost = s$n_ref_changed > 0,
+         ins_kind = case_when(s$n_frameshift > 0 & s$n_new_seq > 0 ~ "frameshift + new sequence", s$n_frameshift > 0 ~ "frameshifted", TRUE ~ "new sequence")) %>%
+    filter(!is.na(from), !is.na(to))
+})
+ggplot() + geom_rect(data = pb, aes(xmin = start - 0.5, xmax = end + 0.5, ymin = row - 0.25, ymax = row + 0.25, fill = topo)) +
+  geom_rect(data = filter(mk, lost), aes(xmin = from - 0.5, xmax = to + 0.5, ymin = row + 0.28, ymax = row + 0.4), fill = "black") +
+  geom_point(data = filter(mk, n_new > 0), aes(x = from, y = row + 0.47, size = n_new, colour = ins_kind), shape = 17) +
+  scale_colour_manual(values = c(frameshifted = "#F16913", `new sequence` = "#D7301F", `frameshift + new sequence` = "#6A3D9A"), name = "inserted residues") +
+  scale_y_continuous(breaks = seq_len(nrow(cls)), labels = cls %>% transmute(l = sprintf("%s %s [%s]", gene_name, merged_id, class)) %>% pull(l)) +
+  scale_fill_manual(values = topo_cols, name = "UniProt topology") + scale_size_area(max_size = 5, name = "inserted residues") +
+  labs(x = "UniProt residue", y = NULL, title = "Where each novel protein differs from the canonical protein",
+       subtitle = "black = canonical residues lost; triangle = residues inserted at that position (frameshifted or new sequence)") +
+  theme(axis.text.y = element_text(size = 8), panel.grid.minor = element_blank())
+```
+
+# Next steps
+
+- **Structure prediction:** `candidate_proteins.fasta` holds every novel protein and its
+  canonical counterpart, ready for AlphaFold on the cluster. The sequences stay
+  in-house and are not sent to public servers. The "new extracellular sequence" and
+  "extracellular deletion" isoforms are the ones worth predicting first.
+- **Junction support:** check the novel junctions (table in section 2) directly in the
+  long-read BAMs (read counts, full-length reads per donor), and use the flanking
+  sequences to design junction-specific assays.
+- **Recurrence and tumour identity:** script 51.1, section 5 has per-donor support and
+  the tumour-cell calls for each candidate.
+
+```{r session}
+sessionInfo()
+```

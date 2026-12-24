@@ -1,0 +1,671 @@
+---
+title: "Candidate explorer: normal human tissue reference"
+subtitle: "HPA protein, Tabula Sapiens v2 RNA and GTEx v10 RNA per gene, for apps/candidate_explorer and the HTML explorer"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  # Script 61's genes as exported for the app (script 61.1).
+  genes_rds: "../results/candidate_app/genes.rds"
+  # Downloads (HPA v25.1, GTEx v10), the hand-curated organ map and the
+  # Tabula Sapiens summaries of script 61.1.0 (Census, run on the cluster).
+  atlas_dir: "../annotation/normal_atlas"
+  ts_dir: "../annotation/normal_atlas/ts_v2"
+  # TRUE only to check the report on a test run of script 61.1.0 (MAX_GENES);
+  # never for the real output.
+  ts_allow_test: false
+  gtf: "../annotation/refdata-gex-GRCh38-2024-A/genes/genes.gtf.gz"
+  out_dir: "../results/candidate_app"
+  # Reference genes kept for validation even when not scored (also queried
+  # by script 61.1.0).
+  extra_genes: !r c("CD33", "ERBB2", "ALB", "MYH7", "GFAP", "CD34", "PTPRC")
+  # Evidence rules. RNA detected: GTEx max median TPM >= gtex_det_tpm or TS
+  # >= ts_det_frac of cells in a unit; not detected: GTEx < gtex_det_tpm and
+  # TS < ts_nd_frac. A TS unit needs >= ts_min_cells 10x cells.
+  gtex_det_tpm: 1
+  ts_det_frac: 0.05
+  ts_nd_frac: 0.01
+  ts_min_cells: 20
+  ts_breadth_frac: 0.10
+  # Tabula Sapiens bone marrow stem / progenitor cell types (Cell Ontology).
+  ts_hspc_types: !r c("hematopoietic stem cell", "common myeloid progenitor", "hematopoietic precursor cell", "erythroid progenitor cell")
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE, fig.width = 10, fig.height = 7, dpi = 150)
+
+# Packages: data.table to read the large atlas tables (zip / gzip through a
+# shell pipe), jsonlite for Tabula Sapiens' run information.
+suppressPackageStartupMessages({
+  library(dplyr); library(tidyr); library(tibble); library(purrr); library(stringr)
+  library(data.table); library(jsonlite); library(knitr); library(scales)
+  library(ggplot2); library(patchwork)
+})
+theme_set(theme_bw(base_size = 12))
+
+A_DIR <- params$atlas_dir; OUT_DIR <- params$out_dir
+HPA_DIR <- file.path(A_DIR, "hpa_v25.1"); GTEX_DIR <- file.path(A_DIR, "gtex_v10")
+PRIORITY <- c("Heart", "Lung", "Liver", "Kidney", "Brain", "Bone marrow")
+HPA_LEVELS <- c("Not detected", "Low", "Medium", "High")
+HPA_REL <- c("Uncertain", "Approved", "Supported", "Enhanced")
+
+# Writes an R object to the share via local disk with a size check, as script
+# 61.1 (the bioinf_scratch mount has truncated direct writes before).
+copy_checked <- function(src, dest) {
+  part <- paste0(dest, ".partial"); unlink(part)
+  ok <- file.copy(src, part, overwrite = TRUE) && file.size(part) == file.size(src)
+  if (!ok) { unlink(part); stop("Copy to the share failed or was truncated: ", dest) }
+  stopifnot(file.rename(part, dest))
+  invisible(dest)
+}
+save_checked <- function(x, name) { tmp <- tempfile(fileext = ".rds"); saveRDS(x, tmp); copy_checked(tmp, file.path(OUT_DIR, name)); unlink(tmp) }
+# Reads one table out of a downloaded zip without unpacking it on the share.
+read_zip <- function(f) fread(cmd = paste("unzip -p", shQuote(file.path(HPA_DIR, f))), sep = "\t", quote = "", na.strings = c("", "NA"))
+```
+
+```{r legends, include=FALSE}
+# Numbered table legends, as in scripts 61 / 61.1.
+LEG <- list(); TAB_ORDER <- c("prov", "match", "organs", "ts_units", "evidence", "validation", "files")
+tab_n <- 0
+tabcap <- function(key) {
+  tab_n <<- tab_n + 1
+  if (!isTRUE(match(key, TAB_ORDER) == tab_n)) stop("Table order drifted at ", key)
+  sprintf("**Table %d.** %s", tab_n, paste(LEG[[key]], collapse = " "))
+}
+# Numbered figure legends, counted separately from tables.
+FLEG <- list(); FIG_ORDER <- c("coverage", "dist", "priority", "bulk_sc", "rna_protein", "membrane", "markers", "baseline")
+fig_n <- 0
+figcap <- function(key) {
+  fig_n <<- fig_n + 1
+  if (!isTRUE(match(key, FIG_ORDER) == fig_n)) stop("Figure order drifted at ", key)
+  sprintf("**Figure %d.** %s", fig_n, paste(FLEG[[key]], collapse = " "))
+}
+```
+
+# Aim
+
+Add a normal human tissue reference to the candidate explorer: for every gene of script
+61, how much it is expressed in healthy organs and cell types, from three public atlases
+kept strictly apart:
+
+- **HPA v25.1 protein:** immunohistochemistry (IHC) staining level per tissue and cell
+  type, with HPA's antibody reliability; HPA's membrane prediction and subcellular
+  location (immunofluorescence in cell lines).
+- **Tabula Sapiens v2 RNA:** single-cell, per organ x cell type: % of cells with >= 1
+  count, mean and median log-normalised expression (10x cells only).
+- **GTEx v10 RNA:** bulk, median TPM per tissue.
+
+Everything is summarised per gene, per tissue and per cell type and written as one file
+(`normal_ref.rds`) for the Shiny app and the HTML explorer. Missing data stay missing
+(`NA`, shown as "Not available"); they are never set to zero.
+
+# Conclusions
+
+*Data export only; no conclusions.*
+
+# 1. Sources
+
+```{r prov}
+# What was downloaded, when, and its checksum (written when the files were
+# fetched); Tabula Sapiens' Census release from script 61.1.0's run file.
+md5 <- read.table(file.path(A_DIR, "downloads.md5"), col.names = c("md5", "file"), stringsAsFactors = FALSE)
+dl_date <- readLines(file.path(A_DIR, "downloads_date.txt"))[1]
+# Tabula Sapiens: script 61.1.0 writes one folder (single run) or N part
+# folders part_<i>_of_<N> (Slurm array). All parts must be finished, from the
+# same Census release and cells; otherwise the render stops.
+ts_parts <- list.files(params$ts_dir, pattern = "^part_[0-9]+_of_[0-9]+$", full.names = TRUE)
+ts_single <- file.exists(file.path(params$ts_dir, "run_info.json"))
+if (length(ts_parts) && ts_single) stop("Both a single run and parts in ", params$ts_dir, "; remove one")
+TS_DIRS <- if (length(ts_parts)) ts_parts else if (ts_single) params$ts_dir else character()
+HAVE_TS <- length(TS_DIRS) > 0
+ts_info <- NULL
+if (HAVE_TS) {
+  infos <- lapply(TS_DIRS, function(d) {
+    f <- file.path(d, "run_info.json")
+    if (!file.exists(f) || !file.exists(file.path(d, "ts_v2_summary.tsv.gz"))) stop("Tabula Sapiens part not finished: ", d)
+    fromJSON(f) })
+  # Single runs have no part fields: one part of one.
+  n_parts <- unique(vapply(infos, function(x) if (is.null(x$n_parts)) 1L else as.integer(x$n_parts), 1L))
+  got <- sort(vapply(infos, function(x) if (is.null(x$part)) 1L else as.integer(x$part), 1L))
+  if (length(n_parts) != 1 || !identical(got, seq_len(n_parts)))
+    stop("Tabula Sapiens parts incomplete: have ", paste(got, collapse = ","), " of ", paste(n_parts, collapse = "/"))
+  for (k in c("census_version", "dataset_id", "max_genes", "min_cells", "n_cells", "n_units"))
+    if (length(unique(vapply(infos, function(x) as.character(x[[k]]), ""))) != 1) stop("Tabula Sapiens parts differ in ", k)
+  ts_info <- infos[[1]]; ts_info$n_parts <- n_parts
+  if (ts_info$max_genes != 0 && !isTRUE(params$ts_allow_test)) stop("Tabula Sapiens output is a test run (max_genes = ", ts_info$max_genes, ")")
+}
+prov <- tribble(
+  ~source, ~version, ~measurement, ~units, ~files, ~licence, ~citation,
+  "HPA", "v25.1", "protein, IHC on tissue microarrays (+ immunofluorescence in cell lines for location)",
+  "staining level: Not detected / Low / Medium / High (ordinal, not a concentration)",
+  "normal_ihc_data, normal_ihc_*tissues / cell_types, subcellular_location, proteinatlas (tsv.zip)", "CC BY 4.0",
+  "Human Protein Atlas, v25.proteinatlas.org",
+  "Tabula Sapiens", "v2 (CELLxGENE dataset 53d208b0)", "RNA, single cell (10x 3' v3 and 5' v2 only)",
+  "% cells with >= 1 count; log1p(counts / cell library x 1e4)",
+  if (HAVE_TS) sprintf("CELLxGENE Census %s via script 61.1.0", ts_info$census_version) else "not yet run (script 61.1.0)", "CC BY 4.0",
+  "Tabula Sapiens Consortium, bioRxiv 2024 (v2 release)",
+  "GTEx", "v10 (RNA-SeQC 2.4.2)", "RNA, bulk tissue", "median TPM over the tissue's samples",
+  "GTEx_Analysis_v10_RNASeQCv2.4.2_gene_median_tpm.gct.gz, SampleAttributesDS", "open access (portal terms)",
+  "GTEx Consortium, gtexportal.org, release v10")
+prov$downloaded <- c(dl_date, if (HAVE_TS) "queried by script 61.1.0" else NA, dl_date)
+LEG$prov <- c("Reference atlases used, their units and licences.",
+  sprintf("HPA and GTEx files downloaded %s (md5 in downloads.md5, %d files). RNA and protein values are never combined numerically.", dl_date, nrow(md5)))
+kable(prov, caption = tabcap("prov"))
+```
+
+# 2. Genes
+
+```{r genes}
+# Genes: script 61's table plus the reference genes. Symbols -> Ensembl ids
+# through the 10x GTF (as script 61.1); a symbol with several ids keeps all.
+genes61 <- readRDS(params$genes_rds)
+GENES <- unique(c(genes61$gene, params$extra_genes))
+gtf_genes <- fread(cmd = paste("gzip -dc", shQuote(params$gtf), "| awk -F'\\t' '$3 == \"gene\"'"), header = FALSE, sep = "\t", quote = "")
+ens2sym <- tibble(ensembl = sub("\\..*$", "", str_match(gtf_genes$V9, 'gene_id "([^"]+)"')[, 2]),
+                  gene = str_match(gtf_genes$V9, 'gene_name "([^"]+)"')[, 2]) %>% filter(gene %in% GENES) %>% distinct()
+rm(gtf_genes)
+
+# Organ map (hand-curated, annotation/normal_atlas/organ_map.csv): every
+# source tissue must be in it, so a new tissue name stops the render.
+omap <- read.csv(file.path(A_DIR, "organ_map.csv"), stringsAsFactors = FALSE) %>% mutate(use = as.logical(use))
+# Matches a source's genes to ours: Ensembl id first, then symbol for genes
+# whose id is not in the source. Returns gene -> source id.
+match_src <- function(src_ens, src_sym) {
+  s <- tibble(src_ens, src_sym) %>% distinct()
+  by_e <- ens2sym %>% inner_join(s, by = c(ensembl = "src_ens")) %>% transmute(gene, src = ensembl, how = "Ensembl")
+  by_s <- s %>% filter(src_sym %in% setdiff(GENES, by_e$gene)) %>% transmute(gene = src_sym, src = src_ens, how = "symbol")
+  bind_rows(by_e, by_s)
+}
+```
+
+# 3. HPA protein
+
+```{r hpa}
+# IHC: one row per gene x tissue x cell type. Only the four ordinal levels are
+# kept; "Ascending", "Descending", "Not representative" and "N/A" (a few
+# hundred rows) are not levels and are dropped.
+ihc_raw <- read_zip("normal_ihc_data.tsv.zip")
+setnames(ihc_raw, c("ensembl", "symbol", "tissue", "ihc_tissue", "cell_type", "level", "reliability"))
+hpa_map <- match_src(ihc_raw$ensembl, ihc_raw$symbol)
+stopifnot(all(setdiff(unique(ihc_raw$tissue), "N/A") %in% omap$source_tissue[omap$source == "HPA"]))
+hpa_ihc <- ihc_raw %>% as_tibble() %>% filter(level %in% HPA_LEVELS) %>%
+  inner_join(hpa_map %>% select(gene, src), by = c(ensembl = "src"), relationship = "many-to-many") %>%
+  left_join(omap %>% filter(source == "HPA") %>% select(tissue = source_tissue, organ), by = "tissue") %>%
+  transmute(gene, organ, tissue, cell_type, level = factor(level, HPA_LEVELS, ordered = TRUE),
+            reliability = factor(reliability, HPA_REL, ordered = TRUE)) %>% distinct()
+rm(ihc_raw)
+
+# Gene-level annotation: protein class (membrane / secreted prediction), IHC
+# and immunofluorescence (IF) reliability, IF location (cell lines).
+pa <- read_zip("proteinatlas.tsv.zip")
+pa <- pa[, .(ensembl = Ensembl, symbol = Gene, protein_class = `"Protein class"`, rel_ihc = `"Reliability (IH)"`, rel_if = `"Reliability (IF)"`,
+             sc_main = `"Subcellular main location"`, sc_add = `"Subcellular additional location"`)]
+pa[] <- lapply(pa, function(x) gsub('^"|"$', "", x))
+pa_map <- match_src(pa$ensembl, pa$symbol)
+# Location class from IF: membrane = plasma membrane or cell junctions among
+# the main or additional locations; intracellular = IF locations, none of
+# them membrane; no IF data = not available. Predicted membrane (sequence
+# based) is kept as a separate flag.
+hpa_annot <- pa %>% as_tibble() %>% inner_join(pa_map %>% select(gene, src), by = c(ensembl = "src"), relationship = "many-to-many") %>%
+  mutate(if_locs = str_squish(paste(coalesce(sc_main, ""), coalesce(sc_add, ""), sep = ", ")),
+         if_locs = na_if(str_remove_all(if_locs, "^,\\s*|,\\s*$"), ""),
+         pred_membrane = str_detect(coalesce(protein_class, ""), "Predicted membrane proteins"),
+         pred_secreted = str_detect(coalesce(protein_class, ""), "Predicted secreted proteins"),
+         loc_class = case_when(is.na(if_locs) ~ NA_character_,
+                               str_detect(if_locs, "Plasma membrane|Cell Junctions") ~ "membrane (IF)",
+                               TRUE ~ "intracellular (IF)")) %>%
+  group_by(gene) %>% slice(1) %>% ungroup() %>%
+  transmute(gene, protein_class, pred_membrane, pred_secreted, rel_ihc = na_if(rel_ihc, ""), rel_if = na_if(rel_if, ""),
+            if_main = sc_main, if_additional = sc_add, loc_class)
+rm(pa)
+```
+
+# 4. GTEx RNA
+
+```{r gtex}
+# Median TPM, genes x tissues (cell lines dropped via the organ map). A
+# symbol matched to several Ensembl ids takes the highest value (the
+# conservative choice for a normal-tissue reference).
+gx <- fread(file.path(GTEX_DIR, "GTEx_Analysis_v10_RNASeQCv2.4.2_gene_median_tpm.gct.gz"), skip = 2)
+gx[, ensembl := sub("\\..*$", "", Name)]
+gtex_tis <- omap %>% filter(source == "GTEx")
+stopifnot(setequal(setdiff(names(gx), c("Name", "Description", "ensembl")), gtex_tis$source_tissue))
+gtex_tis <- gtex_tis %>% filter(use)
+gx_map <- match_src(gx$ensembl, gx$Description)
+# (PAR_Y copies share an id once the version is removed; max() resolves them.)
+G <- gx_map %>% inner_join(gx[, c("ensembl", gtex_tis$source_tissue), with = FALSE] %>% as_tibble(), by = c(src = "ensembl"), relationship = "many-to-many")
+G <- G %>% group_by(gene) %>% summarise(across(all_of(gtex_tis$source_tissue), max), .groups = "drop")
+gtex <- as.matrix(G[, gtex_tis$source_tissue]); rownames(gtex) <- G$gene
+gtex <- round(gtex, 3)
+gtex_tissues <- gtex_tis %>% transmute(tissue = source_tissue, organ, kind, n_samples = as.integer(str_extract(note, "^\\d+")))
+rm(gx, G)
+```
+
+# 5. Tabula Sapiens RNA
+
+```{r ts}
+# Script 61.1.0's summaries: units (organ x cell type, >= ts_min_cells 10x
+# cells) and gene x unit rows with detection. A matched gene with no row in a
+# unit has 0 cells detected there (not missing).
+if (HAVE_TS) {
+  # Units are the same in every part (checked); genes and summaries are
+  # stacked over the parts.
+  u_all <- lapply(TS_DIRS, function(d) fread(file.path(d, "units.tsv")))
+  if (!all(vapply(u_all, function(u) isTRUE(all.equal(u, u_all[[1]])), TRUE))) stop("Tabula Sapiens parts have different units")
+  ts_units <- u_all[[1]] %>% as_tibble() %>% filter(n_cells >= params$ts_min_cells)
+  ts_gm <- rbindlist(lapply(TS_DIRS, function(d) fread(file.path(d, "genes_matched.tsv"), colClasses = c(feature_id = "character")))) %>% as_tibble()
+  ts_omap <- omap %>% filter(source == "TS")
+  miss <- setdiff(unique(ts_units$organ), ts_omap$source_tissue)
+  if (length(miss)) stop("Tabula Sapiens organs missing from organ_map.csv: ", paste(miss, collapse = "; "))
+  ts_units <- ts_units %>% rename(ts_organ = organ) %>%
+    left_join(ts_omap %>% select(ts_organ = source_tissue, organ, use), by = "ts_organ") %>% filter(use) %>% select(-use)
+  # Symbol match (Census) checked against our Ensembl ids: a disagreement is
+  # reported, not silently used.
+  # X/Y pseudoautosomal symbols (e.g. IL3RA, CD99) have one Census id per
+  # chromosome copy: keep the id that is our Ensembl id for the symbol; with
+  # no such id the gene stays unmatched (Not available).
+  ts_gm <- ts_gm %>% mutate(ens_agrees = feature_id %in% ens2sym$ensembl[match(gene, ens2sym$gene)] | !gene %in% ens2sym$gene)
+  amb <- ts_gm %>% filter(status == "ambiguous_symbol")
+  amb_ok <- amb %>% filter(!is.na(feature_id), feature_id == ens2sym$ensembl[match(gene, ens2sym$gene)]) %>% distinct(gene, .keep_all = TRUE) %>%
+    mutate(status = "matched", ens_agrees = TRUE)
+  amb_left <- amb %>% filter(!gene %in% amb_ok$gene) %>% distinct(gene, .keep_all = TRUE) %>% mutate(feature_id = NA_character_)
+  ts_gm <- bind_rows(ts_gm %>% filter(status != "ambiguous_symbol"), amb_ok, amb_left)
+  ts <- rbindlist(lapply(TS_DIRS, function(d) fread(file.path(d, "ts_v2_summary.tsv.gz"), colClasses = c(feature_id = "character")))) %>% as_tibble() %>%
+    semi_join(ts_gm %>% filter(status == "matched") %>% select(gene, feature_id), by = c("gene", "feature_id")) %>%
+    filter(unit %in% ts_units$unit, gene %in% GENES) %>% select(gene, unit, frac_detected, mean_lognorm, median_lognorm)
+  if (anyDuplicated(ts[c("gene", "unit")])) stop("Tabula Sapiens: duplicated gene x unit rows after combining parts")
+  TS_GENES <- ts_gm$gene[ts_gm$status == "matched"]
+} else {
+  ts_units <- tibble(unit = character(), ts_organ = character(), organ = character(), cell_type = character(), n_cells = integer(), n_donors = integer())
+  ts <- tibble(gene = character(), unit = character(), frac_detected = numeric(), mean_lognorm = numeric(), median_lognorm = numeric())
+  ts_gm <- tibble(gene = GENES, status = "not run"); TS_GENES <- character()
+}
+LEG$ts_units <- c("Tabula Sapiens v2 organ x cell type units per organ.",
+  if (HAVE_TS) sprintf("10x cells only (Census %s), units with >= %d cells; single-donor units are flagged in the app. Organs mapped through organ_map.csv. %% cells is raised by ambient RNA for genes very highly expressed in one tissue (e.g. ALB is detected in about all liver T cells and erythrocytes in the test run): a non-zero %% in an unexpected cell type of that tissue is not, on its own, expression.", ts_info$census_version, params$ts_min_cells)
+  else "Script 61.1.0 has not been run yet: all Tabula Sapiens values are Not available.")
+```
+
+# 6. Per-gene summary and evidence
+
+```{r summary}
+# GTEx per gene: highest tissue, median over tissues, breadth (tissues with
+# median TPM >= gtex_det_tpm). Only whole tissues (not the small v10
+# sub-samples) count for breadth and the median.
+whole <- gtex_tissues$kind == "tissue"
+gs <- tibble(gene = rownames(gtex), gtex_max_tpm = apply(gtex, 1, max), gtex_max_tissue = colnames(gtex)[max.col(gtex, "first")],
+             gtex_median_tpm = apply(gtex[, whole], 1, median), gtex_n_tissues_ge1 = rowSums(gtex[, whole] >= params$gtex_det_tpm))
+
+# Tabula Sapiens per gene, over all kept units (zeros filled for units with no
+# detection, matched genes only): best unit by % cells and by mean, median %
+# over units, breadth, tau over units on the mean (Yanai 2005), the bone
+# marrow stem / progenitor cells, single-donor flag of the best unit.
+nu <- nrow(ts_units)
+ts_full <- if (HAVE_TS) expand_grid(gene = TS_GENES, unit = ts_units$unit) %>% left_join(ts, by = c("gene", "unit")) %>%
+  mutate(across(c(frac_detected, mean_lognorm, median_lognorm), ~ replace_na(.x, 0))) else ts
+tau <- function(x) { m <- max(x); if (length(x) < 2 || m <= 0) NA_real_ else sum(1 - x / m) / (length(x) - 1) }
+hspc_units <- ts_units$unit[ts_units$organ == "Bone marrow" & ts_units$cell_type %in% params$ts_hspc_types]
+tss <- ts_full %>% left_join(ts_units %>% select(unit, n_donors), by = "unit") %>% group_by(gene) %>%
+  summarise(ts_max_frac = max(frac_detected), ts_max_frac_unit = unit[which.max(frac_detected)],
+            ts_max_frac_donors = n_donors[which.max(frac_detected)],
+            ts_max_mean = max(mean_lognorm), ts_max_mean_unit = unit[which.max(mean_lognorm)],
+            ts_median_frac = median(frac_detected), ts_n_units_ge10pct = sum(frac_detected >= params$ts_breadth_frac),
+            ts_tau = tau(mean_lognorm),
+            ts_bm_hspc_frac = if (length(hspc_units)) max(frac_detected[unit %in% hspc_units]) else NA_real_, .groups = "drop")
+
+# HPA per gene: highest level (and where), tissues with any staining, and the
+# gene's IHC reliability.
+hs <- hpa_ihc %>% group_by(gene) %>%
+  summarise(hpa_max_level = max(level), hpa_max_where = paste(tissue, cell_type, sep = ": ")[which.max(as.integer(level))],
+            hpa_n_tissues_detected = n_distinct(tissue[level > "Not detected"]),
+            hpa_rel = max(reliability), .groups = "drop")
+
+# Priority organs: highest value per source in each (NA where the source has
+# no such organ: GTEx bone marrow, Tabula Sapiens brain).
+pri_hpa <- hpa_ihc %>% filter(organ %in% PRIORITY) %>% group_by(gene, organ) %>% summarise(v = as.character(max(level)), .groups = "drop") %>%
+  pivot_wider(names_from = organ, values_from = v, names_prefix = "hpa_")
+pri_gtex <- as_tibble(gtex, rownames = "gene") %>% pivot_longer(-gene, names_to = "tissue") %>% inner_join(gtex_tissues %>% select(tissue, organ), by = "tissue") %>%
+  filter(organ %in% PRIORITY) %>% group_by(gene, organ) %>% summarise(v = max(value), .groups = "drop") %>% pivot_wider(names_from = organ, values_from = v, names_prefix = "gtex_")
+pri_ts <- ts_full %>% inner_join(ts_units %>% select(unit, organ), by = "unit") %>% filter(organ %in% PRIORITY) %>%
+  group_by(gene, organ) %>% summarise(v = max(frac_detected), .groups = "drop") %>% pivot_wider(names_from = organ, values_from = v, names_prefix = "ts_frac_")
+# All other organs pooled ("Other"): the highest value over every
+# non-priority organ, per source (for the explorer's "other tissues" weight).
+oth_hpa <- hpa_ihc %>% filter(!organ %in% PRIORITY) %>% group_by(gene) %>% summarise(hpa_Other = as.character(max(level)), .groups = "drop")
+oth_gtex <- tibble(gene = rownames(gtex), gtex_Other = apply(gtex[, !gtex_tissues$organ %in% PRIORITY, drop = FALSE], 1, max))
+oth_ts <- ts_full %>% inner_join(ts_units %>% select(unit, organ), by = "unit") %>% filter(!organ %in% PRIORITY) %>%
+  group_by(gene) %>% summarise(ts_frac_Other = max(frac_detected), .groups = "drop")
+pri_hpa <- pri_hpa %>% full_join(oth_hpa, by = "gene"); pri_gtex <- pri_gtex %>% full_join(oth_gtex, by = "gene"); pri_ts <- pri_ts %>% full_join(oth_ts, by = "gene")
+
+# One row per gene. Evidence per modality (rules in params): RNA from GTEx
+# and Tabula Sapiens, protein from HPA IHC; never combined across modalities.
+S <- tibble(gene = GENES, scored = GENES %in% genes61$gene) %>%
+  left_join(gs, by = "gene") %>% left_join(tss, by = "gene") %>% left_join(hs, by = "gene") %>%
+  left_join(hpa_annot, by = "gene") %>% left_join(pri_hpa, by = "gene") %>% left_join(pri_gtex, by = "gene") %>% left_join(pri_ts, by = "gene") %>%
+  left_join(genes61 %>% select(gene, penetrance, pct_normal_HSC, pct_normal_GMP), by = "gene") %>%
+  mutate(
+    # AML vs normal, both % of 10x cells with >= 1 count (different depths).
+    aml_minus_ts_pct = penetrance - 100 * ts_max_frac,
+    gtex_call = case_when(is.na(gtex_max_tpm) ~ NA_character_, gtex_max_tpm >= params$gtex_det_tpm ~ "detected", TRUE ~ "not detected"),
+    ts_call = case_when(is.na(ts_max_frac) ~ NA_character_, ts_max_frac >= params$ts_det_frac ~ "detected",
+                        ts_max_frac < params$ts_nd_frac ~ "not detected", TRUE ~ "low / uncertain"),
+    ev_rna = case_when(gtex_call %in% "detected" | ts_call %in% "detected" ~ "Expression detected",
+                       gtex_call %in% "not detected" & ts_call %in% "not detected" ~ "Not detected in available data",
+                       TRUE ~ "Insufficient evidence"),
+    rna_bulk_sc_discordant = (gtex_call %in% "detected" & ts_call %in% "not detected") | (gtex_call %in% "not detected" & ts_call %in% "detected"),
+    ev_protein = case_when(is.na(hpa_max_level) ~ "Insufficient evidence",
+                           hpa_max_level > "Not detected" & hpa_rel >= "Approved" ~ "Expression detected",
+                           hpa_max_level == "Not detected" & hpa_rel >= "Supported" ~ "Not detected in available data",
+                           TRUE ~ "Insufficient evidence"),
+    n_sources = (!is.na(hpa_max_level)) + (!is.na(gtex_max_tpm)) + (!is.na(ts_max_frac)),
+    sources = paste0(ifelse(!is.na(hpa_max_level), "HPA ", ""), ifelse(!is.na(ts_max_frac), "TS ", ""), ifelse(!is.na(gtex_max_tpm), "GTEx", "")) %>% str_trim(),
+    hpa_max_level = as.character(hpa_max_level), hpa_rel = as.character(hpa_rel))
+stopifnot(!anyDuplicated(S$gene), all(genes61$gene %in% S$gene))
+```
+
+```{r match_tab}
+# How many genes each source covers, and how they were matched.
+LEG$match <- c("Genes found in each reference, by matching rule.",
+  sprintf("%s genes of script 61 plus %d reference genes (%s). Ensembl = id via the 10x GTF (GRCh38-2024-A); symbol = id not in the source, matched on the gene name. Tabula Sapiens: Census symbol match, checked against our Ensembl ids.",
+          comma(nrow(genes61)), length(setdiff(params$extra_genes, genes61$gene)), paste(params$extra_genes, collapse = ", ")))
+cnt <- function(m, src) m %>% filter(gene %in% genes61$gene) %>% distinct(gene, how) %>% group_by(gene) %>% slice(1) %>% ungroup() %>% count(how) %>% mutate(source = src)
+mt <- bind_rows(cnt(hpa_map %>% filter(gene %in% hpa_ihc$gene), "HPA IHC"), cnt(pa_map, "HPA annotation"), cnt(gx_map, "GTEx"),
+                if (HAVE_TS) ts_gm %>% filter(gene %in% genes61$gene, status == "matched") %>% transmute(gene, how = ifelse(ens_agrees, "symbol (Ensembl agrees)", "symbol (Ensembl differs)")) %>% count(how) %>% mutate(source = "Tabula Sapiens"))
+kable(mt %>% pivot_wider(names_from = how, values_from = n, values_fill = 0) %>%
+        mutate(total = rowSums(across(where(is.numeric))), pct_of_scored = round(100 * total / nrow(genes61), 1)),
+      format.args = list(big.mark = ","), caption = tabcap("match"))
+```
+
+```{r organ_tab}
+# Coverage of the priority organs by source.
+LEG$organs <- c("What each source measures in the six priority organs.",
+  "HPA: tissues x annotated cell types (IHC). GTEx: tissues (median TPM; sub-samples included). Tabula Sapiens: organ x cell type units (>= 20 10x cells). Not available = the source has no such organ.")
+org_tab <- tibble(organ = PRIORITY) %>%
+  left_join(hpa_ihc %>% distinct(organ, tissue, cell_type) %>% count(organ, name = "HPA_tissue_x_celltype"), by = "organ") %>%
+  left_join(gtex_tissues %>% count(organ, name = "GTEx_tissues"), by = "organ") %>%
+  left_join(ts_units %>% group_by(organ) %>% summarise(TS_units = n(), TS_cells = sum(n_cells), TS_max_donors = max(n_donors)), by = "organ")
+kable(org_tab %>% mutate(across(-organ, ~ ifelse(is.na(.x), "Not available", format(.x, big.mark = ",")))), caption = tabcap("organs"))
+```
+
+```{r ts_units_tab}
+# Tabula Sapiens units per organ (or a note that script 61.1.0 has not run).
+if (HAVE_TS) kable(ts_units %>% group_by(organ) %>% summarise(units = n(), cells = sum(n_cells), single_donor_units = sum(n_donors == 1)) %>%
+                     arrange(match(organ, PRIORITY), organ), format.args = list(big.mark = ","), caption = tabcap("ts_units")) else
+  cat(tabcap("ts_units"), "\n")
+```
+
+```{r evidence_tab}
+# Evidence categories over the scored genes.
+LEG$evidence <- c("Evidence categories of the scored genes, per modality.",
+  sprintf("RNA: detected = GTEx max median TPM >= %g or Tabula Sapiens >= %g%% cells in a unit; not detected = GTEx < %g and Tabula Sapiens < %g%% (both available); otherwise insufficient. Protein: detected = HPA IHC level >= Low with reliability Approved or better; not detected = all Not detected with reliability Supported or Enhanced; otherwise insufficient. The categories describe the data, not safety.",
+          params$gtex_det_tpm, 100 * params$ts_det_frac, params$gtex_det_tpm, 100 * params$ts_nd_frac))
+kable(S %>% filter(scored) %>% count(RNA = ev_rna, protein = ev_protein) %>% pivot_wider(names_from = protein, values_from = n, values_fill = 0),
+      format.args = list(big.mark = ","), caption = tabcap("evidence"))
+```
+
+# 7. Key figures
+
+Three different measurements sit side by side here, and they are not interchangeable:
+**RNA abundance** (GTEx, Tabula Sapiens) says a gene is transcribed; **total tissue
+protein** (HPA IHC) says the protein is present somewhere in the tissue section, inside
+or outside the cell, at a level judged by eye; **accessible cell-surface protein** (what an
+antibody can bind) needs the protein on the outer membrane with its epitope exposed,
+which none of the three atlases measures. HPA's membrane prediction and cell-line
+immunofluorescence are annotations about localisation, not surface abundance in normal
+organs.
+
+```{r fig_setup}
+# Genes highlighted in the figures: the reference genes, the clinical
+# antigens and script 61's top 20.
+CTRL <- genes61$gene[!is.na(genes61$control_status)]
+TOP20 <- head(genes61$gene[order(genes61$rank)], 20)
+SS <- S %>% filter(scored)
+N_SC <- nrow(SS)
+lg <- function(x) log10(x + 0.1)
+na_note <- function(txt) ggplot() + annotate("text", 0, 0, label = txt, size = 4.5, colour = "grey40") + theme_void()
+```
+
+```{r fig_coverage, fig.height = 4.5, fig.cap = figcap("coverage")}
+# Evidence categories per modality (scored genes), and how many sources cover
+# each gene.
+FLEG$coverage <- c("Most scored genes have RNA evidence; protein evidence is thinner and more often insufficient.",
+  sprintf("Left: evidence category per modality for the %s genes of script 61 (RNA = GTEx v10 + Tabula Sapiens v2; protein = HPA v25.1 IHC; rules in Table 5). Right: number of reference sources with data per gene (HPA IHC, Tabula Sapiens, GTEx).%s",
+          comma(N_SC), if (HAVE_TS) "" else " Tabula Sapiens not yet run, so at most 2 sources."))
+ev <- SS %>% select(gene, RNA = ev_rna, protein = ev_protein) %>% pivot_longer(-gene, names_to = "modality", values_to = "category") %>%
+  mutate(category = factor(category, c("Expression detected", "Not detected in available data", "Insufficient evidence")))
+p1 <- ggplot(ev, aes(modality, fill = category)) + geom_bar(position = "stack") +
+  scale_fill_manual(values = c("#2C7FB8", "#BDBDBD", "#FDAE61"), name = NULL, drop = FALSE) + scale_y_continuous(labels = comma) +
+  labs(x = NULL, y = "genes") + theme(legend.position = "bottom", legend.direction = "vertical")
+p2 <- ggplot(SS, aes(factor(n_sources, levels = 0:3))) + geom_bar(fill = "grey45") + scale_x_discrete(drop = FALSE) +
+  scale_y_continuous(labels = comma) + labs(x = "sources with data", y = "genes")
+p1 + p2 + plot_layout(widths = c(1.2, 1))
+```
+
+```{r fig_dist, fig.height = 5, fig.cap = figcap("dist")}
+# Highest normal RNA per gene: GTEx (bulk) and Tabula Sapiens (single cell),
+# with the clinical antigens and reference genes marked.
+FLEG$dist <- c("Normal RNA maxima of the clinical antigens span the whole range, so a low normal maximum is not what made them clinical targets.",
+  sprintf("Distribution over the %s scored genes (grey) of the highest GTEx median TPM over normal tissues (log10 + 0.1; dashed line = 1 TPM, the detection rule) and of the highest Tabula Sapiens %% cells with >= 1 count over organ x cell type units (10x cells, >= %d cells per unit). Points: Bordeleau 2024 clinical antigens (orange) and reference genes (black; not all are scored). Genes without the measurement are left out.",
+          comma(N_SC), params$ts_min_cells))
+mk <- S %>% filter(gene %in% c(CTRL, params$extra_genes)) %>% mutate(set = ifelse(gene %in% CTRL, "clinical antigen", "reference gene"))
+pg <- ggplot(SS %>% filter(!is.na(gtex_max_tpm)), aes(lg(gtex_max_tpm))) + geom_histogram(bins = 60, fill = "grey80") +
+  geom_vline(xintercept = lg(params$gtex_det_tpm), linetype = 2) +
+  geom_point(data = mk %>% filter(!is.na(gtex_max_tpm)), aes(lg(gtex_max_tpm), 0, colour = set), size = 2.3) +
+  geom_text(data = mk %>% filter(!is.na(gtex_max_tpm)), aes(lg(gtex_max_tpm), 0, label = gene, colour = set), angle = 90, hjust = -0.15, size = 2.8, check_overlap = TRUE) +
+  scale_colour_manual(values = c(`clinical antigen` = "#E6550D", `reference gene` = "black"), name = NULL) +
+  labs(x = "GTEx max median TPM (log10 + 0.1)", y = "genes") + theme(legend.position = "top")
+pt <- if (HAVE_TS) ggplot(SS %>% filter(!is.na(ts_max_frac)), aes(100 * ts_max_frac)) + geom_histogram(bins = 50, fill = "grey80") +
+  geom_point(data = mk %>% filter(!is.na(ts_max_frac)), aes(100 * ts_max_frac, 0, colour = set), size = 2.3) +
+  geom_text(data = mk %>% filter(!is.na(ts_max_frac)), aes(100 * ts_max_frac, 0, label = gene, colour = set), angle = 90, hjust = -0.15, size = 2.8, check_overlap = TRUE) +
+  scale_colour_manual(values = c(`clinical antigen` = "#E6550D", `reference gene` = "black"), guide = "none") +
+  labs(x = "Tabula Sapiens max % cells detected", y = "genes") else na_note("Tabula Sapiens: Not available\n(script 61.1.0 not yet run)")
+pg + pt
+```
+
+```{r fig_priority, fig.height = 10, fig.width = 12, fig.cap = figcap("priority")}
+# Priority organs x highlighted genes, one panel per source, each on its own
+# scale (values are never compared across sources).
+FLEG$priority <- c("Normal expression of the reference genes, clinical antigens and top candidates in the six priority organs, by source.",
+  "Rows: reference genes, Bordeleau 2024 clinical antigens and script 61's top 20 (default weights). Left: HPA IHC, highest staining level in the organ (any cell type; ordinal). Middle: GTEx, highest median TPM among the organ's tissues (log10 + 0.1). Right: Tabula Sapiens, highest % cells with >= 1 count among the organ's cell types. Grey cross = Not available (no data for the gene, or the source has no such organ: GTEx has no bone marrow, Tabula Sapiens has no brain). Each panel has its own scale; RNA and protein values are not comparable.")
+HG <- unique(c(params$extra_genes, CTRL, TOP20))
+grid <- expand_grid(gene = factor(HG, levels = rev(HG)), organ = factor(PRIORITY, levels = PRIORITY))
+# A source with no priority-organ columns (Tabula Sapiens before it is run)
+# gives an empty table, so its panel is all "Not available" crosses.
+cols_of <- function(pref) {
+  d <- S %>% filter(gene %in% HG) %>% select(gene, any_of(paste0(pref, PRIORITY)))
+  if (ncol(d) == 1) return(tibble(gene = character(), organ = character(), v = character()))
+  d %>% pivot_longer(-gene, names_to = "organ", values_to = "v", values_transform = as.character) %>% mutate(organ = str_remove(organ, pref))
+}
+heat <- function(pref, title, conv, fill_scale) {
+  d <- grid %>% left_join(cols_of(pref) %>% mutate(gene = factor(gene, levels = rev(HG))), by = c("gene", "organ")) %>% mutate(v = conv(v))
+  ggplot(d, aes(organ, gene)) + geom_tile(aes(fill = v), colour = "white") +
+    geom_point(data = d %>% filter(is.na(v)), shape = 4, colour = "grey55", size = 1.6) + fill_scale +
+    labs(title = title, x = NULL, y = NULL) + theme(axis.text.x = element_text(angle = 45, hjust = 1), panel.grid = element_blank())
+}
+h1 <- heat("hpa_", "HPA protein (IHC level)", function(v) factor(v, HPA_LEVELS),
+           scale_fill_manual(values = c(`Not detected` = "#F0F0F0", Low = "#C6DBEF", Medium = "#6BAED6", High = "#08519C"), na.value = "white", name = NULL, drop = FALSE))
+h2 <- heat("gtex_", "GTEx RNA (max median TPM)", function(v) lg(as.numeric(v)),
+           scale_fill_gradientn(colours = c("#FFFFE5", "#FEC44F", "#D95F0E", "#662506"), na.value = "white", name = "log10\nTPM+0.1"))
+h3 <- heat("ts_frac_", "Tabula Sapiens RNA (max % cells)", function(v) 100 * as.numeric(v),
+           scale_fill_gradientn(colours = c("#F7FCF5", "#74C476", "#00441B"), limits = c(0, 100), na.value = "white", name = "% cells"))
+(h1 | (h2 + theme(axis.text.y = element_blank())) | (h3 + theme(axis.text.y = element_blank()))) + plot_layout(guides = "keep")
+```
+
+```{r fig_bulk_sc, fig.height = 5.5, fig.width = 7, fig.cap = figcap("bulk_sc")}
+# Bulk vs single cell: a gene high in bulk tissue can sit in a rare cell type
+# (low % cells in each), and a gene in a small population can be diluted in
+# bulk.
+FLEG$bulk_sc <- c("Bulk and single-cell RNA mostly agree; the discordant genes are where cell-type resolution matters.",
+  if (HAVE_TS) sprintf("Each point one scored gene with data in both (n = %s): GTEx max median TPM over tissues (log10 + 0.1) against Tabula Sapiens max %% cells over organ x cell type units. Orange = discordant detection call (detected in one, not detected in the other; rules in Table 5). Dashed lines = detection thresholds (1 TPM; %g%% cells).",
+                       comma(sum(!is.na(SS$gtex_max_tpm) & !is.na(SS$ts_max_frac))), 100 * params$ts_det_frac)
+  else "Needs Tabula Sapiens (script 61.1.0 not yet run): Not available.")
+if (HAVE_TS) {
+  d <- SS %>% filter(!is.na(gtex_max_tpm), !is.na(ts_max_frac))
+  ggplot(d, aes(lg(gtex_max_tpm), 100 * ts_max_frac, colour = rna_bulk_sc_discordant)) + geom_point(size = 0.5, alpha = 0.4) +
+    geom_vline(xintercept = lg(params$gtex_det_tpm), linetype = 2) + geom_hline(yintercept = 100 * params$ts_det_frac, linetype = 2) +
+    scale_colour_manual(values = c(`FALSE` = "grey40", `TRUE` = "#E6550D"), labels = c("concordant / uncertain", "discordant"), name = NULL) +
+    labs(x = "GTEx max median TPM (log10 + 0.1)", y = "Tabula Sapiens max % cells") + theme(legend.position = "top")
+} else na_note("Tabula Sapiens: Not available")
+```
+
+```{r fig_rna_protein, fig.height = 4.5, fig.width = 7, fig.cap = figcap("rna_protein")}
+# RNA vs protein: GTEx maximum by HPA's highest IHC level.
+FLEG$rna_protein <- c("Higher normal RNA goes with stronger IHC staining, but with wide overlap: RNA does not stand in for protein.",
+  sprintf("Scored genes with both HPA IHC and GTEx data (n = %s), grouped by the highest HPA staining level over normal tissues; y = GTEx max median TPM (log10 + 0.1). Boxes: median and interquartile range; n per group above. HPA levels are ordinal antibody-staining calls of any reliability, not concentrations.",
+          comma(sum(!is.na(SS$hpa_max_level) & !is.na(SS$gtex_max_tpm)))))
+d <- SS %>% filter(!is.na(hpa_max_level), !is.na(gtex_max_tpm)) %>% mutate(hpa_max_level = factor(hpa_max_level, HPA_LEVELS))
+ggplot(d, aes(hpa_max_level, lg(gtex_max_tpm))) + geom_boxplot(fill = "#C6DBEF", outlier.size = 0.3) +
+  geom_text(data = d %>% count(hpa_max_level), aes(hpa_max_level, max(lg(d$gtex_max_tpm)) + 0.3, label = paste0("n=", comma(n))), size = 3.3) +
+  labs(x = "HPA highest IHC level (normal tissues)", y = "GTEx max median TPM (log10 + 0.1)")
+```
+
+```{r fig_membrane, fig.height = 4.5, fig.width = 8, fig.cap = figcap("membrane")}
+# Membrane annotations against Bordeleau's SPAT (the surface rule of the
+# score).
+FLEG$membrane <- c("HPA's membrane annotations and Bordeleau's SPAT surface prediction overlap only partly.",
+  sprintf("Scored genes (n = %s) by Bordeleau 2024 SPAT >= 8 (the explorer's surface rule; no SPAT counts as below) and by HPA's annotation: predicted membrane (sequence-based) and immunofluorescence location class (cell lines; membrane = plasma membrane or cell junctions). None of these measures surface protein in normal tissue.", comma(N_SC)))
+d <- SS %>% left_join(genes61 %>% select(gene, SPAT), by = "gene") %>%
+  mutate(SPAT8 = ifelse(!is.na(SPAT) & SPAT >= 8, "SPAT >= 8", "SPAT < 8 / none"),
+         hpa = case_when(pred_membrane %in% TRUE & loc_class %in% "membrane (IF)" ~ "predicted + IF membrane",
+                         pred_membrane %in% TRUE ~ "predicted membrane only", loc_class %in% "membrane (IF)" ~ "IF membrane only",
+                         loc_class %in% "intracellular (IF)" ~ "intracellular (IF)", TRUE ~ "no annotation"))
+ggplot(d, aes(SPAT8, fill = hpa)) + geom_bar(position = "fill") + scale_y_continuous(labels = percent) +
+  geom_text(data = d %>% count(SPAT8), aes(SPAT8, 1.04, label = paste0("n=", comma(n))), inherit.aes = FALSE, size = 3.3) +
+  scale_fill_manual(values = c(`predicted + IF membrane` = "#08519C", `predicted membrane only` = "#6BAED6", `IF membrane only` = "#C6DBEF",
+                               `intracellular (IF)` = "#FDAE61", `no annotation` = "#E0E0E0"), name = "HPA") +
+  labs(x = NULL, y = "share of genes") + coord_flip()
+```
+
+```{r fig_markers, fig.height = 7, fig.width = 12, fig.cap = figcap("markers")}
+# Reference surface markers across all GTEx tissues, priority organs marked.
+FLEG$markers <- c("CD33 is a myeloid gene with little expression in other normal tissues; ERBB2 is broadly expressed in epithelial tissues.",
+  "GTEx v10 median TPM per normal tissue (cell lines excluded), tissues grouped by organ; dark bars = the six priority organs. Text = HPA highest IHC level and reliability. Both genes are reference markers, not candidates.")
+d <- as_tibble(gtex[intersect(c("CD33", "ERBB2"), rownames(gtex)), , drop = FALSE], rownames = "gene") %>%
+  pivot_longer(-gene, names_to = "tissue", values_to = "tpm") %>% left_join(gtex_tissues %>% select(tissue, organ), by = "tissue") %>%
+  mutate(priority = organ %in% PRIORITY, tissue = factor(tissue, levels = gtex_tissues$tissue[order(!gtex_tissues$organ %in% PRIORITY, gtex_tissues$organ)]))
+lab <- S %>% filter(gene %in% unique(d$gene)) %>% transmute(gene, txt = sprintf("HPA: %s (%s)", replace_na(hpa_max_level, "NA"), replace_na(hpa_rel, "NA")))
+ggplot(d, aes(tissue, tpm, fill = priority)) + geom_col() + facet_wrap(~ gene, ncol = 1, scales = "free_y") +
+  geom_text(data = lab, aes(x = Inf, y = Inf, label = txt), inherit.aes = FALSE, hjust = 1.05, vjust = 1.5, size = 3.5) +
+  scale_fill_manual(values = c(`TRUE` = "#2C3E50", `FALSE` = "grey70"), labels = c(`TRUE` = "priority organ", `FALSE` = "other"), name = NULL) +
+  labs(x = NULL, y = "GTEx median TPM") + theme(axis.text.x = element_text(angle = 60, hjust = 1, size = 7), legend.position = "top")
+```
+
+```{r fig_baseline, fig.height = 30, fig.width = 16, fig.cap = figcap("baseline")}
+# Bubble view per atlas: genes x tissues, size = absolute level, colour = level
+# relative to the atlas's own blood / bone marrow baseline. Atlases are never
+# combined: one panel each, own baseline, own scale.
+FLEG$baseline <- c("Normal expression across the tissues of each atlas, relative to that atlas's own blood or bone marrow baseline.",
+  sprintf("Rows: reference genes, clinical antigens in an active AML trial (Bordeleau 2024) and script 61's top 10 (default weights); a gene in several sets is shown once, in the first. Columns: tissues grouped by organ, baseline first, then the six priority organs. %s Red = higher than in that atlas's baseline, blue = lower; colour is capped. Grey cross = Not available (no value for the gene in that tissue). Grey dot = value present but no baseline value for the gene, so no relative colour. Each panel has its own baseline and scale; RNA and protein are not comparable, and protein is not surface protein. %s",
+    "GTEx v10 (top): dot area = median TPM (log10 TPM + 1), colour = log2((TPM + 1) / (Whole Blood TPM + 1)); GTEx has no bone marrow, so Whole Blood (n = 803 samples) is the baseline; cell-line and sub-sample tissues excluded. HPA v25.1 IHC (bottom): dot area = highest staining level among the tissue's cell types (Not detected to High), colour = level steps above or below HPA bone marrow (e.g. High vs Low = +2); dagger = HPA reliability Uncertain.",
+    if (HAVE_TS) "Tabula Sapiens v2 (middle): dot area = highest % cells (>= 1 count) among the organ's cell types, colour = log2((% + 1) / (bone marrow % + 1))." else "Tabula Sapiens v2 not yet computed, so it has no panel."))
+
+# Gene sets: first set wins for genes in several.
+ACTIVE <- genes61$gene[genes61$control_status %in% "Active"]
+TOP10 <- head(genes61$gene[order(genes61$rank)], 10)
+gset <- bind_rows(tibble(gene = params$extra_genes, set = "Reference"), tibble(gene = ACTIVE, set = "Clinical (active)"),
+                  tibble(gene = TOP10, set = "Top 10")) %>% distinct(gene, .keep_all = TRUE) %>% filter(gene %in% S$gene) %>%
+  mutate(set = factor(set, levels = c("Reference", "Clinical (active)", "Top 10")))
+# Dagger on genes whose HPA antibody is Uncertain (applies to the HPA panel).
+unc <- S$gene[S$hpa_rel %in% "Uncertain"]
+gset <- gset %>% mutate(label = ifelse(gene %in% unc, paste0(gene, " †"), gene))
+glev <- rev(gset$label)
+
+# Organ order on the x axis: baseline, priority organs, then the rest A-Z.
+org_levels <- function(org, base) c("Baseline", intersect(PRIORITY, org), sort(setdiff(org, c(PRIORITY, base, "Baseline"))))
+# Diverging colour scale shared in look across panels, each with its own cap.
+div_fill <- function(cap, name, breaks = waiver()) scale_colour_gradient2(low = "#2166AC", mid = "#F7F7F7", high = "#B2182B", midpoint = 0,
+  limits = c(-cap, cap), oob = squish, na.value = "grey60", name = name, breaks = breaks)
+bubble <- function(d, title, size_scale, col_scale) {
+  # geom_blank on all rows first, so the row and column order is the factor
+  # order even for genes with no value in this atlas (else they jump to the top).
+  ggplot(d, aes(tissue, label)) + geom_blank() +
+    geom_point(data = d %>% filter(!is.na(abs_v)), aes(size = abs_v, colour = rel)) +
+    geom_point(data = d %>% filter(is.na(abs_v)), shape = 4, colour = "grey55", size = 1.4) +
+    facet_grid(set ~ organ, scales = "free", space = "free", switch = "y") + size_scale + col_scale +
+    labs(title = title, x = NULL, y = NULL) +
+    theme(axis.text.x = element_text(angle = 60, hjust = 1, size = 7.5), panel.grid.major = element_line(colour = "grey93"),
+          strip.text.x = element_text(angle = 90, hjust = 0, size = 8), strip.text.y.left = element_text(angle = 0),
+          strip.placement = "outside", panel.spacing = unit(2, "pt"), legend.position = "right")
+}
+
+# GTEx: real tissues only; Whole Blood as the baseline column.
+gt <- gtex_tissues %>% filter(kind == "tissue")
+gbase <- "Whole_Blood"
+d_g <- expand_grid(gset, tissue = gt$tissue) %>% left_join(gt %>% select(tissue, organ), by = "tissue") %>%
+  mutate(tpm = if (nrow(.)) gtex[cbind(match(gene, rownames(gtex)), match(tissue, colnames(gtex)))] else numeric(),
+         base = gtex[cbind(match(gene, rownames(gtex)), match(gbase, colnames(gtex)))],
+         abs_v = log10(tpm + 1), rel = log2((tpm + 1) / (base + 1)),
+         organ = ifelse(tissue == gbase, "Baseline", organ))
+d_g <- d_g %>% mutate(organ = factor(organ, levels = org_levels(unique(organ), "Blood")),
+                      tissue = factor(tissue, levels = unique(tissue[order(organ, tissue)])), label = factor(label, levels = glev))
+p_g <- bubble(d_g, "GTEx v10 RNA, relative to Whole Blood",
+  scale_size_area(max_size = 4.5, breaks = log10(c(1, 10, 100, 1000, 10000) + 1), labels = c("1", "10", "100", "1,000", "10,000"), name = "median TPM"),
+  div_fill(6, "log2 vs\nWhole Blood"))
+
+# HPA: one column per HPA tissue (highest level over its cell types); bone
+# marrow as the baseline column.
+hbase <- "Bone marrow"
+h_t <- hpa_ihc %>% filter(gene %in% gset$gene) %>% group_by(gene, tissue, organ) %>%
+  summarise(lv = max(as.integer(level)) - 1L, .groups = "drop")    # 0 = Not detected ... 3 = High
+h_tis <- hpa_ihc %>% distinct(tissue, organ)
+d_h <- expand_grid(gset, h_tis) %>% left_join(h_t, by = c("gene", "tissue", "organ")) %>%
+  left_join(h_t %>% filter(tissue == hbase) %>% select(gene, base = lv), by = "gene") %>%
+  mutate(abs_v = lv, rel = lv - base, organ = ifelse(tissue == hbase, "Baseline", organ))
+d_h <- d_h %>% mutate(organ = factor(organ, levels = org_levels(unique(organ), "Bone marrow")),
+                      tissue = factor(tissue, levels = unique(tissue[order(organ, tissue)])), label = factor(label, levels = glev))
+# Area for Not detected is kept visible (small dot) so 0 is not mistaken for missing.
+p_h <- bubble(d_h %>% mutate(abs_v = abs_v + 0.4), "HPA v25.1 IHC protein, relative to bone marrow",
+  scale_size_area(max_size = 4.5, breaks = 0:3 + 0.4, labels = HPA_LEVELS, limits = c(0, 3.4), name = "IHC level"),
+  div_fill(3, "levels vs\nbone marrow", breaks = -3:3))
+
+# Tabula Sapiens: one column per organ (highest % cells over its cell types);
+# bone marrow as the baseline. Only once script 61.1.0 has run.
+if (HAVE_TS) {
+  t_o <- ts_full %>% filter(gene %in% gset$gene) %>% inner_join(ts_units %>% select(unit, organ), by = "unit") %>%
+    group_by(gene, organ) %>% summarise(pct = 100 * max(frac_detected), .groups = "drop") %>% mutate(tissue = organ)
+  d_t <- expand_grid(gset, t_o %>% distinct(organ, tissue)) %>% left_join(t_o, by = c("gene", "organ", "tissue")) %>%
+    left_join(t_o %>% filter(organ == "Bone marrow") %>% select(gene, base = pct), by = "gene") %>%
+    mutate(abs_v = pct, rel = log2((pct + 1) / (base + 1)), organ = ifelse(tissue == "Bone marrow", "Baseline", organ))
+  d_t <- d_t %>% mutate(organ = factor(organ, levels = org_levels(unique(organ), "Bone marrow")),
+                        tissue = factor(tissue, levels = unique(tissue[order(organ, tissue)])), label = factor(label, levels = glev))
+  p_t <- bubble(d_t, "Tabula Sapiens v2 RNA, relative to bone marrow",
+    scale_size_area(max_size = 4.5, limits = c(0, 100), name = "% cells"), div_fill(5, "log2 vs\nbone marrow"))
+  p_g / p_t / p_h
+} else p_g / p_h
+```
+
+# 8. Validation genes
+
+```{r validation}
+# Reference genes and the two top-ranked candidates, to check against the
+# atlases' own web pages (HPA, GTEx portal, CELLxGENE).
+VAL <- c(params$extra_genes, head(genes61$gene[order(genes61$rank)], 2))
+LEG$validation <- c("Validation genes: summary values to compare with the atlases' portals.",
+  "Reference markers (CD33, ERBB2), organ-specific sanity checks (ALB liver, MYH7 heart, GFAP brain, CD34 HSPC, PTPRC immune) and script 61's top two candidates. NA = not available in that source.")
+kable(S %>% filter(gene %in% VAL) %>% arrange(match(gene, VAL)) %>%
+        transmute(gene, scored, gtex_max_tpm = round(gtex_max_tpm, 1), gtex_max_tissue, ts_max_pct = round(100 * ts_max_frac, 1), ts_max_frac_unit,
+                  hpa_max_level, hpa_max_where, hpa_rel, loc_class, pred_membrane, ev_rna, ev_protein),
+      caption = tabcap("validation"))
+```
+
+# 9. Files written
+
+```{r write}
+# One file for the app and the HTML explorer: provenance, organ order, the
+# per-source long tables (scored + reference genes) and the per-gene summary.
+normal_ref <- list(made = format(Sys.time()), made_by = "61.1.1.normal_tissue_reference.Rmd", params = params,
+                   provenance = prov, priority = PRIORITY, organ_map = omap, have_ts = HAVE_TS,
+                   hpa_ihc = hpa_ihc, hpa_annot = hpa_annot, gtex = gtex, gtex_tissues = gtex_tissues,
+                   ts_units = ts_units, ts = ts, ts_genes = ts_gm, summary = S)
+save_checked(normal_ref, "normal_ref.rds")
+f <- file.path(OUT_DIR, "normal_ref.rds")
+LEG$files <- c("File written for the candidate explorer.", sprintf("Folder %s.", OUT_DIR))
+kable(tibble(file = basename(f), MB = round(file.size(f) / 1e6, 1), genes = nrow(S),
+             hpa_rows = nrow(hpa_ihc), gtex_tissues = ncol(gtex), ts_rows = nrow(ts)), format.args = list(big.mark = ","), caption = tabcap("files"))
+```
+
+```{r session}
+sessionInfo()
+```

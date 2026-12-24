@@ -1,0 +1,964 @@
+---
+title: "HSC/MPP and LMPP compartment UMAP"
+subtitle: "Re-embedded stem and multipotent progenitor cells across LK1-LK6"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+    self_contained: true
+params:
+  joint_cache: "../results/joint_umap/cache"
+  out_dir: "../results/hsc_lmpp_umap"
+  annot_dir: "../annotation"
+  onco_dir: "../results/oncoprint"
+  compartments: !r c("HSC MPP", "LMPP")
+  exclude_donors: !r c("HBDN498-TP53", "normal-CD34-01")
+  min_cells_donor: 20
+  results_nf: "../results_nf"
+  cluster_resolution: 0.3
+  min_normal_frac: 0.5
+  min_normal_cells: 100
+  n_hvg: 2000
+  n_pcs: 50
+  n_dims: 30
+  rebuild: FALSE
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 7, dev = "png", dpi = 150)
+
+suppressPackageStartupMessages({
+  library(Seurat); library(SeuratObject); library(harmony)
+  library(dplyr); library(tidyr); library(tibble); library(stringr)
+  library(ggplot2); library(scales); library(readxl); library(DT); library(patchwork)
+})
+
+set.seed(1234)
+theme_set(theme_bw(base_size = 12))
+
+OUT_DIR   <- params$out_dir
+CACHE_DIR <- file.path(OUT_DIR, "cache")
+FIG_DIR   <- file.path(OUT_DIR, "figures")
+TAB_DIR   <- file.path(OUT_DIR, "tables")
+for (d in c(OUT_DIR, CACHE_DIR, FIG_DIR, TAB_DIR)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+SUB_PATH <- file.path(CACHE_DIR, "hsc_lmpp_harmony.rds")
+
+PALETTE_PATH <- file.path(params$annot_dir, "celltype_color_palette.rds")
+celltype_palette <- if (file.exists(PALETTE_PATH)) readRDS(PALETTE_PATH) else list()
+celltype_cols <- c(celltype_palette$celltype_cols, "Stromal" = "grey70")
+
+extend_palette <- function(base_cols, all_levels) {
+  all_levels <- all_levels[!is.na(all_levels)]
+  missing <- setdiff(all_levels, names(base_cols))
+  if (length(missing) > 0) base_cols <- c(base_cols, setNames(scales::hue_pal()(length(missing)), missing))
+  base_cols
+}
+
+shuffle_rows <- function(d) d[sample.int(nrow(d)), , drop = FALSE]
+```
+
+```{r build-subset}
+# The stem/progenitor cells are re-embedded from raw counts rather than
+# reusing the whole-cohort UMAP coordinates. Variable genes chosen across all
+# 131k cells are dominated by differences between lineages; recomputing them
+# within this compartment lets structure inside the stem pool drive the
+# embedding instead.
+RUNS <- c("LK1", "LK2", "LK3", "LK4", "LK5", "LK6")
+slim_path <- function(r) file.path(params$joint_cache, paste0("slim_", r, ".rds"))
+
+if (!all(file.exists(vapply(RUNS, slim_path, character(1))))) {
+  stop("Slimmed per-run objects not found in ", params$joint_cache,
+       ". Run 32.joint_umap_LK1-6.Rmd first - it writes them.")
+}
+
+if (!file.exists(SUB_PATH) || params$rebuild) {
+  objs <- lapply(RUNS, function(r) {
+    o <- readRDS(slim_path(r))
+    keep <- o$predicted_CellType_Broad %in% params$compartments &
+      !(o$sample_name %in% params$exclude_donors)
+    if (!any(keep)) return(NULL)
+    subset(o, cells = colnames(o)[keep])
+  })
+  names(objs) <- RUNS
+  objs <- objs[!vapply(objs, is.null, logical(1))]
+
+  obj <- merge(objs[[1]], y = objs[-1], add.cell.ids = names(objs))
+  rm(objs); gc(verbose = FALSE)
+
+  obj <- JoinLayers(obj)
+  obj <- NormalizeData(obj, verbose = FALSE)
+  obj <- FindVariableFeatures(obj, nfeatures = params$n_hvg, verbose = FALSE)
+  obj <- ScaleData(obj, features = VariableFeatures(obj), verbose = FALSE)
+  obj <- RunPCA(obj, features = VariableFeatures(obj), npcs = params$n_pcs, verbose = FALSE)
+  obj[["RNA"]]$scale.data <- NULL
+  gc(verbose = FALSE)
+
+  obj <- RunHarmony(obj, group.by.vars = "run", reduction.use = "pca",
+                    reduction.save = "harmony", project.dim = FALSE, verbose = FALSE)
+  obj <- RunUMAP(obj, reduction = "harmony", dims = 1:params$n_dims,
+                 reduction.name = "umap", verbose = FALSE)
+
+  saveRDS(obj, SUB_PATH)
+} else {
+  obj <- readRDS(SUB_PATH)
+}
+```
+
+```{r annotation}
+# Donor annotation, same sources and precedence as the other two reports:
+# genotype and disease state from the newest oncoprint table, with the sample
+# sheet overriding it wherever a sample is really a healthy donor. The sheet
+# also fills in disease state where the oncoprint leaves it blank.
+onco_files <- sort(list.files(params$onco_dir,
+                              pattern = "^AML_cohort_oncoprint_table_.*\\.xlsx$", full.names = TRUE))
+onco <- as.data.frame(read_excel(tail(onco_files, 1), sheet = 1))
+
+annot <- as.data.frame(read_excel(file.path(params$annot_dir, "AMGEN_project_samples.xlsx"), sheet = "Sheet1"))
+annot_sheet <- annot %>%
+  filter(!is.na(Sample)) %>%
+  transmute(Sample_Sheet_ID = Sample, timepoint = `Sample timepoint`) %>%
+  group_by(Sample_Sheet_ID) %>%
+  summarise(sheet_timepoint = paste(unique(na.omit(timepoint)), collapse = " / "),
+            sheet_healthy   = any(grepl("healthy", timepoint, ignore.case = TRUE)), .groups = "drop")
+
+MUT_COLS <- c("TP53", "KRAS_NRAS", "FLT3", "DNMT3A", "NPM1",
+              "Spliceosome", "KMT2A_translocation", "Complex_karyotype")
+
+onco_flags <- onco %>%
+  mutate(across(all_of(MUT_COLS), ~ !is.na(.x) & .x %in% c("Mutant", "Yes"))) %>%
+  left_join(annot_sheet, by = "Sample_Sheet_ID")
+mut_mat <- as.matrix(onco_flags[, MUT_COLS]); mode(mut_mat) <- "logical"
+onco_flags$mutated_genes <- apply(mut_mat, 1, function(v) paste(MUT_COLS[which(v)], collapse = ", "))
+
+donor_meta <- onco_flags %>%
+  mutate(
+    sheet_healthy = ifelse(is.na(sheet_healthy), FALSE, sheet_healthy),
+    category = case_when(
+      !is.na(Sample_category) & Sample_category == "Cell line" ~ "Cell line",
+      sheet_healthy                                            ~ "Normal",
+      !is.na(Sample_category) & Sample_category == "Normal"    ~ "Normal",
+      TRUE                                                     ~ "Cancer"),
+    genotype = case_when(
+      category == "Cell line" ~ "Cell line (MOLM13)",
+      category == "Normal"    ~ "Normal",
+      mutated_genes == ""     ~ "No driver called",
+      TRUE                    ~ mutated_genes),
+    # Disease state: oncoprint first, then the sample sheet's timepoint,
+    # which covers several samples the oncoprint leaves blank.
+    sheet_state = case_when(
+      grepl("healthy", sheet_timepoint, ignore.case = TRUE)    ~ "Healthy",
+      grepl("refractory|relapse", sheet_timepoint, ignore.case = TRUE) ~ "Refractory",
+      grepl("^dx", sheet_timepoint, ignore.case = TRUE)        ~ "Diagnosis",
+      TRUE                                                     ~ NA_character_),
+    disease_state = case_when(
+      category == "Normal"    ~ "Healthy",
+      category == "Cell line" ~ "Cell line",
+      !is.na(Disease_state)   ~ Disease_state,
+      !is.na(sheet_state)     ~ sheet_state,
+      TRUE                    ~ "Unknown")) %>%
+  select(donor = Donor_ID, category, genotype, disease_state, all_of(MUT_COLS))
+
+md <- obj@meta.data %>%
+  rownames_to_column("cell") %>%
+  left_join(donor_meta, by = c("sample_name" = "donor")) %>%
+  column_to_rownames("cell")
+obj@meta.data <- md[colnames(obj), ]
+
+obj$donor <- obj$sample_name
+
+umap_df <- as.data.frame(Embeddings(obj, "umap"))
+colnames(umap_df) <- c("UMAP_1", "UMAP_2")
+umap_df <- bind_cols(
+  umap_df,
+  obj@meta.data[, c("run", "donor", "category", "genotype", "disease_state",
+                    "predicted_CellType", "predicted_CellType_Broad", MUT_COLS)])
+
+# Donors contributing very few cells cannot support a per-donor statement;
+# they stay on the plots but are named in the table below.
+donor_n <- umap_df %>% count(donor, name = "n_cells")
+low_donors <- donor_n %>% filter(n_cells < params$min_cells_donor) %>% pull(donor)
+```
+
+# Aim
+
+Re-embed the `r paste(params$compartments, collapse = " and ")` compartments on their own
+and describe how patients, disease states and finer cell states are distributed within the
+stem and multipotent progenitor pool, then show each driver mutation in turn.
+
+`r if (length(params$exclude_donors) > 0) paste0("**Excluded from this analysis:** ", paste(params$exclude_donors, collapse = ", "), " - the first is B-ALL rather than AML, the second is a CD34-enriched normal whose composition is inconsistent with its label.")`
+
+# What went in
+
+```{r cohort}
+umap_df %>%
+  count(run, donor, category, disease_state, genotype, name = "n_cells") %>%
+  arrange(desc(n_cells)) %>%
+  datatable(rownames = FALSE, options = list(pageLength = 25),
+            caption = sprintf("%s cells from %d donors after excluding %s.",
+                              comma(nrow(umap_df)), n_distinct(umap_df$donor),
+                              paste(params$exclude_donors, collapse = " and ")))
+```
+
+```{r low-donor-note}
+if (length(low_donors) > 0) {
+  donor_n %>% filter(donor %in% low_donors) %>%
+    datatable(rownames = FALSE, options = list(dom = "t"),
+              caption = sprintf("Donors contributing fewer than %d cells to this compartment - visible on the plots but too few to support a per-donor claim.",
+                                params$min_cells_donor))
+}
+```
+
+# UMAP by patient
+
+```{r umap-patient, fig.height = 8, fig.width = 13}
+p_donor <- ggplot(shuffle_rows(umap_df), aes(UMAP_1, UMAP_2, colour = donor)) +
+  geom_point(size = 0.3, alpha = 0.7) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1), ncol = 1)) +
+  labs(title = "HSC/MPP + LMPP compartment, coloured by patient",
+       subtitle = sprintf("%s cells, %d donors, Harmony-integrated on run",
+                          comma(nrow(umap_df)), n_distinct(umap_df$donor)),
+       colour = "Donor")
+p_donor
+ggsave(file.path(FIG_DIR, "hsc_lmpp_umap_patient.png"), p_donor, width = 13, height = 8, dpi = 300)
+```
+
+```{r umap-patient-facet, fig.height = 12, fig.width = 12}
+bg <- umap_df %>% select(UMAP_1, UMAP_2)
+p_donor_f <- ggplot(umap_df, aes(UMAP_1, UMAP_2)) +
+  geom_point(data = bg, colour = "grey88", size = 0.2) +
+  geom_point(aes(colour = category), size = 0.3, alpha = 0.8) +
+  scale_colour_manual(values = c(Cancer = "#E31A1C", Normal = "#2171B5", `Cell line` = "grey30")) +
+  facet_wrap(~ donor, ncol = 5) +
+  labs(title = "Each patient's stem/progenitor cells against the full compartment", colour = "Category") +
+  theme(strip.text = element_text(size = 8))
+p_donor_f
+ggsave(file.path(FIG_DIR, "hsc_lmpp_umap_patient_facets.png"), p_donor_f, width = 14, height = 12, dpi = 300)
+```
+
+# UMAP by disease state
+
+```{r umap-disease}
+p_dis <- ggplot(shuffle_rows(umap_df), aes(UMAP_1, UMAP_2, colour = disease_state)) +
+  geom_point(size = 0.3, alpha = 0.7) +
+  scale_colour_brewer(palette = "Set1", name = "Disease state") +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+  labs(title = "HSC/MPP + LMPP compartment, coloured by disease state")
+p_dis
+ggsave(file.path(FIG_DIR, "hsc_lmpp_umap_disease_state.png"), p_dis, width = 11, height = 8, dpi = 300)
+```
+
+```{r umap-disease-facet, fig.height = 6, fig.width = 13}
+p_dis_f <- ggplot(umap_df, aes(UMAP_1, UMAP_2)) +
+  geom_point(data = bg, colour = "grey88", size = 0.2) +
+  geom_point(aes(colour = disease_state), size = 0.3, alpha = 0.8, show.legend = FALSE) +
+  scale_colour_brewer(palette = "Set1") +
+  facet_wrap(~ disease_state, nrow = 1) +
+  labs(title = "Disease states shown separately")
+p_dis_f
+ggsave(file.path(FIG_DIR, "hsc_lmpp_umap_disease_state_facets.png"), p_dis_f, width = 13, height = 6, dpi = 300)
+```
+
+# Cycling vs non-cycling
+
+```{r cell-cycle}
+# Cell-cycle phase, scored with the convention used elsewhere in this project
+# (22.patient_qc_report.Rmd, 27a.hsc_mpp_biotin_split_analysis.R):
+# Seurat::CellCycleScoring on the bundled Tirosh S/G2M lists, "cycling" =
+# anything that is not G1.
+#
+# Scored on the FULL joint object (all cell types), not on this subset. That
+# matters: CellCycleScoring calls a phase whenever its module score is > 0,
+# and module scores are centred on a background drawn from the object being
+# scored. On a homogeneous stem/progenitor subset the scores just fluctuate
+# around zero and ~60% of cells land positive by chance - a first pass here
+# did exactly that. Scoring on the whole cohort, where genuinely cycling and
+# genuinely quiescent cells make the distribution bimodal, gives the rule
+# something real to separate. The subset-scored version is kept only for the
+# sensitivity comparison below.
+CYC_FULL_PATH <- file.path(CACHE_DIR, "cell_cycle_scores_fullobject.rds")
+CYC_SUB_PATH  <- file.path(CACHE_DIR, "cell_cycle_scores.rds")
+JOINT_PATH    <- file.path(params$joint_cache, "joint_LK1-6_harmony.rds")
+
+score_cycle <- function(o) {
+  s_use   <- intersect(Seurat::cc.genes.updated.2019$s.genes,   rownames(o))
+  g2m_use <- intersect(Seurat::cc.genes.updated.2019$g2m.genes, rownames(o))
+  if (length(s_use) < 5 || length(g2m_use) < 5)
+    stop("Too few cell-cycle marker genes present to score (need >= 5 of each).")
+  DefaultAssay(o) <- "RNA"
+  o <- Seurat::CellCycleScoring(o, s.features = s_use, g2m.features = g2m_use)
+  tibble(cell = colnames(o), S.Score = o$S.Score, G2M.Score = o$G2M.Score,
+         Phase = as.character(o$Phase))
+}
+
+if (!file.exists(CYC_FULL_PATH) || params$rebuild) {
+  if (!file.exists(JOINT_PATH))
+    stop("Joint object not found at ", JOINT_PATH, " - render 32.joint_umap_LK1-6.Rmd first.")
+  joint <- readRDS(JOINT_PATH)
+  cyc_full <- score_cycle(joint)
+  rm(joint); gc(verbose = FALSE)
+  saveRDS(cyc_full, CYC_FULL_PATH)
+} else {
+  cyc_full <- readRDS(CYC_FULL_PATH)
+}
+
+if (!file.exists(CYC_SUB_PATH) || params$rebuild) {
+  cyc_sub <- score_cycle(obj)
+  saveRDS(cyc_sub, CYC_SUB_PATH)
+} else {
+  cyc_sub <- readRDS(CYC_SUB_PATH)
+}
+
+# Carry the full-object calls into the subset by barcode, and check every
+# subset cell was found rather than assuming it.
+idx <- match(colnames(obj), cyc_full$cell)
+if (any(is.na(idx))) {
+  stop(sum(is.na(idx)), " subset cells not found in the full-object cell-cycle scores. ",
+       "The joint object and this subset were probably built with different exclusions.")
+}
+
+umap_df$S.Score   <- cyc_full$S.Score[idx]
+umap_df$G2M.Score <- cyc_full$G2M.Score[idx]
+umap_df$Phase     <- cyc_full$Phase[idx]
+umap_df$cycling_status <- factor(ifelse(umap_df$Phase == "G1", "G1", "Cycling"),
+                                 levels = c("G1", "Cycling"))
+
+# Project convention for phase colours: G1 borrows the bespoke Lymphoid blue
+# (a resting state reads cool), S and G2M are warm.
+phase_cols <- c(G1 = "#2171B5", S = "darkorange", G2M = "#E31A1C")
+cyc_cols   <- c(G1 = "#2171B5", Cycling = "#E31A1C")
+```
+
+```{r cycling-sensitivity}
+# How much the cycling fraction depends on where the scores came from and
+# where the cut is placed. Two things vary: whether scoring used the whole
+# cohort or only this subset, and whether "cycling" means any positive
+# score (Seurat's rule) or a score above a threshold. The reader should see
+# this before trusting any single number.
+THRESHOLDS <- c(0, 0.05, 0.10, 0.15, 0.20)
+
+sub_idx <- match(colnames(obj), cyc_sub$cell)
+sens <- bind_rows(
+  tibble(scored_on = "Full object (used in this report)",
+         max_score = pmax(cyc_full$S.Score[idx], cyc_full$G2M.Score[idx])),
+  tibble(scored_on = "Subset only",
+         max_score = pmax(cyc_sub$S.Score[sub_idx], cyc_sub$G2M.Score[sub_idx]))) %>%
+  group_by(scored_on) %>%
+  summarise(across(everything(), list), .groups = "drop") %>%
+  rowwise() %>%
+  mutate(pct = list(vapply(THRESHOLDS, function(t) 100 * mean(max_score > t), numeric(1)))) %>%
+  ungroup() %>%
+  select(scored_on, pct) %>%
+  unnest_wider(pct, names_sep = "_") %>%
+  setNames(c("Scored on", sprintf("> %.2f", THRESHOLDS)))
+
+write.csv(sens, file.path(TAB_DIR, "cycling_threshold_sensitivity.csv"), row.names = FALSE)
+
+sens %>%
+  mutate(across(-`Scored on`, ~ round(.x, 1))) %>%
+  datatable(rownames = FALSE, options = list(dom = "t"),
+            caption = "% of stem/progenitor cells called cycling, by scoring source and max(S, G2M) threshold. Seurat's default is > 0. The projection labels ~5% of all cells as Cycling Progenitor, for reference.")
+```
+
+```{r cycling-sensitivity-plot, fig.height = 5}
+sens_long <- sens %>%
+  pivot_longer(-`Scored on`, names_to = "threshold", values_to = "pct_cycling") %>%
+  mutate(threshold = factor(threshold, levels = sprintf("> %.2f", THRESHOLDS)))
+
+p_sens <- ggplot(sens_long, aes(threshold, pct_cycling, colour = `Scored on`, group = `Scored on`)) +
+  geom_line(linewidth = 0.8) + geom_point(size = 2.5) +
+  geom_hline(yintercept = 5, linetype = 2, colour = "grey40") +
+  annotate("text", x = 5, y = 5, label = "~5% Cycling Progenitor\nin projection", hjust = 1, vjust = -0.3, size = 3, colour = "grey30") +
+  scale_colour_manual(values = c(`Full object (used in this report)` = "#1B9E77", `Subset only` = "#E31A1C")) +
+  labs(title = "Cycling fraction is sensitive to scoring source and threshold",
+       x = "max(S, G2M) score threshold", y = "% called cycling", colour = NULL) +
+  theme(legend.position = "top")
+print(p_sens)
+ggsave(file.path(FIG_DIR, "hsc_lmpp_cycling_sensitivity.png"), p_sens, width = 9, height = 5, dpi = 300)
+```
+
+```{r umap-cycling}
+# The overlay: cycling cells on top of non-cycling, so the cycling fraction
+# is not hidden underneath the much larger G1 population.
+p_cyc <- umap_df %>%
+  arrange(cycling_status) %>%
+  ggplot(aes(UMAP_1, UMAP_2, colour = cycling_status)) +
+  geom_point(size = 0.3, alpha = 0.7) +
+  scale_colour_manual(values = cyc_cols, name = NULL,
+                      labels = c(G1 = "Non-cycling (G1)", Cycling = "Cycling (S/G2M)")) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+  labs(title = "HSC/MPP + LMPP compartment, cycling vs non-cycling",
+       subtitle = sprintf("%s of %s cells cycling (%.1f%%); CellCycleScoring on Tirosh S/G2M lists",
+                          comma(sum(umap_df$cycling_status == "Cycling")),
+                          comma(nrow(umap_df)),
+                          100 * mean(umap_df$cycling_status == "Cycling")))
+print(p_cyc)
+ggsave(file.path(FIG_DIR, "hsc_lmpp_umap_cycling.png"), p_cyc, width = 11, height = 8, dpi = 300)
+```
+
+```{r umap-cycling-facet, fig.height = 6, fig.width = 11}
+# Same split into panels, matching the disease-state and cell-state facets.
+bg_cyc <- umap_df %>% select(UMAP_1, UMAP_2)
+p_cyc_f <- ggplot(umap_df, aes(UMAP_1, UMAP_2)) +
+  geom_point(data = bg_cyc, colour = "grey88", size = 0.2) +
+  geom_point(aes(colour = cycling_status), size = 0.3, alpha = 0.8, show.legend = FALSE) +
+  scale_colour_manual(values = cyc_cols) +
+  facet_wrap(~ cycling_status, nrow = 1) +
+  labs(title = "Cycling and non-cycling shown separately")
+print(p_cyc_f)
+ggsave(file.path(FIG_DIR, "hsc_lmpp_umap_cycling_facets.png"), p_cyc_f, width = 11, height = 6, dpi = 300)
+```
+
+```{r umap-phase-facet, fig.height = 6, fig.width = 14}
+# The three phases separately, since S and G2M can sit in different places.
+p_phase_f <- umap_df %>%
+  mutate(Phase = factor(Phase, levels = c("G1", "S", "G2M"))) %>%
+  ggplot(aes(UMAP_1, UMAP_2)) +
+  geom_point(data = bg_cyc, colour = "grey88", size = 0.2) +
+  geom_point(aes(colour = Phase), size = 0.3, alpha = 0.8, show.legend = FALSE) +
+  scale_colour_manual(values = phase_cols) +
+  facet_wrap(~ Phase, nrow = 1) +
+  labs(title = "Cell-cycle phase shown separately")
+print(p_phase_f)
+ggsave(file.path(FIG_DIR, "hsc_lmpp_umap_phase_facets.png"), p_phase_f, width = 14, height = 6, dpi = 300)
+```
+
+```{r cycling-per-donor, fig.height = 8}
+# Cycling fraction per donor. Percentages, because absolute cycling counts
+# just track how many stem/progenitor cells each donor contributed.
+cyc_donor <- umap_df %>%
+  group_by(run, donor, category, genotype, disease_state) %>%
+  summarise(n_cells = n(),
+            n_cycling = sum(cycling_status == "Cycling"),
+            pct_cycling = 100 * mean(cycling_status == "Cycling"), .groups = "drop") %>%
+  arrange(desc(pct_cycling))
+
+write.csv(cyc_donor, file.path(TAB_DIR, "cycling_per_donor.csv"), row.names = FALSE)
+
+p_cyc_donor <- cyc_donor %>%
+  mutate(donor = reorder(donor, pct_cycling)) %>%
+  ggplot(aes(pct_cycling, donor, fill = category)) +
+  geom_col() +
+  geom_text(aes(label = comma(n_cycling)), hjust = -0.15, size = 3) +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.12))) +
+  scale_fill_manual(values = c(Cancer = "#E31A1C", Normal = "#2171B5", `Cell line` = "grey30"),
+                    name = "Category") +
+  labs(title = "Cycling stem/progenitor cells per donor",
+       subtitle = "Bar labels are absolute cycling cell counts",
+       x = "% of donor's stem/progenitor cells cycling", y = NULL)
+print(p_cyc_donor)
+ggsave(file.path(FIG_DIR, "hsc_lmpp_cycling_per_donor.png"), p_cyc_donor, width = 11, height = 8, dpi = 300)
+```
+
+```{r cycling-by-state}
+# Cycling fraction by cell state - whether the cycling cells sit in HSC or in
+# the more committed progenitor states.
+cyc_state <- umap_df %>%
+  filter(!is.na(predicted_CellType)) %>%
+  group_by(predicted_CellType) %>%
+  summarise(n_cells = n(),
+            n_cycling = sum(cycling_status == "Cycling"),
+            pct_cycling = 100 * mean(cycling_status == "Cycling"), .groups = "drop") %>%
+  arrange(desc(pct_cycling))
+
+write.csv(cyc_state, file.path(TAB_DIR, "cycling_by_cellstate.csv"), row.names = FALSE)
+
+cyc_state %>%
+  mutate(pct_cycling = round(pct_cycling, 1)) %>%
+  datatable(rownames = FALSE, options = list(dom = "t"),
+            colnames = c("Cell state", "Cells", "Cycling", "% cycling"),
+            caption = "Cycling fraction within each cell state of the stem/progenitor compartment.")
+```
+
+# UMAP by cell state
+
+```{r umap-cellstate}
+# The finer BoneMarrowMap annotation. The broad label only has two levels
+# inside this compartment, so it is the finer call that carries the state
+# structure - HSC vs MPP-MyLy vs MPP-MkEry vs LMPP.
+pal_state <- extend_palette(celltype_cols, unique(umap_df$predicted_CellType))
+p_state <- ggplot(shuffle_rows(umap_df), aes(UMAP_1, UMAP_2, colour = predicted_CellType)) +
+  geom_point(size = 0.3, alpha = 0.7) +
+  scale_colour_manual(values = pal_state, na.value = "grey85", name = "Cell state") +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+  labs(title = "HSC/MPP + LMPP compartment, coloured by cell state",
+       subtitle = "Finer predicted_CellType from the bone-marrow projection")
+p_state
+ggsave(file.path(FIG_DIR, "hsc_lmpp_umap_cellstate.png"), p_state, width = 11, height = 8, dpi = 300)
+```
+
+```{r umap-cellstate-facet, fig.height = 6, fig.width = 14}
+# Each cell state shown on its own panel against a grey backdrop of the whole
+# compartment. On the single combined plot the four states overplot each
+# other heavily - separating them is the only way to see where each actually
+# sits, and it makes clear that the states are spread across every patient
+# blob rather than occupying territories of their own.
+bg_state <- umap_df %>% select(UMAP_1, UMAP_2)
+
+p_state_f <- umap_df %>%
+  filter(!is.na(predicted_CellType)) %>%
+  ggplot(aes(UMAP_1, UMAP_2)) +
+  geom_point(data = bg_state, colour = "grey88", size = 0.2) +
+  geom_point(aes(colour = predicted_CellType), size = 0.3, alpha = 0.8, show.legend = FALSE) +
+  scale_colour_manual(values = pal_state, na.value = "grey85") +
+  facet_wrap(~ predicted_CellType, nrow = 1) +
+  labs(title = "Cell states shown separately",
+       subtitle = "Grey = all stem/progenitor cells; colour = that state")
+p_state_f
+ggsave(file.path(FIG_DIR, "hsc_lmpp_umap_cellstate_facets.png"), p_state_f,
+       width = 14, height = 6, dpi = 300)
+```
+
+```{r umap-cellstate-facet-counts}
+# How many cells each panel above contains.
+umap_df %>%
+  count(predicted_CellType, name = "n_cells") %>%
+  mutate(pct = round(100 * n_cells / sum(n_cells), 1)) %>%
+  arrange(desc(n_cells)) %>%
+  datatable(rownames = FALSE, options = list(dom = "t"),
+            colnames = c("Cell state", "Cells", "% of compartment"),
+            caption = "Cell-state composition of the whole stem/progenitor compartment.")
+```
+
+```{r cellstate-composition, fig.height = 8}
+comp_state <- umap_df %>%
+  count(donor, category, predicted_CellType) %>%
+  group_by(donor) %>% mutate(prop = n / sum(n)) %>% ungroup()
+
+write.csv(comp_state, file.path(TAB_DIR, "cellstate_composition_per_donor.csv"), row.names = FALSE)
+
+p_state_comp <- ggplot(comp_state, aes(prop, donor, fill = predicted_CellType)) +
+  geom_col() +
+  scale_fill_manual(values = pal_state, na.value = "grey85", name = "Cell state") +
+  facet_grid(category ~ ., scales = "free_y", space = "free_y") +
+  labs(title = "Cell-state composition within the stem/progenitor compartment",
+       x = "Proportion of that donor's stem/progenitor cells", y = NULL)
+p_state_comp
+ggsave(file.path(FIG_DIR, "hsc_lmpp_cellstate_composition.png"), p_state_comp, width = 11, height = 8, dpi = 300)
+```
+
+# Normal donors individually
+
+```{r normal-donors-umap, fig.height = 7, fig.width = 12}
+# Normal donors only, each in its own colour, everything else grey - to
+# check directly whether normal-dominated clusters are separate donors or
+# one donor split. Cancer donors and the cell line are deliberately not
+# coloured so the five normals are the only thing competing for attention.
+NORMAL_COLS <- c(HBDN557 = "#1B9E77", HBDN619 = "#D95F02", HBDN601 = "#7570B3",
+                 `normal-01` = "#E7298A", `normal-02` = "#66A61E")
+nd <- umap_df %>%
+  mutate(normal_donor = ifelse(category == "Normal", donor, "Other"),
+         normal_donor = factor(normal_donor, levels = c("Other", names(NORMAL_COLS))))
+n_norm <- nd %>% filter(normal_donor != "Other") %>% count(normal_donor) %>% deframe()
+lab <- c(Other = "Other", setNames(sprintf("%s (n=%s)", names(n_norm), comma(n_norm)), names(n_norm)))
+
+p_nd <- nd %>% arrange(normal_donor != "Other") %>%
+  ggplot(aes(UMAP_1, UMAP_2, colour = normal_donor)) +
+  geom_point(size = 0.3, alpha = 0.8) +
+  scale_colour_manual(values = c(Other = "grey88", NORMAL_COLS), labels = lab, name = "Normal donor") +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+  labs(title = "Normal donors on the RNA (Harmony) embedding", subtitle = "Each normal donor its own colour; all cancer donors and the cell line in grey")
+print(p_nd)
+ggsave(file.path(FIG_DIR, "hsc_lmpp_umap_normal_donors.png"), p_nd, width = 12, height = 7, dpi = 300)
+```
+
+```{r normal-donors-facet, fig.height = 5, fig.width = 16}
+p_ndf <- nd %>% filter(normal_donor != "Other") %>%
+  ggplot(aes(UMAP_1, UMAP_2)) +
+  geom_point(data = nd %>% select(UMAP_1, UMAP_2), colour = "grey88", size = 0.2) +
+  geom_point(aes(colour = normal_donor), size = 0.4, alpha = 0.85, show.legend = FALSE) +
+  scale_colour_manual(values = NORMAL_COLS) +
+  facet_wrap(~ normal_donor, nrow = 1, labeller = labeller(normal_donor = lab)) +
+  labs(title = "Each normal donor separately")
+print(p_ndf)
+ggsave(file.path(FIG_DIR, "hsc_lmpp_umap_normal_donors_facets.png"), p_ndf, width = 16, height = 5, dpi = 300)
+```
+
+```{r normal-donors-qc-umap, fig.height = 5.5, fig.width = 18}
+# Is the split just viability? Library size, gene count, mitochondrial and
+# ribosomal fractions painted onto the normal cells' positions. Damaged cells
+# read as low UMIs / low genes / high mito / low ribo in one place; a real
+# biological split would leave these metrics flat across both groups.
+qc_cols <- c("nCount_RNA", "nFeature_RNA", "percent.mt", "percent.ribo")
+nq <- umap_df %>%
+  bind_cols(obj@meta.data[colnames(obj), qc_cols]) %>%
+  mutate(is_normal = category == "Normal")
+
+nq_long <- nq %>% filter(is_normal) %>%
+  mutate(`UMIs (log10)` = log10(nCount_RNA), `Genes (log10)` = log10(nFeature_RNA),
+         `% mito` = percent.mt, `% ribo` = percent.ribo) %>%
+  select(UMAP_1, UMAP_2, `UMIs (log10)`, `Genes (log10)`, `% mito`, `% ribo`) %>%
+  pivot_longer(-c(UMAP_1, UMAP_2), names_to = "metric", values_to = "value") %>%
+  mutate(metric = factor(metric, levels = c("UMIs (log10)", "Genes (log10)", "% mito", "% ribo")))
+
+# One colour scale per metric, so each panel uses its own range.
+p_nq <- lapply(levels(nq_long$metric), function(m) {
+  d <- nq_long %>% filter(metric == m) %>% arrange(value)
+  ggplot(d, aes(UMAP_1, UMAP_2)) +
+    geom_point(data = nq %>% select(UMAP_1, UMAP_2), colour = "grey90", size = 0.15) +
+    geom_point(aes(colour = value), size = 0.45, alpha = 0.9) +
+    scale_colour_viridis_c(option = "magma", name = NULL) +
+    labs(title = m) +
+    theme(legend.position = "bottom", legend.key.width = unit(1.2, "cm"))
+})
+p_nq <- patchwork::wrap_plots(p_nq, nrow = 1) +
+  patchwork::plot_annotation(title = "QC metrics on the normal cells only (RNA embedding)",
+                             subtitle = "Grey = all other cells")
+print(p_nq)
+ggsave(file.path(FIG_DIR, "hsc_lmpp_umap_normal_donors_qc.png"), p_nq, width = 18, height = 5.5, dpi = 300)
+```
+
+# Two normal populations in separate clusters
+
+```{r dsb-extract}
+# The CITE_DSB matrix for exactly these stem/progenitor cells. It is not in
+# the slimmed caches (those are RNA-only), so it is pulled once from the
+# source objects and cached - 185 markers x ~38k cells, small. Subset
+# barcodes carry a run prefix from merge(add.cell.ids); that is stripped to
+# match the source objects. 34a.hsc_lmpp_umap_CITE.Rmd reads this same cache.
+DSB_PATH <- file.path(CACHE_DIR, "hsc_lmpp_dsb_matrix.rds")
+
+if (!file.exists(DSB_PATH) || params$rebuild) {
+  manifest <- tribble(
+    ~run,  ~run_folder,                          ~stage,        ~sample_dir, ~file,
+    "LK1", "260522_VH01624_461_222JLJVNX", "11_final",    "LK1-GEX",   "LK1_final.rds",
+    "LK2", "260528_VH01624_464_222K7VKNX", "11_final",    "LK2-GEX",   "LK2_final.rds",
+    "LK3", "260717_VH01624_477_222KG22NX", "11_final",    "LK3-GEX",   "LK3_final.rds",
+    "LK4", "260820_VH01624_484_222KYVGNX", "11_final",    "LK4-GEX",   "LK4_final.rds",
+    "LK5", "260825_VH01624_486_222LJKFNX", "11_final",    "LK5-GEX",   "LK5_final.rds",
+    "LK6", "260903_VH01624_488_222LJHVNX", "08_annotate", "LK6-GEX",   "demux_singlets_annotated_seurat.rds"
+  ) %>% mutate(path = file.path(params$results_nf, run_folder, "rds", stage, sample_dir, "rds", file))
+
+  want <- tibble(cell = colnames(obj), run = obj$run) %>%
+    mutate(bare = sub("^[A-Za-z0-9]+_", "", cell))
+
+  dsb_parts <- list()
+  for (i in seq_len(nrow(manifest))) {
+    r <- manifest$run[i]
+    w <- want %>% filter(run == r)
+    if (nrow(w) == 0) next
+    o <- readRDS(manifest$path[i])
+    if (!"CITE_DSB" %in% Assays(o)) stop(r, ": no CITE_DSB assay")
+    m <- LayerData(o, assay = "CITE_DSB", layer = "data")
+    hit <- w$bare %in% colnames(m)
+    if (!all(hit)) stop(r, ": ", sum(!hit), " subset cells not found in CITE_DSB")
+    sub <- m[, w$bare, drop = FALSE]
+    colnames(sub) <- w$cell
+    dsb_parts[[r]] <- sub
+    rm(o, m, sub); gc(verbose = FALSE)
+  }
+  markers_common <- Reduce(intersect, lapply(dsb_parts, rownames))
+  dsb_mat <- do.call(cbind, lapply(dsb_parts, function(x) x[markers_common, , drop = FALSE]))
+  dsb_mat <- dsb_mat[, colnames(obj), drop = FALSE]
+  saveRDS(dsb_mat, DSB_PATH)
+} else {
+  dsb_mat <- readRDS(DSB_PATH)
+}
+stopifnot(identical(colnames(dsb_mat), colnames(obj)))
+```
+
+```{r subset-clusters}
+# Clusters on the Harmony RNA embedding, so the two normal populations can
+# be identified by membership rather than by eye.
+obj <- FindNeighbors(obj, reduction = "harmony", dims = 1:params$n_dims, verbose = FALSE)
+obj <- FindClusters(obj, resolution = params$cluster_resolution, verbose = FALSE)
+umap_df$cluster <- factor(obj$seurat_clusters)
+
+clus_comp <- umap_df %>%
+  count(cluster, category) %>%
+  group_by(cluster) %>%
+  mutate(n_cluster = sum(n), frac = n / n_cluster) %>%
+  ungroup()
+
+normal_clusters <- clus_comp %>%
+  filter(category == "Normal", frac >= params$min_normal_frac, n >= params$min_normal_cells) %>%
+  arrange(desc(n)) %>%
+  pull(cluster) %>% as.character()
+
+clus_comp %>%
+  select(cluster, category, n, frac) %>%
+  pivot_wider(names_from = category, values_from = c(n, frac), values_fill = 0) %>%
+  mutate(across(starts_with("frac"), ~ round(100 * .x, 1))) %>%
+  arrange(desc(frac_Normal)) %>%
+  datatable(rownames = FALSE, options = list(pageLength = 25),
+            caption = sprintf("Cluster composition at resolution %s. Normal-dominated = >= %d%% normal and >= %d normal cells.",
+                              params$cluster_resolution, round(100 * params$min_normal_frac), params$min_normal_cells))
+```
+
+```{r normal-clusters-umap, fig.height = 7, fig.width = 12}
+# Where the clusters sit, and which two are being compared.
+if (length(normal_clusters) < 2) {
+  cat(sprintf("Only %d normal-dominated cluster(s) found - cannot compare two. Lower min_normal_frac or min_normal_cells.\n",
+              length(normal_clusters)))
+  compare_ok <- FALSE
+} else {
+  compare_ok <- TRUE
+  cA <- normal_clusters[1]; cB <- normal_clusters[2]
+
+  umap_df$normal_group <- case_when(
+    umap_df$category == "Normal" & umap_df$cluster == cA ~ paste0("Normal cluster ", cA),
+    umap_df$category == "Normal" & umap_df$cluster == cB ~ paste0("Normal cluster ", cB),
+    TRUE ~ "Other")
+
+  # The two cell sets every comparison below uses.
+  grpA <- colnames(obj)[umap_df$normal_group == paste0("Normal cluster ", cA)]
+  grpB <- colnames(obj)[umap_df$normal_group == paste0("Normal cluster ", cB)]
+
+  p_nc <- umap_df %>% arrange(normal_group != "Other") %>%
+    ggplot(aes(UMAP_1, UMAP_2, colour = normal_group)) +
+    geom_point(size = 0.3, alpha = 0.7) +
+    scale_colour_manual(values = setNames(c("grey88", "#1B9E77", "#E31A1C"),
+                                          c("Other", paste0("Normal cluster ", cA), paste0("Normal cluster ", cB))),
+                        name = NULL) +
+    guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+    labs(title = "The two normal-dominated clusters being compared",
+         subtitle = "Only normal-category cells in each cluster are used for the marker tests")
+  print(p_nc)
+  ggsave(file.path(FIG_DIR, "normal_clusters_compared.png"), p_nc, width = 12, height = 7, dpi = 300)
+
+  umap_df %>% filter(normal_group != "Other") %>%
+    count(normal_group, donor, predicted_CellType) %>%
+    arrange(normal_group, desc(n)) %>%
+    datatable(rownames = FALSE, options = list(dom = "t", pageLength = 20),
+              caption = "Donor and cell-state composition of the two normal groups.")
+}
+```
+
+```{r normal-clusters-qc, fig.height = 6, fig.width = 12}
+# Before interpreting markers: are these two populations comparable cells?
+# Library size, gene count, mitochondrial and ribosomal fractions and the
+# projection's own confidence, side by side. A population with a fraction
+# of the UMIs, several times the mitochondrial content and a collapsed
+# ribosomal fraction is damaged cells, and its "markers" are the markers of
+# damage - that has to be ruled out before the DE below means anything.
+if (compare_ok) {
+  qc_df <- obj@meta.data %>%
+    rownames_to_column("cell") %>%
+    filter(cell %in% c(grpA, grpB)) %>%
+    mutate(group = ifelse(cell %in% grpA, paste0("Cluster ", cA), paste0("Cluster ", cB))) %>%
+    select(group, nCount_RNA, nFeature_RNA, percent.mt, percent.ribo,
+           mapping_error_score, predicted_CellType_prob)
+
+  qc_tab <- qc_df %>% group_by(group) %>%
+    summarise(n = n(), across(-n, ~ round(median(.x, na.rm = TRUE), 2)), .groups = "drop")
+  write.csv(qc_tab, file.path(TAB_DIR, "normal_clusters_qc.csv"), row.names = FALSE)
+  datatable(qc_tab, rownames = FALSE, options = list(dom = "t"),
+            caption = "Median QC metrics of the two normal groups. Large differences here mean the split is technical.")
+
+  p_qc <- qc_df %>%
+    pivot_longer(-group, names_to = "metric", values_to = "value") %>%
+    mutate(metric = factor(metric, levels = c("nCount_RNA", "nFeature_RNA", "percent.mt",
+                                              "percent.ribo", "mapping_error_score", "predicted_CellType_prob"))) %>%
+    ggplot(aes(group, value, fill = group)) +
+    geom_violin(scale = "width", linewidth = 0.2) +
+    geom_boxplot(width = 0.15, outlier.shape = NA, fill = "white", linewidth = 0.3) +
+    scale_fill_manual(values = setNames(c("#1B9E77", "#E31A1C"), c(paste0("Cluster ", cA), paste0("Cluster ", cB))), guide = "none") +
+    facet_wrap(~ metric, scales = "free_y", nrow = 1) +
+    labs(title = "QC metrics of the two normal groups", x = NULL, y = NULL)
+  print(p_qc)
+  ggsave(file.path(FIG_DIR, "normal_clusters_qc.png"), p_qc, width = 12, height = 6, dpi = 300)
+}
+```
+
+```{r normal-clusters-hsc-markers, fig.height = 7, fig.width = 13}
+# The classical human HSC -> MPP surface panel (CD34, CD38, CD90/Thy1,
+# CD45RA, CD49f, CD133, c-Kit, CXCR4) as DSB distributions, not DE ranks -
+# the direct way to place two populations in the hierarchy. Read this
+# together with the QC panel above: a group whose signal is lower on every
+# marker at once, including CD34 in a CD34-enriched sample, is not a
+# hierarchy position, it is a damaged-cell population.
+if (compare_ok) {
+  # Panel names differ from the classical names in places; try each alias.
+  hsc_panel <- list(CD34 = c("CD34"), CD38 = c("CD38"), CD90 = c("CD90", "Thy1", "THY1"),
+                    CD45RA = c("CD45RA"), CD49f = c("CD49f"), CD133 = c("CD133"),
+                    `c-Kit` = c("c-Kit", "cKit", "CD117", "KIT"), CXCR4 = c("CXCR4"))
+  found <- vapply(hsc_panel, function(al) { h <- al[al %in% rownames(dsb_mat)]; if (length(h)) h[1] else NA_character_ }, character(1))
+  missing <- names(found)[is.na(found)]
+  if (length(missing)) cat("Not in the CITE panel:", paste(missing, collapse = ", "), "\n")
+  found <- found[!is.na(found)]
+
+  hsc_df <- as.data.frame(t(as.matrix(dsb_mat[found, c(grpA, grpB), drop = FALSE])))
+  colnames(hsc_df) <- names(found)
+  hsc_df$group <- ifelse(rownames(hsc_df) %in% grpA, paste0("Cluster ", cA), paste0("Cluster ", cB))
+
+  hsc_long <- hsc_df %>% pivot_longer(-group, names_to = "marker", values_to = "dsb") %>%
+    mutate(marker = factor(marker, levels = names(hsc_panel)))
+
+  hsc_summary <- hsc_long %>% group_by(marker, group) %>%
+    summarise(median_dsb = round(median(dsb), 2), pct_positive = round(100 * mean(dsb > 3), 1), .groups = "drop") %>%
+    pivot_wider(names_from = group, values_from = c(median_dsb, pct_positive))
+  write.csv(hsc_summary, file.path(TAB_DIR, "normal_clusters_hsc_panel.csv"), row.names = FALSE)
+  datatable(hsc_summary, rownames = FALSE, options = list(dom = "t"),
+            caption = "Classical HSC panel: median DSB and % of cells with DSB > 3, per group.")
+
+  p_hsc <- ggplot(hsc_long, aes(group, dsb, fill = group)) +
+    geom_violin(scale = "width", linewidth = 0.2) +
+    geom_boxplot(width = 0.15, outlier.shape = NA, fill = "white", linewidth = 0.3) +
+    geom_hline(yintercept = 3, linetype = 2, colour = "grey40") +
+    scale_fill_manual(values = setNames(c("#1B9E77", "#E31A1C"), c(paste0("Cluster ", cA), paste0("Cluster ", cB))), guide = "none") +
+    facet_wrap(~ marker, nrow = 2, scales = "free_y") +
+    labs(title = "Classical HSC/MPP surface markers, DSB, in the two normal groups",
+         subtitle = "Dashed line = DSB 3, the project positivity threshold", x = NULL, y = "DSB")
+  print(p_hsc)
+  ggsave(file.path(FIG_DIR, "normal_clusters_hsc_panel.png"), p_hsc, width = 13, height = 7, dpi = 300)
+}
+```
+
+```{r normal-rna-markers, fig.height = 8}
+# RNA markers between the two normal groups: cell-level Wilcoxon via
+# Seurat::FindMarkers. Within one donor there is no replicate structure for
+# a pseudobulk test, so this is a descriptive marker search, not a
+# population-level inference.
+if (compare_ok) {
+  grpA <- colnames(obj)[umap_df$normal_group == paste0("Normal cluster ", cA)]
+  grpB <- colnames(obj)[umap_df$normal_group == paste0("Normal cluster ", cB)]
+
+  rna_de <- FindMarkers(obj, ident.1 = grpA, ident.2 = grpB, test.use = "wilcox",
+                        logfc.threshold = 0.25, min.pct = 0.1, verbose = FALSE) %>%
+    rownames_to_column("gene") %>%
+    mutate(direction = ifelse(avg_log2FC > 0, paste0("Up in cluster ", cA), paste0("Up in cluster ", cB))) %>%
+    arrange(p_val_adj, desc(abs(avg_log2FC)))
+
+  write.csv(rna_de, file.path(TAB_DIR, "normal_clusters_rna_markers.csv"), row.names = FALSE)
+
+  rna_de %>% filter(p_val_adj < 0.05) %>%
+    mutate(across(c(avg_log2FC, pct.1, pct.2), ~ round(.x, 3)), p_val_adj = signif(p_val_adj, 3)) %>%
+    datatable(rownames = FALSE, options = list(pageLength = 25),
+              caption = sprintf("RNA markers, cluster %s (n=%d) vs cluster %s (n=%d), normal cells only. Wilcoxon, BH-adjusted p < 0.05.",
+                                cA, length(grpA), cB, length(grpB)))
+
+  top_rna <- rna_de %>% filter(p_val_adj < 0.05) %>%
+    group_by(direction) %>% slice_max(abs(avg_log2FC), n = 20) %>% ungroup()
+
+  p_rna <- ggplot(top_rna, aes(avg_log2FC, reorder(gene, avg_log2FC), fill = direction)) +
+    geom_col() +
+    scale_fill_manual(values = setNames(c("#1B9E77", "#E31A1C"),
+                                        c(paste0("Up in cluster ", cA), paste0("Up in cluster ", cB))), name = NULL) +
+    labs(title = "Top RNA markers separating the two normal clusters",
+         x = sprintf("log2 fold change (cluster %s vs %s)", cA, cB), y = NULL)
+  print(p_rna)
+  ggsave(file.path(FIG_DIR, "normal_clusters_rna_markers.png"), p_rna, width = 10, height = 8, dpi = 300)
+}
+```
+
+```{r normal-cite-markers, fig.height = 8}
+# CITE markers on DSB values: per-protein two-sided Wilcoxon between the same
+# two groups, BH-corrected, with the difference in mean DSB as the effect
+# size - the same construction as 22.patient_qc_report.Rmd's CITE DE. DSB is
+# continuous and background-corrected, so no pseudobulk/count model applies.
+if (compare_ok) {
+  dA <- dsb_mat[, grpA, drop = FALSE]
+  dB <- dsb_mat[, grpB, drop = FALSE]
+
+  cite_de <- tibble(
+    marker  = rownames(dsb_mat),
+    mean_A  = Matrix::rowMeans(dA),
+    mean_B  = Matrix::rowMeans(dB),
+    p_val   = vapply(seq_len(nrow(dsb_mat)), function(i)
+      tryCatch(wilcox.test(as.numeric(dA[i, ]), as.numeric(dB[i, ]))$p.value, error = function(e) NA_real_),
+      numeric(1))
+  ) %>%
+    mutate(diff_dsb = mean_A - mean_B,
+           p_val_adj = p.adjust(p_val, method = "BH"),
+           direction = ifelse(diff_dsb > 0, paste0("Higher in cluster ", cA), paste0("Higher in cluster ", cB)),
+           is_isotype = grepl("^(Mouse-IgG|Rat-IgG|Armenian-Hamster-IgG)", marker)) %>%
+    arrange(p_val_adj, desc(abs(diff_dsb)))
+
+  write.csv(cite_de, file.path(TAB_DIR, "normal_clusters_cite_markers.csv"), row.names = FALSE)
+
+  cite_de %>% filter(p_val_adj < 0.05, !is_isotype) %>%
+    mutate(across(c(mean_A, mean_B, diff_dsb), ~ round(.x, 2)), p_val_adj = signif(p_val_adj, 3)) %>%
+    select(marker, mean_A, mean_B, diff_dsb, p_val_adj, direction) %>%
+    datatable(rownames = FALSE, options = list(pageLength = 25),
+              caption = sprintf("CITE (DSB) markers, cluster %s vs %s, normal cells only. Wilcoxon, BH-adjusted p < 0.05, isotypes excluded.", cA, cB))
+
+  top_cite <- cite_de %>% filter(p_val_adj < 0.05, !is_isotype) %>%
+    group_by(direction) %>% slice_max(abs(diff_dsb), n = 20) %>% ungroup()
+
+  p_cite <- ggplot(top_cite, aes(diff_dsb, reorder(marker, diff_dsb), fill = direction)) +
+    geom_col() +
+    scale_fill_manual(values = setNames(c("#1B9E77", "#E31A1C"),
+                                        c(paste0("Higher in cluster ", cA), paste0("Higher in cluster ", cB))), name = NULL) +
+    labs(title = "Top CITE (DSB) markers separating the two normal clusters",
+         x = sprintf("Difference in mean DSB (cluster %s - %s)", cA, cB), y = NULL)
+  print(p_cite)
+  ggsave(file.path(FIG_DIR, "normal_clusters_cite_markers.png"), p_cite, width = 10, height = 8, dpi = 300)
+}
+```
+
+# Mutations
+
+```{r mutation-panels, fig.height = 10, fig.width = 12}
+# One panel per driver. Mutation status is a property of the donor, not of
+# the individual cell, so a highlighted cell means "this cell came from a
+# patient carrying that mutation" - it is not evidence the cell itself
+# carries it. Panels are titled with the number of donors involved.
+mut_long <- umap_df %>%
+  select(UMAP_1, UMAP_2, donor, all_of(MUT_COLS)) %>%
+  pivot_longer(all_of(MUT_COLS), names_to = "gene", values_to = "mutant") %>%
+  mutate(mutant = ifelse(is.na(mutant), FALSE, mutant))
+
+mut_counts <- mut_long %>%
+  filter(mutant) %>%
+  group_by(gene) %>%
+  summarise(n_donors = n_distinct(donor), n_cells = n(), .groups = "drop")
+
+mut_labels <- MUT_COLS %>%
+  setNames(nm = .) %>%
+  vapply(function(g) {
+    r <- mut_counts %>% filter(gene == g)
+    if (nrow(r) == 0) paste0(g, " (0 donors)")
+    else sprintf("%s (%d donors, %s cells)", g, r$n_donors, comma(r$n_cells))
+  }, character(1))
+
+p_mut <- mut_long %>%
+  arrange(mutant) %>%
+  ggplot(aes(UMAP_1, UMAP_2, colour = mutant)) +
+  geom_point(size = 0.25, alpha = 0.7) +
+  scale_colour_manual(values = c(`FALSE` = "grey86", `TRUE` = "#E31A1C"),
+                      labels = c(`FALSE` = "Wild type / not called", `TRUE` = "Mutant"),
+                      name = NULL) +
+  facet_wrap(~ gene, ncol = 3, labeller = labeller(gene = mut_labels)) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+  labs(title = "Stem/progenitor cells by donor mutation status",
+       subtitle = "Cells are highlighted if their donor carries the mutation - donor-level, not cell-level, genotype")
+p_mut
+ggsave(file.path(FIG_DIR, "hsc_lmpp_umap_mutations.png"), p_mut, width = 12, height = 10, dpi = 300)
+```
+
+```{r mutation-table}
+mut_counts %>%
+  arrange(desc(n_donors)) %>%
+  datatable(rownames = FALSE, options = list(dom = "t", pageLength = 15),
+            caption = "Donors and stem/progenitor cells per driver mutation.")
+```
+
+```{r mutation-cellstate, fig.height = 7}
+# Whether any mutation is associated with a shifted cell-state balance
+# within the compartment. Donor counts are small, so this is descriptive.
+mut_state <- umap_df %>%
+  select(donor, predicted_CellType, all_of(MUT_COLS)) %>%
+  pivot_longer(all_of(MUT_COLS), names_to = "gene", values_to = "mutant") %>%
+  mutate(mutant = ifelse(is.na(mutant), FALSE, mutant)) %>%
+  filter(mutant) %>%
+  count(gene, predicted_CellType) %>%
+  group_by(gene) %>% mutate(prop = n / sum(n)) %>% ungroup()
+
+p_mut_state <- ggplot(mut_state, aes(prop, gene, fill = predicted_CellType)) +
+  geom_col() +
+  scale_fill_manual(values = pal_state, na.value = "grey85", name = "Cell state") +
+  labs(title = "Cell-state composition within each mutation group",
+       x = "Proportion of stem/progenitor cells", y = NULL)
+p_mut_state
+ggsave(file.path(FIG_DIR, "hsc_lmpp_mutation_cellstate.png"), p_mut_state, width = 11, height = 7, dpi = 300)
+```
+
+# Session info
+
+```{r session}
+sessionInfo()
+```

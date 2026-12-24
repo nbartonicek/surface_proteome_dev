@@ -1,0 +1,162 @@
+---
+title: "AML Cohort Oncoprint — Quick Version (mutations only)"
+author: "Nenad Bartonicek"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+    self_contained: true
+params:
+  results_dir: "../results_nf"
+---
+
+## Aim
+
+Fast oncoprint of mutation calls only - no LSC17/cell-state-tier/cell-
+composition, which need loading every patient's real Seurat object (the
+slow part of `oncoscript.Rmd`, still running separately). This only reads
+CSVs and the clinical sheet, so it should finish in well under a minute.
+Superseded by `oncoscript.Rmd`'s full output once that finishes.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE, fig.width = 12)
+suppressPackageStartupMessages({
+  library(dplyr); library(tidyr); library(purrr); library(readr); library(readxl)
+  library(tibble); library(stringr); library(ComplexHeatmap)
+})
+
+RESULTS_DIR <- params$results_dir
+PROJECT_DIR <- dirname(RESULTS_DIR)
+CLINICAL_SHEET <- file.path(PROJECT_DIR, "annotation", "AMGEN_project_samples.xlsx")
+
+RUN_TBL <- tibble::tribble(
+  ~run_id,                            ~sr_sample,  ~label,
+  "260522_VH01624_461_222JLJVNX",     "LK1-GEX",   "LK1",
+  "260528_VH01624_464_222K7VKNX",     "LK2-GEX",   "LK2",
+  "260717_VH01624_477_222KG22NX",     "LK3-GEX",   "LK3",
+  "260820_VH01624_484_222KYVGNX",     "LK4-GEX",   "LK4",
+  "260825_VH01624_486_222LJKFNX",     "LK5-GEX",   "LK5",
+  "260903_VH01624_488_222LJHVNX",     "LK6-GEX",   "LK6"
+)
+```
+
+```{r discover-donors}
+# Same donor discovery as oncoscript.Rmd - live from composition tables.
+discover_donors <- function(run_id, results_dir, sr_sample, label) {
+  comp_path <- file.path(results_dir, run_id, "08_annotate", sr_sample, "tables",
+                          "composition_broad_by_sample_name.csv")
+  if (!file.exists(comp_path)) { warning("Composition table not found for ", label); return(tibble()) }
+  donors <- sort(unique(read_csv(comp_path, show_col_types = FALSE)$sample_name))
+  tibble(run_id = run_id, sr_sample = sr_sample, label = label, donor_id = donors)
+}
+donor_tbl <- pmap_dfr(RUN_TBL, discover_donors, results_dir = RESULTS_DIR)
+donor_tbl <- donor_tbl %>% mutate(patient_col = paste0(label, "_", donor_id))
+```
+
+```{r parse-mutations}
+# Same gene whitelist/category grouping already validated in oncoscript.Rmd.
+AML_GENES <- c("TP53","ZRSR2","ASXL1","KMT2A","SETBP1","KRAS","PTPN11","NF1",
+               "FLT3","NPM1","IDH1","IDH2","DNMT3A","NRAS","PPM1D","CEBPA",
+               "STAG2","BRAF","KIT","TET2","UBTF","RUNX1","WT1","GATA1",
+               "GATA2","SRSF2","SH2B3","CALR","MPL","CBL","SF3B1","U2AF1")
+GENE_ALIASES <- c("DNMT4A" = "DNMT3A", "SRSFR" = "SRSF2", "FLT-3" = "FLT3", "FLT3-ITS" = "FLT3-ITD")
+MUTATION_CATEGORIES <- list(
+  TP53 = c("TP53"), KRAS_NRAS = c("KRAS", "NRAS"), FLT3 = c("FLT3"),
+  DNMT3A = c("DNMT3A"), NPM1 = c("NPM1"), Spliceosome = c("SF3B1", "SRSF2", "U2AF1", "ZRSR2")
+)
+CATEGORIZED_GENES <- unlist(MUTATION_CATEGORIES)
+
+extract_genes <- function(text) {
+  if (is.na(text)) return(character(0))
+  for (typo in names(GENE_ALIASES)) text <- str_replace_all(text, fixed(typo), GENE_ALIASES[[typo]])
+  hits <- AML_GENES[sapply(AML_GENES, function(g) str_detect(text, paste0("\\b", g, "\\b")))]
+  sort(unique(hits))
+}
+has_kmt2a_translocation <- function(text) {
+  if (is.na(text)) return(FALSE)
+  str_detect(text, "KMT2A::") || str_detect(tolower(text), "kmt2a.*(rearrange|r/a|translocation)")
+}
+has_complex_karyotype <- function(mutation_text, karyotype_text) {
+  combined <- paste(mutation_text, karyotype_text)
+  if (is.na(mutation_text) && is.na(karyotype_text)) return(NA)
+  str_detect(tolower(combined), "complex karyotype")
+}
+categorize_genes <- function(genes) {
+  out <- setNames(rep(NA_character_, length(MUTATION_CATEGORIES) + 1), c(names(MUTATION_CATEGORIES), "Other"))
+  if (length(genes) == 0) return(out)
+  for (cat in names(MUTATION_CATEGORIES)) out[cat] <- if (any(genes %in% MUTATION_CATEGORIES[[cat]])) "Mutant" else NA_character_
+  other_genes <- setdiff(genes, CATEGORIZED_GENES)
+  if (length(other_genes) > 0) out["Other"] <- paste(other_genes, collapse = ",")
+  out
+}
+
+clinical_tbl <- read_excel(CLINICAL_SHEET, sheet = "Sheet1") %>%
+  filter(!is.na(Sample)) %>%
+  # the sheet has a few literal duplicate Sample values (APOP641, HBDN87**,
+  # AH6248338, confirmed directly) - keep first occurrence so the later
+  # join can't silently fan out one donor into duplicate rows.
+  distinct(Sample, .keep_all = TRUE) %>%
+  transmute(
+    sample_sheet_id = Sample,
+    disease_state    = `Sample timepoint`,
+    mutation_text    = `Mutation info`,
+    karyotype_text   = Karyotyope,
+    mutated_genes    = map(mutation_text, extract_genes),
+    kmt2a_translocation = map_lgl(mutation_text, has_kmt2a_translocation),
+    complex_karyotype   = map2_lgl(mutation_text, karyotype_text, has_complex_karyotype)
+  )
+category_mat <- map_dfr(clinical_tbl$mutated_genes, categorize_genes)
+clinical_tbl <- bind_cols(clinical_tbl, category_mat)
+
+normalize_id <- function(x) toupper(gsub("[-_/ ]", "", x))
+match_clinical <- function(donor_id) {
+  nd <- normalize_id(donor_id)
+  hits <- clinical_tbl$sample_sheet_id[sapply(normalize_id(clinical_tbl$sample_sheet_id), function(s) startsWith(nd, s) || startsWith(s, nd))]
+  if (length(hits) == 0) return(NA_character_)
+  hits[1]
+}
+donor_tbl <- donor_tbl %>% mutate(sample_sheet_id = map_chr(donor_id, match_clinical)) %>% left_join(clinical_tbl, by = "sample_sheet_id")
+DT::datatable(donor_tbl %>% select(label, donor_id, disease_state, TP53, KRAS_NRAS, FLT3, DNMT3A, NPM1, Spliceosome, kmt2a_translocation, complex_karyotype, Other), rownames = FALSE)
+```
+
+```{r build-matrix}
+all_patients <- donor_tbl$patient_col
+category_rows <- c(names(MUTATION_CATEGORIES), "KMT2A_translocation", "Complex_karyotype")
+cat_mat <- donor_tbl %>%
+  transmute(
+    patient_col, TP53, KRAS_NRAS, FLT3, DNMT3A, NPM1, Spliceosome,
+    KMT2A_translocation = ifelse(is.na(kmt2a_translocation), NA_character_, ifelse(kmt2a_translocation, "Mutant", NA_character_)),
+    Complex_karyotype = ifelse(is.na(complex_karyotype), NA_character_, ifelse(complex_karyotype, "Mutant", NA_character_))
+  ) %>%
+  right_join(tibble(patient_col = all_patients), by = "patient_col") %>%
+  arrange(match(patient_col, all_patients)) %>%
+  select(all_of(category_rows)) %>%
+  t()
+colnames(cat_mat) <- all_patients
+cat_mat[is.na(cat_mat)] <- ""
+```
+
+```{r oncoprint-plot, fig.height=6}
+alter_fun <- c(
+  background = function(x, y, w, h) grid::grid.rect(x, y, w, h, gp = grid::gpar(fill = "grey95", col = "white")),
+  Mutant = function(x, y, w, h) grid::grid.rect(x, y, w, h, gp = grid::gpar(fill = "firebrick3", col = "white"))
+)
+oncoPrint(
+  cat_mat, alter_fun = alter_fun, col = c("Mutant" = "firebrick3"),
+  row_order = rownames(cat_mat),
+  column_split = donor_tbl$label[match(all_patients, donor_tbl$patient_col)],
+  column_title = "AML cohort oncoprint - QUICK VERSION (mutations only)",
+  show_column_names = TRUE, column_names_gp = grid::gpar(fontsize = 7),
+  heatmap_legend_param = list(title = "Call")
+)
+```
+
+## Notes
+
+Quick version - mutation calls only, from the updated clinical sheet. No
+LSC17, no cell-state tier, no cell composition (all need per-patient
+Seurat loading, which is what's slow in `oncoscript.Rmd`). Same
+mutation-parsing logic as the full script, not a separate re-derivation.

@@ -1,0 +1,1804 @@
+---
+title: "Run QC Report"
+subtitle: "`r params$run_id`"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  run_id: "260717_VH01624_477_222KG22NX"
+  results_dir: "../results_nf"
+  prior_runs: !r character(0)
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE, fig.width = 9)
+
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(tidyr)
+  library(ggplot2)
+  library(readr)
+  library(stringr)
+  library(purrr)
+  library(DT)
+  library(scales)
+  library(Matrix)
+  library(Seurat)
+  library(readxl)
+})
+
+HAS_PDFTOOLS <- requireNamespace("pdftools", quietly = TRUE)
+HAS_GGALLUVIAL <- requireNamespace("ggalluvial", quietly = TRUE)
+HAS_PHEATMAP <- requireNamespace("pheatmap", quietly = TRUE)
+HAS_NUMBAT_VIS <- requireNamespace("numbat", quietly = TRUE) &&
+  requireNamespace("ggtree", quietly = TRUE) &&
+  requireNamespace("tidygraph", quietly = TRUE)
+
+# ---------------------------------------------------------------
+# Convert a pipeline-generated PDF figure to PNG and return a markdown image
+# tag, so figures actually render inline in the HTML report instead of just
+# being named as a file path. Falls back to a plain path link if pdftools
+# isn't installed or conversion fails for any reason.
+# ---------------------------------------------------------------
+embed_pdf_figure <- function(pdf_path, dpi = 120, page = 1, width_pct = 100) {
+  if (is.na(pdf_path) || !file.exists(pdf_path)) return(invisible(NULL))
+  if (!HAS_PDFTOOLS) {
+    cat(sprintf("\n_(pdftools not installed - showing path instead)_ `%s`\n\n", pdf_path))
+    return(invisible(NULL))
+  }
+  png_path <- tempfile(fileext = ".png")
+  ok <- tryCatch({
+    pdftools::pdf_convert(pdf_path, format = "png", pages = page, dpi = dpi,
+                          filenames = png_path, verbose = FALSE)
+    TRUE
+  }, error = function(e) {
+    cat(sprintf("\n_(failed to render `%s`: %s)_\n\n", basename(pdf_path), conditionMessage(e)))
+    FALSE
+  })
+  if (ok) cat(sprintf('\n<img src="%s" style="width:%d%%"/>\n\n', png_path, width_pct))
+}
+
+# ---------------------------------------------------------------
+# CellBender's own combined diagnostic PDF is a single matplotlib page with
+# 3 stacked, equal-height panels (training progress / cell probability vs
+# UMI rank / PCA of latent encoding). Rather than re-deriving the "cell
+# probability" plot from scratch, crop it straight out of CellBender's PDF -
+# empirically (checked against an actual run) it is exactly the middle third
+# of the page height, so we rasterize the page and crop that fraction.
+# ---------------------------------------------------------------
+HAS_MAGICK <- requireNamespace("magick", quietly = TRUE)
+
+embed_cellbender_probability_panel <- function(pdf_path, dpi = 150, width_pct = 100) {
+  if (is.na(pdf_path) || !file.exists(pdf_path)) return(invisible(NULL))
+  if (!HAS_PDFTOOLS || !HAS_MAGICK) {
+    cat(sprintf("\n_(pdftools/magick not installed - showing full diagnostic page instead)_\n\n"))
+    return(embed_pdf_figure(pdf_path, dpi = dpi, width_pct = width_pct))
+  }
+  ok <- tryCatch({
+    png_path <- tempfile(fileext = ".png")
+    pdftools::pdf_convert(pdf_path, format = "png", pages = 1, dpi = dpi,
+                          filenames = png_path, verbose = FALSE)
+    img <- magick::image_read(png_path)
+    info <- magick::image_info(img)
+    third <- floor(info$height / 3)
+    cropped <- magick::image_crop(img, geometry = sprintf("%dx%d+0+%d", info$width, third, third))
+    crop_path <- tempfile(fileext = ".png")
+    magick::image_write(cropped, crop_path)
+    cat(sprintf('\n<img src="%s" style="width:%d%%"/>\n\n', crop_path, width_pct))
+    TRUE
+  }, error = function(e) {
+    cat(sprintf("\n_(failed to crop cell-probability panel from `%s`: %s)_\n\n", basename(pdf_path), conditionMessage(e)))
+    FALSE
+  })
+  invisible(ok)
+}
+
+RUN_DIR    <- file.path(params$results_dir, params$run_id)
+RUN_ID     <- params$run_id
+PRIOR_RUNS <- params$prior_runs
+
+theme_set(theme_bw(base_size = 12))
+
+# ---------------------------------------------------------------
+# Bespoke color palettes, copied from nextflow/bin/annotate.R (script 8)
+# so figures here match the pipeline's own annotation figures.
+# ---------------------------------------------------------------
+lineage_cols <- c(
+  "Stem / progenitor" = "#1B9E77", "Myeloid / DC" = "#E31A1C",
+  "Lymphoid" = "#2171B5", "Erythroid" = "#C51B8A", "Other" = "grey70"
+)
+
+celltype_order <- rev(c(
+  "HSC MPP", "LMPP", "MEP", "Megakaryocyte Precursor", "Early GMP", "Late GMP",
+  "Cycling Progenitor", "EoBasoMast Precursor",
+  "Pro-Monocyte", "Monocyte", "cDC", "pDC",
+  "Early Lymphoid", "Pro-B", "Pre-B", "B", "Naive T", "CD4 Memory T", "CD8 Memory T", "NK", "Plasma Cell",
+  "Early Erythroid", "Late Erythroid"
+))
+
+celltype_cols <- c(
+  "HSC MPP" = "#1B9E77", "LMPP" = "#66C2A5", "MEP" = "#B2DF8A", "GMP" = "#33A02C",
+  "Early GMP" = "#A6D854", "Late GMP" = "#006D2C", "Cycling Progenitor" = "#00441B",
+  "EoBasoMast Precursor" = "#8DD3C7", "Megakaryocyte Precursor" = "#4DAF4A",
+  "Monocyte" = "#E31A1C", "Pro-Monocyte" = "#FB6A4A", "cDC" = "#FD8D3C", "pDC" = "#FCBBA1",
+  "Naive T" = "#2171B5", "CD4 Memory T" = "#6BAED6", "CD8 Memory T" = "#08519C", "NK" = "#54278F",
+  "Early Lymphoid" = "#9E9AC8", "B" = "#3182BD", "Pre-B" = "#9ECAE1", "Pro-B" = "#C6DBEF",
+  "Plasma Cell" = "#756BB1", "Early Erythroid" = "#F768A1", "Late Erythroid" = "#C51B8A"
+)
+
+# same lineage mapping used in annotate.R, needed to derive "broad" lineage
+# for cell types not already grouped that way in the exported tables
+assign_lineage <- function(celltype) {
+  case_when(
+    celltype %in% c("HSC MPP", "LMPP", "MEP", "GMP", "Early GMP", "Late GMP",
+                    "Cycling Progenitor", "EoBasoMast Precursor", "Megakaryocyte Precursor") ~ "Stem / progenitor",
+    celltype %in% c("Monocyte", "Pro-Monocyte", "cDC", "pDC") ~ "Myeloid / DC",
+    celltype %in% c("Naive T", "CD4 Memory T", "CD8 Memory T", "NK",
+                    "Early Lymphoid", "B", "Pre-B", "Pro-B", "Plasma Cell") ~ "Lymphoid",
+    celltype %in% c("Early Erythroid", "Late Erythroid") ~ "Erythroid",
+    TRUE ~ "Other"
+  )
+}
+
+# extend a named color vector with extra categories not already covered,
+# so any predicted_CellType value (finer-grained than _Broad) still gets a color
+extend_palette <- function(base_cols, all_levels) {
+  missing <- setdiff(all_levels, names(base_cols))
+  if (length(missing) > 0) {
+    extra <- setNames(scales::hue_pal()(length(missing)), missing)
+    base_cols <- c(base_cols, extra)
+  }
+  base_cols
+}
+
+# ---------------------------------------------------------------
+# Small helpers - all reads are defensive: missing files return NULL
+# rather than erroring, so the report renders even for partial runs
+# ---------------------------------------------------------------
+safe_read_csv <- function(path, ...) {
+  if (!file.exists(path)) return(NULL)
+  suppressWarnings(read_csv(path, show_col_types = FALSE, ...))
+}
+
+# Numbat's own *.tsv outputs (e.g. clone_post_*.tsv) are genuinely
+# tab-delimited, and some columns (e.g. GT_opt) contain embedded commas -
+# reading those with safe_read_csv() silently misparses and shifts columns.
+safe_read_tsv <- function(path, ...) {
+  if (!file.exists(path)) return(NULL)
+  suppressWarnings(read_tsv(path, show_col_types = FALSE, ...))
+}
+
+count_lines <- function(path) {
+  if (!file.exists(path)) return(NA_integer_)
+  length(readLines(path))
+}
+
+find_one <- function(dir, pattern) {
+  if (!dir.exists(dir)) return(NA_character_)
+  f <- list.files(dir, pattern = pattern, full.names = TRUE)
+  if (length(f) == 0) return(NA_character_)
+  f[1]
+}
+
+# NUMBAT_RUN publishes to 09c_numbat_run/<sample>_<donor>/numbat_final/ -
+# find the latest clone_post_<iter>.tsv there for a given donor, or NA if
+# Numbat hasn't produced one yet. Used by both the numbat-summary table and
+# the calling-confidence section below, so both always read the same file.
+find_latest_clone_post <- function(donor, run_dir) {
+  if (is.na(donor) || !nzchar(donor)) return(NA_character_)
+  numbat_final_dir <- NA_character_
+  numbat_root <- file.path(run_dir, "09c_numbat_run")
+  if (dir.exists(numbat_root)) {
+    for (cand in list.dirs(numbat_root, recursive = TRUE)) {
+      if (grepl(donor, cand, fixed = TRUE) && grepl("numbat_final$", cand)) numbat_final_dir <- cand
+    }
+  }
+  if (is.na(numbat_final_dir)) return(NA_character_)
+  clone_files <- list.files(numbat_final_dir, pattern = "^clone_post_\\d+\\.tsv$", full.names = TRUE)
+  if (length(clone_files) == 0) return(NA_character_)
+  iterations <- as.integer(str_extract(basename(clone_files), "\\d+"))
+  clone_files[which.max(iterations)]
+}
+
+# Generic "find a donor's own subdirectory under root, then a file inside it"
+# helper - used to locate numbat_run.R's own log (rds/09c_numbat_run/<sample>_<donor>/*.log),
+# which is where the "Informative SNPs" / "Reference cells available" numbers
+# get logged (numbat's own internal log.txt doesn't report these).
+find_dir_for_donor <- function(root, donor, name_pattern) {
+  if (!dir.exists(root)) return(NA_character_)
+  cands <- list.dirs(root, recursive = FALSE)
+  hit <- cands[grepl(donor, cands, fixed = TRUE)]
+  if (length(hit) == 0) return(NA_character_)
+  f <- list.files(hit[1], pattern = name_pattern, full.names = TRUE)
+  if (length(f) == 0) return(NA_character_)
+  f[1]
+}
+
+# Pulls the handful of numbers numbat_run.R itself logs about input signal
+# strength (how many informative SNPs / reference cells / allele-covered
+# cells went in) - low informative-SNP counts mean less statistical power
+# for the allele-based HMM regardless of tumor vs normal status.
+parse_numbat_run_log <- function(log_path) {
+  if (is.na(log_path) || !file.exists(log_path)) {
+    return(tibble(n_informative_snps = NA_integer_, n_ref_cells = NA_integer_, n_cells_with_allele = NA_integer_))
+  }
+  lines <- readLines(log_path, warn = FALSE)
+  get_num <- function(pattern) {
+    hit <- grep(pattern, lines, value = TRUE)
+    if (length(hit) == 0) return(NA_integer_)
+    as.integer(str_extract(hit[1], "\\d+$"))
+  }
+  tibble(
+    n_informative_snps = get_num("^Informative SNPs:"),
+    n_ref_cells = get_num("^Reference \\(normal\\) cells available:"),
+    n_cells_with_allele = get_num("^Cells with >=50 allele rows")
+  )
+}
+
+get_barcode_col <- function(df) {
+  bc_col <- intersect(c("barcode", "...1", "Cell", "cell"), names(df))[1]
+  if (is.na(bc_col)) return(df)
+  df %>% rename(barcode = !!bc_col)
+}
+
+# Discover which sample folders exist under a given results subdirectory
+list_samples <- function(subdir) {
+  d <- file.path(RUN_DIR, subdir)
+  if (!dir.exists(d)) return(character(0))
+  list.dirs(d, full.names = FALSE, recursive = FALSE)
+}
+
+samples <- list_samples("01_cellranger")
+message("Samples found: ", paste(samples, collapse = ", "))
+
+# ---------------------------------------------------------------
+# Clinical sample sheet (AMGEN_project_samples.xlsx) - one row per patient
+# sample. Donor names in our pipeline (e.g. "HBDN498-TP53") match the sheet's
+# "Sample" column (e.g. "HBDN498") by substring, since the pipeline appends a
+# mutation/status suffix that isn't in the sheet.
+# ---------------------------------------------------------------
+load_clinical_sheet <- function() {
+  candidates <- c(
+    file.path(dirname(dirname(RUN_DIR)), "annotation", "AMGEN_project_samples.xlsx"),
+    "../annotation/AMGEN_project_samples.xlsx"
+  )
+  path <- candidates[file.exists(candidates)][1]
+  if (is.na(path)) return(NULL)
+  suppressWarnings(read_excel(path, sheet = "Sheet1"))
+}
+
+clinical_sheet <- load_clinical_sheet()
+
+match_clinical_row <- function(donor, sheet) {
+  if (is.null(sheet)) return(NULL)
+  # Sample IDs in the clinical sheet and donor names in our pipeline don't
+  # use a consistent separator (e.g. sheet has "WEI21/26-17", pipeline has
+  # "WEI21_26-17_NK") - normalize both by stripping all non-alphanumeric
+  # characters before matching, so slash/underscore/dash differences alone
+  # don't cause a false non-match.
+  # str_detect (unlike base grepl) vectorizes properly when `donor` is a scalar
+  # matched against the full `Sample` column
+  normalize_id <- function(x) toupper(gsub("[^A-Za-z0-9]", "", x))
+  donor_norm <- normalize_id(donor)
+  sample_norm <- normalize_id(sheet$Sample)
+  hit <- sheet %>% filter(!is.na(Sample) & (str_detect(donor_norm, fixed(sample_norm)) | str_detect(sample_norm, fixed(donor_norm))))
+  if (nrow(hit) == 0) return(NULL)
+  hit[1, ]
+}
+
+# ---------------------------------------------------------------
+# Full donor list for this run, from conf/samples.csv (not just from which
+# output folders happen to exist), so donors still awaiting CopyKAT/Numbat
+# show up explicitly as "not yet run" rather than being silently omitted.
+# ---------------------------------------------------------------
+samples_csv <- safe_read_csv(file.path(dirname(dirname(RUN_DIR)), "nextflow", "conf", "samples.csv"))
+if (is.null(samples_csv)) {
+  samples_csv <- safe_read_csv("../nextflow/conf/samples.csv")
+}
+
+all_donors <- if (!is.null(samples_csv) && "donor_ids" %in% names(samples_csv)) {
+  # conf/samples.csv now covers multiple sequencing runs (e.g. LK1 and LK2) -
+  # restrict to this report's own RUN_ID, otherwise every donor from every
+  # run ends up in Patient summary / CopyKAT / Numbat sections regardless
+  # of which run is actually being reported on.
+  #
+  # donor_ids can contain empty slots (e.g. "normal_CD34-01;;;normal-02" for
+  # a run with one unhashed donor, where only HTO1/HTO4 were used) - those
+  # blanks aren't real donors and must be dropped, and the run's unhashed
+  # donor (in the separate `unhashed` column, not part of donor_ids at all)
+  # must be added back in, or it would be silently missing from every donor
+  # list in this report.
+  # Hashed donor names get renamed onto the HTO assay's rownames in
+  # PROCESS_CELLSNP_HTO, which triggers Seurat's automatic underscore->dash
+  # feature-name sanitization - that sanitized name is what ends up in
+  # seu$sample_name and therefore in cell_metadata_demux_ADT_BoneMarrowMap.csv,
+  # which the "Cells (post-filtering)" join above matches against. Without
+  # sanitizing here too, a donor like "normal_CD34-01" in samples.csv never
+  # matches "normal-CD34-01" in the actual data and silently gets NA counts.
+  # The unhashed donor is never sanitized (assigned via a plain metadata
+  # value, not a rowname) and must stay exactly as written - same logic as
+  # nextflow/main.nf's donors_ch.
+  hashed_donors <- str_split(samples_csv$donor_ids[samples_csv$run == RUN_ID], ";")[[1]] %>%
+    trimws() %>%
+    (\(x) x[nzchar(x)])() %>%
+    str_replace_all("_", "-")
+  unhashed_donor <- if ("unhashed" %in% names(samples_csv)) {
+    trimws(samples_csv$unhashed[samples_csv$run == RUN_ID])
+  } else ""
+  unhashed_donor <- unhashed_donor[!is.na(unhashed_donor) & nzchar(unhashed_donor)]
+  unique(c(hashed_donors, unhashed_donor))
+} else {
+  union(list_samples("09_copykat"),
+       basename(list.dirs(file.path(RUN_DIR, "numbat", "barcodes_by_sample_name", "barcodes"),
+                          recursive = FALSE)))
+}
+message("Donors: ", paste(all_donors, collapse = ", "))
+
+# scRNA-seq collection date - same for every sample within a run. Scoped to
+# just this run's donors (not the whole spreadsheet, which covers many runs).
+scrnaseq_date <- {
+  matched_rows <- map_dfr(all_donors, function(d) {
+    row <- match_clinical_row(d, clinical_sheet)
+    if (is.null(row)) NULL else row
+  })
+  if (nrow(matched_rows) > 0 && "scRNAseq" %in% names(matched_rows)) {
+    d <- matched_rows$scRNAseq[!is.na(matched_rows$scRNAseq)]
+    if (length(d) > 0) as.character(as.Date(d[1])) else NA_character_
+  } else NA_character_
+}
+
+# ---------------------------------------------------------------
+# Lazily-loaded, cached raw count matrix per sample (genes x all droplets).
+# Needed to compute UMI/gene/%MT for barcode sets that were never written
+# out with per-cell metadata (e.g. "CellRanger only" or "CellBender only"
+# barcodes) - mirrors the approach in 19a.compare_emptydrops_cellbender.R
+# ---------------------------------------------------------------
+.raw_matrix_cache <- new.env()
+
+load_raw_matrix <- function(sample) {
+  if (!is.null(.raw_matrix_cache[[sample]])) return(.raw_matrix_cache[[sample]])
+  raw_dir <- file.path(RUN_DIR, "01_cellranger", sample, sample, "outs", "raw_feature_bc_matrix")
+  if (!dir.exists(raw_dir)) return(NULL)
+  mat <- Read10X(raw_dir)
+  if (is.list(mat)) mat <- mat[["Gene Expression"]]
+  .raw_matrix_cache[[sample]] <- mat
+  mat
+}
+
+# UMI / gene / %MT for an arbitrary set of barcodes, from the raw matrix
+qc_stats_for_barcodes <- function(sample, barcodes) {
+  if (length(barcodes) == 0) {
+    return(tibble(barcode = character(0), nCount_RNA = numeric(0),
+                 nFeature_RNA = numeric(0), percent_mt = numeric(0)))
+  }
+  mat <- load_raw_matrix(sample)
+  if (is.null(mat)) {
+    return(tibble(barcode = barcodes, nCount_RNA = NA_real_,
+                 nFeature_RNA = NA_real_, percent_mt = NA_real_))
+  }
+  bc <- intersect(barcodes, colnames(mat))
+  if (length(bc) == 0) {
+    return(tibble(barcode = barcodes, nCount_RNA = NA_real_,
+                 nFeature_RNA = NA_real_, percent_mt = NA_real_))
+  }
+  sub <- mat[, bc, drop = FALSE]
+  mt_idx <- grepl("^MT-|^mt-", rownames(sub))
+  total <- Matrix::colSums(sub)
+  tibble(
+    barcode = bc,
+    nCount_RNA = total,
+    nFeature_RNA = Matrix::colSums(sub > 0),
+    percent_mt = if (any(mt_idx)) {
+      100 * Matrix::colSums(sub[mt_idx, , drop = FALSE]) / pmax(total, 1)
+    } else NA_real_
+  )
+}
+```
+
+# Overview
+
+```{r overview-table}
+overview <- tibble(Field = c("Run ID", "Results directory", "Samples",
+                             "scRNA-seq collection date", "Report generated"),
+                    Value = c(RUN_ID, RUN_DIR, paste(samples, collapse = ", "),
+                             ifelse(is.na(scrnaseq_date), "unknown", scrnaseq_date),
+                             as.character(Sys.time())))
+datatable(overview, options = list(dom = 't'), rownames = FALSE)
+```
+
+## Patient summary
+
+```{r patient-summary}
+# Final post-filtering cell count per donor - same definition as the funnel
+# chunk's "Annotated & mapping QC pass" step (build_funnel(), below), just
+# broken down per donor instead of aggregated per sample. Computed
+# independently here (rather than reused from funnel_df) since this chunk
+# runs before funnel-build in document order.
+donor_final_counts <- map_dfr(samples, function(sample) {
+  annot_meta <- safe_read_csv(file.path(RUN_DIR, "08_annotate", sample, "tables",
+                                        "cell_metadata_demux_ADT_BoneMarrowMap.csv"))
+  if (is.null(annot_meta) || !all(c("sample_name", "mapping_error_QC") %in% names(annot_meta))) {
+    return(tibble(Donor = character(), `Cells (post-filtering)` = integer()))
+  }
+  annot_meta %>%
+    filter(mapping_error_QC == "Pass") %>%
+    count(sample_name, name = "Cells (post-filtering)") %>%
+    rename(Donor = sample_name)
+})
+
+patient_summary <- map_dfr(all_donors, function(donor) {
+  row <- match_clinical_row(donor, clinical_sheet)
+  if (is.null(row)) {
+    return(tibble(Donor = donor, `Hash number` = NA_character_, `Sample timepoint` = NA_character_,
+                 `BM Blast %` = NA_real_, `Mutation info` = NA_character_, `Haem gene panel` = NA_character_))
+  }
+  tibble(
+    Donor = donor,
+    `Hash number` = as.character(row[["scRNAseq-HTO"]]),
+    `Sample timepoint` = as.character(row[["Sample timepoint"]]),
+    `BM Blast %` = suppressWarnings(as.numeric(row[["BM Blast %"]])),
+    `Mutation info` = as.character(row[["Mutation info"]]),
+    `Haem gene panel` = as.character(row[["haem gene panel"]])
+  )
+}) %>%
+  left_join(donor_final_counts, by = "Donor") %>%
+  relocate(`Cells (post-filtering)`, .after = Donor)
+
+datatable(patient_summary, rownames = FALSE, options = list(scrollX = TRUE))
+```
+
+# CellRanger metrics
+
+```{r cellranger-metrics}
+cr_metrics <- map_dfr(samples, function(sample) {
+  m <- safe_read_csv(file.path(RUN_DIR, "01_cellranger", sample, sample, "outs", "metrics_summary.csv"))
+  if (is.null(m)) return(NULL)
+  m %>% mutate(sample = sample, .before = 1)
+})
+
+if (nrow(cr_metrics) > 0) datatable(cr_metrics, rownames = FALSE, options = list(scrollX = TRUE))
+```
+
+<!-- ```{r saturation-plot, fig.height=4}
+if (nrow(cr_metrics) > 0 && "Sequencing Saturation" %in% names(cr_metrics)) {
+  cr_metrics %>%
+    mutate(saturation = as.numeric(gsub("%", "", `Sequencing Saturation`))) %>%
+    ggplot(aes(x = sample, y = saturation)) +
+    geom_col(fill = "steelblue", width = 0.5) +
+    geom_text(aes(label = paste0(saturation, "%")), vjust = -0.4) +
+    ylim(0, 100) +
+    labs(title = "Sequencing saturation", x = "", y = "% saturation")
+}
+``` -->
+
+# Cell counts across the pipeline
+
+Every filtering / cell-calling step reduces (or redefines) the barcode set. This
+section tracks that funnel per sample, from CellRanger's own cell calling through
+EmptyDrops / CellBender, transcriptomic doublet removal, genotype+HTO
+demultiplexing, down to the final annotated singlets.
+
+```{r funnel-build}
+build_funnel <- function(sample) {
+
+  cr_dir <- file.path(RUN_DIR, "01_cellranger", sample, sample, "outs")
+  metrics <- safe_read_csv(file.path(cr_dir, "metrics_summary.csv"))
+
+  n_cellranger <- if (!is.null(metrics)) {
+    as.integer(gsub(",", "", metrics[["Estimated Number of Cells"]][1]))
+  } else NA_integer_
+
+  n_emptydrops <- count_lines(file.path(RUN_DIR, "02_emptydrops", sample, "barcodes", "emptydrops_barcodes.txt"))
+  n_cellbender <- count_lines(file.path(RUN_DIR, "02_cellbender", sample, "barcodes", "cellbender_barcodes.txt"))
+
+  scdbl_meta <- safe_read_csv(file.path(RUN_DIR, "05_scdblfinder", sample, "tables",
+                                        "cell_metadata_after_RNA_scDblFinder.csv"))
+  n_scdblfinder <- if (!is.null(scdbl_meta)) nrow(scdbl_meta) else NA_integer_
+
+  demux_meta <- safe_read_csv(file.path(RUN_DIR, "06_demux_comparison", sample, "tables",
+                                        "cell_metadata_HTO_vireo_combined_positive_quantile_0.99_singlets_HTO_named.csv"))
+  n_demux_singlets <- if (!is.null(demux_meta)) nrow(demux_meta) else NA_integer_
+
+  annot_meta <- safe_read_csv(file.path(RUN_DIR, "08_annotate", sample, "tables",
+                                        "cell_metadata_demux_ADT_BoneMarrowMap.csv"))
+  n_annotated <- if (!is.null(annot_meta)) nrow(annot_meta) else NA_integer_
+  n_pass_qc <- if (!is.null(annot_meta) && "mapping_error_QC" %in% names(annot_meta)) {
+    sum(annot_meta$mapping_error_QC == "Pass", na.rm = TRUE)
+  } else NA_integer_
+
+  tibble(
+    sample = sample,
+    step = c("CellRanger", "EmptyDrops", "CellBender",
+             "scDblFinder", "HTO+Vireo demux", "Annotated (BoneMarrowMap)",
+             "Annotated & mapping QC pass"),
+    n_cells = c(n_cellranger, n_emptydrops, n_cellbender,
+                n_scdblfinder, n_demux_singlets, n_annotated, n_pass_qc)
+  )
+}
+
+funnel_step_levels <- c("CellRanger", "EmptyDrops", "CellBender",
+                        "scDblFinder", "HTO+Vireo demux",
+                        "Annotated (BoneMarrowMap)", "Annotated & mapping QC pass")
+
+funnel_df <- map_dfr(samples, build_funnel) %>%
+  mutate(step = factor(step, levels = funnel_step_levels))
+
+write_csv(funnel_df, file.path(RUN_DIR, paste0(RUN_ID, "_cell_count_funnel.csv")))
+datatable(funnel_df %>% mutate(n_cells = comma(n_cells)), rownames = FALSE)
+```
+
+```{r funnel-plot, fig.height=5}
+ggplot(funnel_df, aes(x = step, y = n_cells, group = sample, color = sample)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  scale_y_log10(labels = comma) +
+  theme(axis.text.x = element_text(angle = 40, hjust = 1)) +
+  labs(title = "Cell count funnel across pipeline steps", x = "", y = "Number of cells (log scale)", color = "Sample")
+```
+
+## Cells lost at each step
+
+```{r loss-build}
+build_loss_table <- function(sample) {
+
+  cr_bc_file <- file.path(RUN_DIR, "01_cellranger", sample, sample, "outs",
+                          "filtered_feature_bc_matrix", "barcodes.tsv.gz")
+  cr_bc <- if (file.exists(cr_bc_file)) readLines(gzfile(cr_bc_file)) else character(0)
+  cr_qc <- safe_read_csv(file.path(RUN_DIR, "01_cellranger", sample, "tables", "cellranger_cell_qc.csv"))
+
+  ed_bc <- readLines(file.path(RUN_DIR, "02_emptydrops", sample, "barcodes", "emptydrops_barcodes.txt"))
+  ed_qc <- safe_read_csv(file.path(RUN_DIR, "02_emptydrops", sample, "tables", "emptydrops_cell_qc.csv"))
+
+  cb_bc_file <- file.path(RUN_DIR, "02_cellbender", sample, "barcodes", "cellbender_barcodes.txt")
+  cb_bc <- if (file.exists(cb_bc_file)) readLines(cb_bc_file) else character(0)
+  cb_qc <- safe_read_csv(file.path(RUN_DIR, "02_cellbender", sample, "tables", "cellbender_cell_qc.csv"))
+
+  scdbl_meta <- safe_read_csv(file.path(RUN_DIR, "05_scdblfinder", sample, "tables",
+                                        "cell_metadata_after_RNA_scDblFinder.csv"))
+  if (!is.null(scdbl_meta)) scdbl_meta <- get_barcode_col(scdbl_meta)
+  scdbl_bc <- if (!is.null(scdbl_meta)) scdbl_meta$barcode else character(0)
+
+  # nonfiltered = singlets + doublets, now carries predicted_CellType_Broad too
+  scdbl_meta_all <- safe_read_csv(file.path(RUN_DIR, "05_scdblfinder", sample, "tables",
+                                            "cell_metadata_after_RNA_scDblFinder_nonfiltered.csv"))
+  if (!is.null(scdbl_meta_all)) scdbl_meta_all <- get_barcode_col(scdbl_meta_all)
+
+  demux_meta <- safe_read_csv(file.path(RUN_DIR, "06_demux_comparison", sample, "tables",
+                                        "cell_metadata_HTO_vireo_combined_positive_quantile_0.99_singlets_HTO_named.csv"))
+  if (!is.null(demux_meta)) demux_meta <- get_barcode_col(demux_meta)
+  demux_bc <- if (!is.null(demux_meta)) demux_meta$barcode else character(0)
+
+  annot_meta <- safe_read_csv(file.path(RUN_DIR, "08_annotate", sample, "tables",
+                                        "cell_metadata_demux_ADT_BoneMarrowMap.csv"))
+  if (!is.null(annot_meta)) annot_meta <- get_barcode_col(annot_meta)
+
+  # Preferred path: pull QC + cell type straight from an existing per-stage export
+  make_loss_from_existing_meta <- function(meta, lost_bc, step_label) {
+    if (length(lost_bc) == 0 || is.null(meta)) return(tibble())
+    meta %>% filter(barcode %in% lost_bc) %>%
+      transmute(barcode, nCount_RNA, nFeature_RNA,
+               percent_mt = if ("percent.mt" %in% names(.)) percent.mt
+                           else if ("percent_mt" %in% names(.)) percent_mt
+                           else NA_real_,
+               predicted_CellType_Broad = if ("predicted_CellType_Broad" %in% names(.)) predicted_CellType_Broad
+                                         else NA_character_,
+               lineage = if ("predicted_CellType_Broad" %in% names(.)) assign_lineage(predicted_CellType_Broad)
+                        else NA_character_,
+               step = step_label)
+  }
+
+  # (a) CellRanger -> EmptyDrops: cells CellRanger called but EmptyDrops did not.
+  #     Cell type now comes from cellranger_cell_qc.csv.
+  lost_cr_ed <- make_loss_from_existing_meta(cr_qc, setdiff(cr_bc, ed_bc), "CellRanger -> EmptyDrops")
+
+  # (b) CellRanger -> CellBender: cells CellRanger called but CellBender did not.
+  #     Cell type now comes from cellranger_cell_qc.csv.
+  lost_cr_cb <- make_loss_from_existing_meta(cr_qc, setdiff(cr_bc, cb_bc), "CellRanger -> CellBender")
+
+  # (c) EmptyDrops -> scDblFinder singlets: the actual pipeline lineage (scDblFinder
+  #     is built from the EmptyDrops barcode set) - doublets + low nFeature drop out here.
+  #     Cell type now comes from emptydrops_cell_qc.csv.
+  lost_ed_scdbl <- make_loss_from_existing_meta(ed_qc, setdiff(ed_bc, scdbl_bc),
+                                                "EmptyDrops -> scDblFinder singlets")
+
+  # (d) CellBender -> scDblFinder singlets: cross-method comparison requested explicitly -
+  #     how many CellBender-called cells make it through as scDblFinder singlets.
+  #     Cell type now comes from cellbender_cell_qc.csv.
+  lost_cb_scdbl <- make_loss_from_existing_meta(cb_qc, setdiff(cb_bc, scdbl_bc),
+                                                "CellBender -> scDblFinder singlets")
+
+  # (e) scDblFinder singlets -> HTO+Vireo demux singlets. Cell type now comes from
+  #     the nonfiltered scDblFinder export (singlets + doublets, both annotated).
+  lost_scdbl_demux <- make_loss_from_existing_meta(scdbl_meta_all, setdiff(scdbl_bc, demux_bc),
+                                                   "scDblFinder singlets -> demux singlets")
+
+  # (f) demux singlets -> annotated & mapping-QC pass (cell type known here too)
+  lost_qc <- if (!is.null(annot_meta) && "mapping_error_QC" %in% names(annot_meta)) {
+    annot_meta %>% filter(mapping_error_QC == "Fail") %>%
+      transmute(barcode, nCount_RNA, nFeature_RNA,
+               percent_mt = if ("percent.mt" %in% names(.)) percent.mt else NA_real_,
+               predicted_CellType_Broad,
+               lineage = assign_lineage(predicted_CellType_Broad),
+               step = "Demux singlets -> annotated (mapping QC fail)")
+  } else tibble()
+
+  bind_rows(lost_cr_ed, lost_cr_cb, lost_ed_scdbl, lost_cb_scdbl, lost_scdbl_demux, lost_qc) %>%
+    mutate(sample = sample)
+}
+
+loss_step_levels <- c("CellRanger -> EmptyDrops", "CellRanger -> CellBender",
+                      "EmptyDrops -> scDblFinder singlets", "CellBender -> scDblFinder singlets",
+                      "scDblFinder singlets -> demux singlets",
+                      "Demux singlets -> annotated (mapping QC fail)")
+
+loss_df <- map_dfr(samples, build_loss_table) %>%
+  mutate(step = factor(step, levels = loss_step_levels))
+```
+
+```{r loss-tables}
+if (nrow(loss_df) > 0) {
+  loss_counts <- loss_df %>% count(sample, step, name = "n_cells_lost")
+  write_csv(loss_counts, file.path(RUN_DIR, paste0(RUN_ID, "_cells_lost_by_step.csv")))
+  datatable(loss_counts, rownames = FALSE)
+
+  loss_by_lineage <- loss_df %>%
+    filter(!is.na(lineage)) %>%
+    count(sample, step, lineage, name = "n_cells_lost")
+  if (nrow(loss_by_lineage) > 0) {
+    write_csv(loss_by_lineage, file.path(RUN_DIR, paste0(RUN_ID, "_cells_lost_by_lineage.csv")))
+    datatable(loss_by_lineage, rownames = FALSE)
+  }
+}
+```
+
+```{r loss-plot, fig.height=5}
+if (nrow(loss_df) > 0) {
+  print(
+    loss_df %>%
+      count(sample, step) %>%
+      ggplot(aes(x = step, y = n, fill = sample)) +
+      geom_col(position = "dodge") +
+      theme(axis.text.x = element_text(angle = 30, hjust = 1)) +
+      labs(title = "Cells lost at each filtering step", x = "", y = "Cells lost")
+  )
+}
+```
+
+```{r loss-lineage-build}
+# CellRanger starting composition - added as an anchor step at the *front* of
+# the funnel (mirrors "Final retained" at the back), so lineage/QC of what's
+# lost or kept at every step can be compared against where the funnel began.
+build_initial_composition <- function(sample) {
+  cr_qc <- safe_read_csv(file.path(RUN_DIR, "01_cellranger", sample, "tables", "cellranger_cell_qc.csv"))
+  if (is.null(cr_qc)) return(tibble())
+  cr_qc <- get_barcode_col(cr_qc)
+  cr_qc %>%
+    transmute(barcode, sample = sample, nCount_RNA, nFeature_RNA,
+             percent_mt = if ("percent.mt" %in% names(.)) percent.mt
+                         else if ("percent_mt" %in% names(.)) percent_mt
+                         else NA_real_,
+             predicted_CellType_Broad,
+             lineage = assign_lineage(predicted_CellType_Broad),
+             step = "CellRanger (initial)")
+}
+
+initial_comp_df <- map_dfr(samples, build_initial_composition)
+
+# Final retained composition (mapping-QC pass) - added as one more "step" at
+# the end of the lineage comparison, so lost-cell composition at each step can
+# be compared directly against what the pipeline actually keeps.
+build_final_composition <- function(sample) {
+  annot_meta <- safe_read_csv(file.path(RUN_DIR, "08_annotate", sample, "tables",
+                                        "cell_metadata_demux_ADT_BoneMarrowMap.csv"))
+  if (is.null(annot_meta) || !"mapping_error_QC" %in% names(annot_meta)) return(tibble())
+  annot_meta <- get_barcode_col(annot_meta)
+  annot_meta %>%
+    filter(mapping_error_QC == "Pass") %>%
+    transmute(barcode, sample = sample, nCount_RNA, nFeature_RNA,
+             percent_mt = if ("percent.mt" %in% names(.)) percent.mt
+                         else if ("percent_mt" %in% names(.)) percent_mt
+                         else NA_real_,
+             predicted_CellType_Broad,
+             lineage = assign_lineage(predicted_CellType_Broad),
+             step = "Final retained (QC pass)")
+}
+
+final_comp_df <- map_dfr(samples, build_final_composition)
+
+loss_step_levels_with_final <- c("CellRanger (initial)", loss_step_levels, "Final retained (QC pass)")
+
+# Unfiltered union used for the QC boxplots (a cell's UMI/gene/MT stats don't
+# depend on whether its lineage could be assigned), plus a lineage-filtered
+# view for the composition plot (which needs a known lineage to categorize by).
+loss_df_with_final <- bind_rows(initial_comp_df, loss_df, final_comp_df) %>%
+  mutate(step = factor(step, levels = loss_step_levels_with_final))
+
+lineage_loss_with_final <- loss_df_with_final %>%
+  filter(!is.na(lineage))
+```
+
+```{r loss-lineage-plot, fig.height=5}
+if (nrow(lineage_loss_with_final) > 0) {
+  print(
+    lineage_loss_with_final %>%
+      count(step, lineage) %>%
+      mutate(lineage = factor(lineage, levels = names(lineage_cols))) %>%
+      ggplot(aes(x = step, y = n, fill = lineage)) +
+      geom_col(position = "fill") +
+      scale_fill_manual(values = lineage_cols) +
+      scale_y_continuous(labels = percent_format()) +
+      theme(axis.text.x = element_text(angle = 30, hjust = 1)) +
+      labs(title = "Broad lineage composition of lost cells vs final retained population",
+           x = "", y = "Proportion", fill = "Lineage")
+  )
+}
+```
+
+```{r loss-celltype-broad-plot, fig.height=6}
+# Same comparison as above, but using BoneMarrowMap's own predicted_CellType_Broad
+# directly (~20 categories) rather than the 5-bucket lineage simplification -
+# assign_lineage() collapses this for the cleaner plot above; nothing is lost,
+# it's still in loss_df_with_final.
+#
+# Unlike lineage (assign_lineage() falls through to "Other" even for NA input,
+# so it's never actually NA), predicted_CellType_Broad IS genuinely NA for
+# "Demux singlets -> annotated (mapping QC fail)" cells - BoneMarrowMap doesn't
+# assign a cell type to cells it already flagged as failing mapping QC. Filtering
+# those out entirely silently dropped that whole step from the plot; label them
+# "Unknown" instead so the step still shows up (with a real, if unlabeled, count).
+celltype_loss_with_final <- loss_df_with_final %>%
+  mutate(predicted_CellType_Broad = tidyr::replace_na(predicted_CellType_Broad, "Unknown"))
+if (nrow(celltype_loss_with_final) > 0) {
+  broad_palette <- extend_palette(c(celltype_cols, "Unknown" = "grey70"),
+                                  unique(celltype_loss_with_final$predicted_CellType_Broad))
+  print(
+    celltype_loss_with_final %>%
+      count(step, predicted_CellType_Broad) %>%
+      mutate(predicted_CellType_Broad = factor(predicted_CellType_Broad,
+                                               levels = intersect(c(celltype_order, "Unknown"), unique(predicted_CellType_Broad)) %>%
+                                                 union(setdiff(unique(predicted_CellType_Broad), c(celltype_order, "Unknown"))))) %>%
+      ggplot(aes(x = step, y = n, fill = predicted_CellType_Broad)) +
+      geom_col(position = "fill") +
+      scale_fill_manual(values = broad_palette) +
+      scale_y_continuous(labels = percent_format()) +
+      theme(axis.text.x = element_text(angle = 30, hjust = 1)) +
+      labs(title = "Cell type composition of lost cells vs final retained population (unsimplified)",
+           x = "", y = "Proportion", fill = "Cell type")
+  )
+}
+```
+
+```{r loss-umi-genes, fig.height=5, fig.width=13}
+if (nrow(loss_df_with_final) > 0) {
+  loss_qc_long <- bind_rows(
+    loss_df_with_final %>% filter(!is.na(nCount_RNA)) %>%
+      transmute(sample, step, metric = "log10(nCount_RNA)", value = log10(pmax(nCount_RNA, 1))),
+    loss_df_with_final %>% filter(!is.na(nFeature_RNA)) %>%
+      transmute(sample, step, metric = "log10(nFeature_RNA)", value = log10(pmax(nFeature_RNA, 1))),
+    loss_df_with_final %>% filter(!is.na(percent_mt)) %>%
+      transmute(sample, step, metric = "% mitochondrial reads", value = percent_mt)
+  ) %>%
+    mutate(metric = factor(metric, levels = c("log10(nCount_RNA)", "log10(nFeature_RNA)", "% mitochondrial reads")))
+
+  ggplot(loss_qc_long, aes(x = step, y = value, fill = sample)) +
+    geom_boxplot(outlier.alpha = 0.2) +
+    facet_wrap(~metric, scales = "free_y", ncol = 3) +
+    theme(axis.text.x = element_text(angle = 40, hjust = 1)) +
+    labs(title = "QC of lost cells at each filtering step", x = "", y = "")
+}
+```
+
+# Calling cells with ambient RNA
+
+Following the logic of `19a.compare_emptydrops_cellbender.R`: how much do the two
+cell-calling methods agree, what is unique to each, and how do the "unique" barcodes
+look in terms of %MT and UMI count?
+
+```{r ed-cb-overlap}
+ed_cb_overlap <- map_dfr(samples, function(sample) {
+  ed_bc <- readLines(file.path(RUN_DIR, "02_emptydrops", sample, "barcodes", "emptydrops_barcodes.txt"))
+  cb_bc_file <- file.path(RUN_DIR, "02_cellbender", sample, "barcodes", "cellbender_barcodes.txt")
+  if (!file.exists(cb_bc_file)) return(NULL)
+  cb_bc <- readLines(cb_bc_file)
+
+  tibble(
+    sample = sample,
+    n_emptydrops = length(ed_bc),
+    n_cellbender = length(cb_bc),
+    n_common = length(intersect(ed_bc, cb_bc)),
+    n_emptydrops_only = length(setdiff(ed_bc, cb_bc)),
+    n_cellbender_only = length(setdiff(cb_bc, ed_bc)),
+    pct_jaccard = round(length(intersect(ed_bc, cb_bc)) /
+                        length(union(ed_bc, cb_bc)) * 100, 1)
+  )
+})
+
+write_csv(ed_cb_overlap, file.path(RUN_DIR, paste0(RUN_ID, "_emptydrops_cellbender_overlap.csv")))
+datatable(ed_cb_overlap, rownames = FALSE)
+```
+
+## CellBender: cell-calling diagnostic
+
+Reproduced from CellBender's own combined output PDF (middle panel: UMI count
+rank vs posterior cell probability) - shows how confidently CellBender's model
+separates cells from empty droplets for each sample.
+
+```{r cellbender-probability-panel, results='asis'}
+for (sample in samples) {
+  pdf_path <- file.path(RUN_DIR, "02_cellbender", sample, "cellbender_out",
+                        paste0(sample, "_cellbender.pdf"))
+  if (file.exists(pdf_path)) {
+    cat(sprintf("\n**%s**\n\n", sample))
+    embed_cellbender_probability_panel(pdf_path)
+  }
+}
+```
+
+```{r ed-cb-qc-context, fig.height=4}
+ed_cb_qc <- map_dfr(samples, function(sample) {
+  ed_bc <- readLines(file.path(RUN_DIR, "02_emptydrops", sample, "barcodes", "emptydrops_barcodes.txt"))
+  cb_bc_file <- file.path(RUN_DIR, "02_cellbender", sample, "barcodes", "cellbender_barcodes.txt")
+  if (!file.exists(cb_bc_file)) return(NULL)
+  cb_bc <- readLines(cb_bc_file)
+
+  common_bc <- intersect(ed_bc, cb_bc)
+  ed_only_bc <- setdiff(ed_bc, cb_bc)
+  cb_only_bc <- setdiff(cb_bc, ed_bc)
+
+  bind_rows(
+    qc_stats_for_barcodes(sample, common_bc) %>% mutate(category = "Common"),
+    qc_stats_for_barcodes(sample, ed_only_bc) %>% mutate(category = "EmptyDrops only"),
+    qc_stats_for_barcodes(sample, cb_only_bc) %>% mutate(category = "CellBender only")
+  ) %>% mutate(sample = sample)
+})
+
+if (nrow(ed_cb_qc) > 0) {
+  ed_cb_qc_long <- bind_rows(
+    ed_cb_qc %>% filter(!is.na(nCount_RNA)) %>%
+      transmute(sample, category, metric = "log10(nCount_RNA)", value = log10(pmax(nCount_RNA, 1))),
+    ed_cb_qc %>% filter(!is.na(nFeature_RNA)) %>%
+      transmute(sample, category, metric = "log10(nFeature_RNA)", value = log10(pmax(nFeature_RNA, 1))),
+    ed_cb_qc %>% filter(!is.na(percent_mt)) %>%
+      transmute(sample, category, metric = "% mitochondrial reads", value = percent_mt)
+  ) %>%
+    mutate(metric = factor(metric, levels = c("log10(nCount_RNA)", "log10(nFeature_RNA)", "% mitochondrial reads")))
+
+  print(
+    ggplot(ed_cb_qc_long, aes(x = category, y = value, fill = category)) +
+      geom_violin(alpha = 0.7) +
+      facet_wrap(sample ~ metric, scales = "free_y") +
+      theme(axis.text.x = element_text(angle = 20, hjust = 1), legend.position = "none") +
+      labs(title = "QC by EmptyDrops/CellBender barcode category", x = "", y = "")
+  )
+}
+```
+
+# Demultiplexing with genotype
+
+```{r demux-summary}
+demux_eff <- map_dfr(samples, function(sample) {
+  d <- safe_read_csv(file.path(RUN_DIR, "06_demux_comparison", sample, "tables", "demux_efficiency_summary.csv"))
+  if (is.null(d)) return(NULL)
+  d %>% mutate(sample = sample, .before = 1)
+})
+
+if (nrow(demux_eff) > 0) datatable(demux_eff, rownames = FALSE, options = list(scrollX = TRUE))
+```
+
+## HTO x Vireo concordance matrix
+
+```{r demux-concordance, fig.height=5, results='asis'}
+for (sample in samples) {
+  cross_tab <- safe_read_csv(file.path(RUN_DIR, "06_demux_comparison", sample, "tables",
+                                       "hto_vireo_donor_cross_tab.csv"))
+  if (is.null(cross_tab)) next
+
+  cat("\n###", sample, "\n\n")
+
+  # already in long format: hto_donor, vireo_donor, n_cells
+  long_tab <- cross_tab %>% rename(n = n_cells)
+
+  p <- ggplot(long_tab, aes(x = vireo_donor, y = hto_donor, fill = n)) +
+    geom_tile(color = "white") +
+    geom_text(aes(label = n), size = 3) +
+    scale_fill_gradient(low = "white", high = "firebrick3") +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+    labs(title = paste0(sample, " - HTO vs Vireo donor concordance"), x = "Vireo donor", y = "HTO donor")
+  print(p)
+}
+```
+
+# Doublet removal
+
+```{r scdblfinder-qc, fig.height=4}
+scdbl_qc <- map_dfr(samples, function(sample) {
+  m <- safe_read_csv(file.path(RUN_DIR, "05_scdblfinder", sample, "tables",
+                               "cell_metadata_after_RNA_scDblFinder.csv"))
+  if (is.null(m)) return(NULL)
+  m %>% mutate(sample = sample)
+})
+
+if (nrow(scdbl_qc) > 0) {
+  summary_tbl <- scdbl_qc %>%
+    group_by(sample) %>%
+    summarise(
+      n_cells = n(),
+      n_singlet = sum(scDblFinder.class == "singlet", na.rm = TRUE),
+      n_doublet = sum(scDblFinder.class == "doublet", na.rm = TRUE),
+      pct_doublet = round(100 * n_doublet / n_cells, 1),
+      median_nCount = median(nCount_RNA, na.rm = TRUE),
+      median_nFeature = median(nFeature_RNA, na.rm = TRUE),
+      median_pct_mt = round(median(percent.mt, na.rm = TRUE), 2)
+    )
+  datatable(summary_tbl, rownames = FALSE)
+}
+```
+
+## scDblFinder score histogram (with reported cutoff)
+
+The nonfiltered scDblFinder object (which includes both singlets and doublets,
+matching the source of `02_scDblFinder_score_hist.pdf`) is read directly so the
+empirical score cutoff between classes can be annotated on the histogram.
+
+```{r scdblfinder-hist, fig.height=4}
+for (sample in samples) {
+  nonfilt_rds <- file.path(RUN_DIR, "rds", "05_scdblfinder", sample, "rds",
+                           "seurat_emptyDrops_RNA_scDblFinder_nonfiltered.rds")
+  if (!file.exists(nonfilt_rds)) next
+
+  seu <- readRDS(nonfilt_rds)
+  md <- seu@meta.data
+
+  cutoff <- if (all(c("singlet", "doublet") %in% md$scDblFinder.class)) {
+    mean(c(max(md$scDblFinder.score[md$scDblFinder.class == "singlet"], na.rm = TRUE),
+          min(md$scDblFinder.score[md$scDblFinder.class == "doublet"], na.rm = TRUE)))
+  } else NA_real_
+
+  p <- ggplot(md, aes(x = scDblFinder.score)) +
+    geom_histogram(bins = 50, fill = "steelblue", color = "white") +
+    labs(title = paste0(sample, " - scDblFinder score distribution"),
+         x = "scDblFinder score", y = "Number of cells")
+
+  if (!is.na(cutoff)) {
+    p <- p +
+      geom_vline(xintercept = cutoff, linetype = "dashed", color = "firebrick3") +
+      annotate("text", x = cutoff, y = Inf, label = paste0("cutoff ~ ", round(cutoff, 3)),
+              vjust = 1.5, hjust = -0.05, color = "firebrick3", size = 3.5)
+  }
+  print(p)
+}
+```
+
+# CITE-seq and HTO
+
+## Library counts
+
+```{r cite-yaml-parse}
+parse_cite_yaml <- function(path) {
+  if (!file.exists(path)) return(NULL)
+  lines <- readLines(path)
+  get_val <- function(key) {
+    hit <- grep(paste0("^", key, ":"), lines, value = TRUE)
+    if (length(hit) == 0) return(NA)
+    trimws(sub(paste0("^", key, ":"), "", hit[1]))
+  }
+  tibble(
+    reads_processed = as.numeric(get_val("Reads processed")),
+    pct_mapped = as.numeric(get_val("Percentage mapped")),
+    expected_cells = as.numeric(get_val("\tExpected cells"))
+  )
+}
+
+cite_lib_summary <- map_dfr(samples, function(sample) {
+  cite_dir <- file.path(RUN_DIR, "04_cite_seq_count", sample)
+  if (!dir.exists(cite_dir)) return(NULL)
+
+  lib_dirs <- list.dirs(cite_dir, full.names = TRUE, recursive = FALSE)
+  map_dfr(lib_dirs, function(ld) {
+    yaml_info <- parse_cite_yaml(file.path(ld, "run_report.yaml"))
+    if (is.null(yaml_info)) return(NULL)
+
+    mtx_file <- file.path(ld, "umi_count", "matrix.mtx.gz")
+    n_final_cells <- NA_integer_
+    total_umi_final <- NA_real_
+    if (file.exists(mtx_file)) {
+      bc_file <- file.path(ld, "umi_count", "barcodes.tsv.gz")
+      bcs <- readLines(gzfile(bc_file))
+
+      demux_meta <- safe_read_csv(file.path(RUN_DIR, "06_demux_comparison", sample, "tables",
+                                            "cell_metadata_HTO_vireo_combined_positive_quantile_0.99_singlets_HTO_named.csv"))
+      if (!is.null(demux_meta)) {
+        demux_meta <- get_barcode_col(demux_meta)
+        # CITE-seq-Count's own barcodes.tsv.gz has no "-1" GEM-well suffix,
+        # while Seurat/demux barcodes do - without this, intersect() always
+        # returns 0 and reads_per_final_cell divides by zero (blank/Inf).
+        if (!any(bcs %in% demux_meta$barcode) && any(paste0(bcs, "-1") %in% demux_meta$barcode)) {
+          bcs <- paste0(bcs, "-1")
+        }
+        n_final_cells <- length(intersect(bcs, demux_meta$barcode))
+      }
+    }
+
+    tibble(sample = sample, library = basename(ld),
+          reads_processed = yaml_info$reads_processed,
+          pct_mapped = yaml_info$pct_mapped,
+          expected_cells = yaml_info$expected_cells,
+          n_final_singlet_cells = n_final_cells) %>%
+      mutate(
+        reads_per_expected_cell = round(reads_processed / expected_cells, 1),
+        reads_per_final_cell = round(reads_processed / n_final_singlet_cells, 1)
+      )
+  })
+})
+
+if (nrow(cite_lib_summary) > 0) {
+  datatable(cite_lib_summary %>%
+             mutate(reads_processed = comma(reads_processed)),
+           rownames = FALSE, options = list(scrollX = TRUE))
+}
+```
+
+## Top 20 ADT markers by total UMI count
+
+```{r cite-top-markers, fig.height=6}
+compute_marker_totals <- function(lib_dir) {
+  mtx_file <- file.path(lib_dir, "umi_count", "matrix.mtx.gz")
+  feat_file <- file.path(lib_dir, "umi_count", "features.tsv.gz")
+  if (!file.exists(mtx_file) || !file.exists(feat_file)) return(NULL)
+
+  mat <- Matrix::readMM(gzfile(mtx_file))
+  feats <- readLines(gzfile(feat_file))
+  # feature names are "Marker-Sequence"; strip the trailing barcode sequence
+  marker_names <- gsub("-[ACGTN]+$", "", feats)
+
+  tibble(marker = marker_names, total_umi = Matrix::rowSums(mat)) %>%
+    arrange(desc(total_umi))
+}
+
+for (sample in samples) {
+  cite_dir <- file.path(RUN_DIR, "04_cite_seq_count", sample)
+  if (!dir.exists(cite_dir)) next
+  adt_dirs <- list.dirs(cite_dir, full.names = TRUE, recursive = FALSE) %>%
+    Filter(function(d) grepl("adt_counts", basename(d)), .)
+
+  for (ad in adt_dirs) {
+    totals <- compute_marker_totals(ad)
+    if (is.null(totals)) next
+
+    top20 <- totals %>% slice_head(n = 20)
+    print(
+      ggplot(top20, aes(x = reorder(marker, total_umi), y = total_umi)) +
+        geom_col(fill = "steelblue") +
+        coord_flip() +
+        scale_y_continuous(labels = comma) +
+        labs(title = paste0(sample, " - top 20 ADT markers by total UMI (", basename(ad), ")"),
+             x = "", y = "Total UMI count")
+    )
+  }
+}
+```
+
+## Raw vs normalized (CLR / DSB) marker signal
+
+```{r dsb-summary-build}
+adt_summary_files <- c(raw_umi = "01_raw_ADT_marker_summary.csv",
+                       CLR = "02_CLR_ADT_marker_summary.csv",
+                       DSB = "14_DSB_marker_summary.csv")
+
+adt_marker_summary <- map_dfr(samples, function(sample) {
+  map_dfr(adt_summary_files, function(f) {
+    safe_read_csv(file.path(RUN_DIR, "07_cite_qc", sample, "tables", f))
+  }) %>% mutate(sample = sample)
+})
+```
+
+```{r dsb-raw-vs-norm-plot, fig.height=5}
+if (nrow(adt_marker_summary) > 0) {
+  adt_wide <- adt_marker_summary %>%
+    select(sample, marker, assay_value, mean) %>%
+    pivot_wider(names_from = assay_value, values_from = mean)
+
+  adt_long <- adt_wide %>%
+    pivot_longer(cols = any_of(c("CLR", "DSB")), names_to = "normalization", values_to = "normalized_mean") %>%
+    filter(!is.na(raw_umi), !is.na(normalized_mean))
+
+  if (nrow(adt_long) > 0) {
+    # Labeling every marker (up to ~185 per facet) would be unreadable even
+    # with ggrepel's overlap-avoidance, so only label the top hitters per
+    # facet (highest normalized signal) - the ones a reader would actually
+    # want to identify by name.
+    top_labels <- adt_long %>%
+      group_by(sample, normalization) %>%
+      slice_max(normalized_mean, n = 15, with_ties = FALSE) %>%
+      ungroup()
+
+    p <- ggplot(adt_long, aes(x = log10(pmax(raw_umi, 0) + 1), y = normalized_mean)) +
+      geom_point(alpha = 0.6) +
+      facet_grid(sample ~ normalization, scales = "free_y") +
+      labs(title = "Raw vs normalized ADT signal (per-marker mean across cells)",
+           x = "log10(mean raw UMI + 1)", y = "Normalized mean (CLR or DSB)")
+
+    # ggiraph's girafe() widget silently failed to embed anything in this
+    # report's actual rendering environment (heading rendered, plot did not,
+    # no error) - static plot + ggrepel labels for the top markers is a more
+    # robust way to identify individual points than relying on hover/JS.
+    if (requireNamespace("ggrepel", quietly = TRUE)) {
+      p <- p + ggrepel::geom_text_repel(data = top_labels, aes(label = marker),
+                                        size = 2.5, max.overlaps = 20, segment.size = 0.2)
+    }
+
+    print(p)
+  }
+}
+```
+
+```{r dsb-load-per-sample, include=FALSE}
+# Loaded once per sample and reused below for both the "how many CITE markers
+# actually worked" summary and the per-cell-type heatmap, since neither is
+# available from the pipeline's own precomputed marker-level summary CSVs -
+# both need the actual per-cell DSB matrix. Placed here (ahead of both
+# sections that consume it) purely so dsb_data exists before either uses it;
+# include=FALSE keeps it invisible in the rendered report, so it doesn't
+# disturb the section order below.
+dsb_data <- map(samples, function(sample) {
+  seu_path <- file.path(RUN_DIR, "rds", "07_cite_qc", sample, "rds", "seurat_demux_ADT_CLR_DSB_QC.rds")
+  if (!file.exists(seu_path)) return(NULL)
+  tryCatch({
+    seu <- readRDS(seu_path)
+    if (!"CITE_DSB" %in% Assays(seu) || !"predicted_CellType_Broad" %in% colnames(seu@meta.data)) return(NULL)
+    umap_emb <- if ("umap" %in% names(seu@reductions)) {
+      as.data.frame(Embeddings(seu, "umap")) %>% setNames(c("UMAP1", "UMAP2"))
+    } else NULL
+    list(
+      dsb_mat = GetAssayData(seu, assay = "CITE_DSB", layer = "data"),
+      broad = seu$predicted_CellType_Broad,
+      umap = umap_emb
+    )
+  }, error = function(e) NULL)
+})
+names(dsb_data) <- samples
+```
+
+## How many CITE markers actually worked
+
+A marker is counted as "working" if its DSB signal exceeds 3 in at least 100
+cells.
+
+```{r dsb-detectable-markers, fig.height=4, results='asis'}
+for (sample in samples) {
+  d <- dsb_data[[sample]]
+  if (is.null(d)) next
+
+  n_total <- ncol(d$dsb_mat)
+  n_cells_gt3 <- rowSums(d$dsb_mat > 3)
+  worked_df <- tibble(marker = rownames(d$dsb_mat), n_cells_gt3 = n_cells_gt3) %>%
+    arrange(desc(n_cells_gt3)) %>%
+    mutate(rank = row_number(), passes = n_cells_gt3 >= 100)
+
+  n_working <- sum(worked_df$passes)
+
+  cat(sprintf("\n**%s**: %d / %d ADT markers show a detectable DSB signal (value > 3) in at least 100 of %s cells.\n\n",
+              sample, n_working, nrow(worked_df), comma(n_total)))
+
+  print(
+    ggplot(worked_df, aes(x = rank, y = pmax(n_cells_gt3, 1), color = passes)) +
+      geom_point(size = 1.8) +
+      geom_hline(yintercept = 100, linetype = 2, color = "grey40") +
+      scale_color_manual(values = c(`TRUE` = "steelblue", `FALSE` = "grey70"), guide = "none") +
+      scale_y_log10(labels = comma) +
+      labs(title = paste0(sample, " - ADT markers ranked by detectable DSB signal"),
+           x = "Marker rank", y = "Cells with DSB > 3 (log scale)")
+  )
+}
+```
+
+## Top DSB markers by broad cell type
+
+```{r dsb-dotplot-broad, fig.height=10, results='asis'}
+for (sample in samples) {
+  d <- dsb_data[[sample]]
+  if (is.null(d)) next
+
+  keep <- !is.na(d$broad)
+  dsb_k <- d$dsb_mat[, keep, drop = FALSE]
+  broad_k <- d$broad[keep]
+  broad_levels <- sort(unique(broad_k))
+  if (length(broad_levels) < 2) next
+
+  # Specificity (per marker, per broad type) = mean DSB in this broad type
+  # minus the median across all broad types, so "top hitters" are markers
+  # that stand out FOR that cell type, not just globally high-background ones.
+  broad_means <- sapply(broad_levels, function(b) rowMeans(dsb_k[, broad_k == b, drop = FALSE]))
+  specificity <- broad_means - apply(broad_means, 1, median)
+
+  top_markers <- unique(unlist(lapply(broad_levels, function(b) {
+    names(sort(specificity[, b], decreasing = TRUE))[1:5]
+  })))
+  top_markers <- top_markers[!is.na(top_markers)]
+  if (length(top_markers) == 0) next
+
+  # Cap at 0 on the low end (negative DSB = background/non-expressing) and 3
+  # on the high end so bright markers don't wash out the color scale.
+  heat_mat <- pmax(pmin(broad_means[top_markers, , drop = FALSE], 3), 0)
+
+  cat(sprintf("\n**%s**\n\n", sample))
+  if (HAS_PHEATMAP) {
+    pheatmap::pheatmap(
+      heat_mat,
+      cluster_rows = TRUE, cluster_cols = TRUE,
+      breaks = seq(0, 3, length.out = 101),
+      color = colorRampPalette(c("white", "blue"))(100),
+      main = paste0(sample, " - top 5 DSB markers per broad cell type (mean DSB, capped at 0-3)"),
+      fontsize_row = 8, fontsize_col = 9
+    )
+  } else {
+    dot_summary <- as.data.frame(t(dsb_k[top_markers, , drop = FALSE])) %>%
+      tibble::rownames_to_column("cell") %>%
+      pivot_longer(-cell, names_to = "marker", values_to = "dsb") %>%
+      left_join(tibble(cell = names(broad_k), broad = broad_k), by = "cell") %>%
+      group_by(marker, broad) %>%
+      summarise(avg_dsb = pmax(pmin(mean(dsb), 3), 0), pct_pos = mean(dsb > 0) * 100, .groups = "drop")
+
+    print(
+      ggplot(dot_summary, aes(x = broad, y = marker, size = pct_pos, color = avg_dsb)) +
+        geom_point() +
+        scale_color_gradient(low = "white", high = "blue", limits = c(0, 3)) +
+        theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+        labs(title = paste0(sample, " - top 5 DSB markers per broad cell type (by specificity, capped at 0-3)"),
+             x = "", y = "", size = "% positive", color = "Mean DSB")
+    )
+  }
+}
+```
+
+## CD34 / CD38 UMAP overlay
+
+CD34 (red) and CD38 (blue) DSB signal overlaid on the projected UMAP per sample.
+Only shown when projected UMAP coordinates and the respective marker are available.
+
+```{r cite-cd34-cd38-umap, fig.height=5, results='asis'}
+for (sample in samples) {
+  d <- dsb_data[[sample]]
+  if (is.null(d)) next
+
+  markers_present <- intersect(c("CD34", "CD38"), rownames(d$dsb_mat))
+  if (length(markers_present) == 0) {
+    cat(sprintf("\n_(no CD34 or CD38 in CITE panel for %s)_\n\n", sample))
+    next
+  }
+
+  umap_coords <- safe_read_csv(file.path(RUN_DIR, "08_annotate", sample, "tables", "querydata_projected_labeled.csv"))
+  if (is.null(umap_coords)) {
+    cat(sprintf("\n_(no projected UMAP available yet for %s)_\n\n", sample))
+    next
+  }
+  umap_coords <- umap_coords %>% get_barcode_col() %>% select(barcode, UMAP1_projected, UMAP2_projected)
+
+  dsb_df <- as.data.frame(t(d$dsb_mat[markers_present, , drop = FALSE])) %>%
+    tibble::rownames_to_column("barcode")
+
+  umap_df <- umap_coords %>%
+    left_join(dsb_df, by = "barcode") %>%
+    filter(!is.na(UMAP1_projected), !is.na(UMAP2_projected))
+
+  if (nrow(umap_df) == 0) next
+
+  plots <- list()
+  if ("CD34" %in% markers_present) {
+    plots[["CD34"]] <- ggplot(umap_df %>% arrange(CD34), aes(x = UMAP1_projected, y = UMAP2_projected, color = CD34)) +
+      geom_point(size = 0.3, alpha = 0.6) +
+      scale_color_gradient(low = "lightgrey", high = "red", limits = c(0, NA), oob = scales::squish) +
+      labs(title = paste0(sample, " - CD34 (DSB)"), x = "UMAP1", y = "UMAP2", color = "DSB") +
+      theme_classic(base_size = 10) +
+      theme(legend.position = "right")
+  }
+  if ("CD38" %in% markers_present) {
+    plots[["CD38"]] <- ggplot(umap_df %>% arrange(CD38), aes(x = UMAP1_projected, y = UMAP2_projected, color = CD38)) +
+      geom_point(size = 0.3, alpha = 0.6) +
+      scale_color_gradient(low = "lightgrey", high = "blue", limits = c(0, NA), oob = scales::squish) +
+      labs(title = paste0(sample, " - CD38 (DSB)"), x = "UMAP1", y = "UMAP2", color = "DSB") +
+      theme_classic(base_size = 10) +
+      theme(legend.position = "right")
+  }
+
+  cat(sprintf("\n**%s**\n\n", sample))
+  print(patchwork::wrap_plots(plots, ncol = length(plots)))
+}
+```
+
+# Cell annotation
+
+## BoneMarrowMap mapping-error QC
+
+```{r mapqc-histogram, results='asis'}
+# annotate.R saves plot_MappingErrorQC(query) - a named list of 4 ggplots
+# (MapQC_Histogram, MapQC_RNAcounts, MapQC_UMAP, MapQC_Hemoglobin) - by
+# print()-ing the whole list inside a pdf() device, which renders one page
+# per list element in that order. So page 1 of 01_mapping_error_QC.pdf is
+# always MapQC_Histogram specifically (confirmed against the BoneMarrowMap
+# package source, not assumed) - reuse embed_pdf_figure()'s existing
+# page-selection support rather than re-deriving this plot from scratch.
+for (s in samples) {
+  mapqc_pdf <- file.path(RUN_DIR, "08_annotate", s, "figures", "01_mapping_error_QC.pdf")
+  if (file.exists(mapqc_pdf)) {
+    cat(sprintf("\n**%s** - mapping error score distribution (MapQC_Histogram)\n", s))
+    embed_pdf_figure(mapqc_pdf, page = 1, dpi = 150)
+  } else {
+    cat(sprintf("\n_(no mapping-error QC figure found for %s)_\n", s))
+  }
+}
+```
+
+```{r bmm-projection, results='asis'}
+proj_fig <- find_one(file.path(RUN_DIR, "08_annotate", samples[1], "projectionFigures"),
+                     "^04_projection_by_sample_name")
+if (!is.na(proj_fig)) {
+  cat("Combined per-sample projection figure:\n\n")
+  embed_pdf_figure(proj_fig, dpi = 120)
+}
+```
+
+```{r bmm-composition, fig.height=6}
+comp_broad <- map_dfr(samples, function(sample) {
+  d <- safe_read_csv(file.path(RUN_DIR, "08_annotate", sample, "tables", "composition_broad_by_sample_name.csv"))
+  d
+})
+
+if (nrow(comp_broad) > 0) {
+  broad_palette <- extend_palette(celltype_cols, unique(comp_broad$predicted_CellType_Broad))
+  comp_broad <- comp_broad %>%
+    mutate(predicted_CellType_Broad = factor(predicted_CellType_Broad,
+                                             levels = intersect(celltype_order, unique(predicted_CellType_Broad)) %>%
+                                               union(setdiff(unique(predicted_CellType_Broad), celltype_order))))
+
+  print(
+    ggplot(comp_broad, aes(x = sample_name, y = percent, fill = predicted_CellType_Broad)) +
+      geom_col(width = 0.85, color = "white", linewidth = 0.15) +
+      coord_flip() +
+      scale_fill_manual(values = broad_palette) +
+      labs(title = "Cell type composition per donor/sample (predicted_CellType_Broad)",
+           x = "", y = "% of cells", fill = "Cell type")
+  )
+  datatable(comp_broad, rownames = FALSE)
+}
+```
+
+# Calling cancer vs normal
+
+Donor list (`all_donors`) comes from `conf/samples.csv`, loaded once in `setup`
+above, so donors still awaiting CopyKAT/Numbat show up explicitly as "not yet run"
+rather than being silently omitted.
+
+## CopyKAT: cancer (aneuploid) cell calls
+
+```{r copykat-summary}
+copykat_summary <- map_dfr(all_donors, function(donor) {
+  ck <- safe_read_csv(file.path(RUN_DIR, "09_copykat", donor, "tables",
+                                "copykat_prediction_with_metadata.csv"))
+  if (is.null(ck)) {
+    return(tibble(donor = donor, status = "Not yet run", n_cells = NA_integer_,
+                 n_aneuploid = NA_integer_, n_diploid = NA_integer_, pct_aneuploid = NA_real_))
+  }
+  tibble(
+    donor = donor,
+    status = "Complete",
+    n_cells = nrow(ck),
+    n_aneuploid = sum(ck$copykat_call == "aneuploid", na.rm = TRUE),
+    n_diploid = sum(ck$copykat_call == "diploid", na.rm = TRUE),
+    pct_aneuploid = round(100 * mean(ck$copykat_call == "aneuploid", na.rm = TRUE), 1)
+  )
+})
+
+write_csv(copykat_summary, file.path(RUN_DIR, paste0(RUN_ID, "_copykat_summary.csv")))
+datatable(copykat_summary, rownames = FALSE)
+```
+
+## Numbat: clonal structure
+
+```{r numbat-summary}
+numbat_summary <- map_dfr(all_donors, function(donor) {
+  # NUMBAT_RUN actually publishes to 09c_numbat_run/<sample>_<donor>/numbat_final -
+  # RUN_DIR/numbat/ is a different, unrelated staging directory (pileup inputs
+  # only), so every donor was falling through to "Not yet run" regardless of
+  # whether Numbat had actually completed.
+  latest <- find_latest_clone_post(donor, RUN_DIR)
+
+  if (is.na(latest)) {
+    return(tibble(donor = donor, status = "Not yet run", n_cells = NA_integer_,
+                 n_tumor = NA_integer_, n_normal = NA_integer_, pct_tumor = NA_real_,
+                 n_clones = NA_integer_))
+  }
+
+  clone_post <- safe_read_tsv(latest)
+  clone_col <- intersect(c("clone_opt", "clone"), names(clone_post))[1]
+  tibble(
+    donor = donor,
+    status = "Complete",
+    n_cells = nrow(clone_post),
+    n_tumor = sum(clone_post$compartment_opt == "tumor", na.rm = TRUE),
+    n_normal = sum(clone_post$compartment_opt != "tumor", na.rm = TRUE),
+    pct_tumor = round(100 * mean(clone_post$compartment_opt == "tumor", na.rm = TRUE), 1),
+    n_clones = if (!is.na(clone_col)) n_distinct(clone_post[[clone_col]]) else NA_integer_
+  )
+})
+
+write_csv(numbat_summary, file.path(RUN_DIR, paste0(RUN_ID, "_numbat_summary.csv")))
+datatable(numbat_summary, rownames = FALSE)
+```
+
+```{r copykat-numbat-plot, fig.height=4, fig.width=12}
+copykat_complete <- copykat_summary %>% filter(status == "Complete")
+numbat_complete <- numbat_summary %>% filter(status == "Complete")
+
+p_copykat <- NULL
+if (nrow(copykat_complete) > 0) {
+  p_copykat <- copykat_complete %>%
+    select(donor, n_aneuploid, n_diploid) %>%
+    pivot_longer(-donor, names_to = "call", values_to = "n") %>%
+    mutate(call = recode(call, n_aneuploid = "Aneuploid (cancer)", n_diploid = "Diploid (normal)")) %>%
+    ggplot(aes(x = donor, y = n, fill = call)) +
+    geom_col(position = "stack") +
+    scale_fill_manual(values = c("Aneuploid (cancer)" = "firebrick3", "Diploid (normal)" = "steelblue")) +
+    theme(axis.text.x = element_text(angle = 30, hjust = 1)) +
+    labs(title = "CopyKAT calls per donor", x = "", y = "Number of cells", fill = "")
+}
+
+p_numbat <- NULL
+if (nrow(numbat_complete) > 0) {
+  p_numbat <- numbat_complete %>%
+    select(donor, n_tumor, n_normal) %>%
+    pivot_longer(-donor, names_to = "call", values_to = "n") %>%
+    mutate(call = recode(call, n_tumor = "Tumor", n_normal = "Normal")) %>%
+    ggplot(aes(x = donor, y = n, fill = call)) +
+    geom_col(position = "stack") +
+    scale_fill_manual(values = c("Tumor" = "firebrick3", "Normal" = "steelblue")) +
+    theme(axis.text.x = element_text(angle = 30, hjust = 1)) +
+    labs(title = "Numbat calls per donor", x = "", y = "Number of cells", fill = "")
+}
+
+if (!is.null(p_copykat) && !is.null(p_numbat) && requireNamespace("patchwork", quietly = TRUE)) {
+  print(patchwork::wrap_plots(p_copykat, p_numbat, nrow = 1))
+} else {
+  if (!is.null(p_copykat)) print(p_copykat)
+  if (!is.null(p_numbat)) print(p_numbat)
+}
+```
+
+## Numbat: copy number landscape & phylogeny
+
+Uses Numbat's own `Numbat$new()`/`plot_phylo_heatmap()` (needs the `numbat`,
+`ggtree` and `tidygraph` packages) to show single-cell CNV calls alongside
+the inferred phylogeny, colored by clone. Our pipeline runs Numbat with
+`max_iter = 1`, so results are read from iteration 1 (`i = 1`), not Numbat's
+own default of iteration 2.
+
+```{r numbat-phylo-heatmap, fig.height=7, results='asis'}
+# Numbat$new()'s gtf argument defaults to the package's own bundled gtf_hg38
+# dataset - if that install is missing its data/ files (seen in practice:
+# "object 'gtf_hg38' not found" for every donor identically, i.e. a package
+# issue, not a per-donor one), resolve it explicitly with a data() fallback
+# and fail once with a clear message instead of once per donor.
+get_numbat_gtf_hg38 <- function() {
+  tryCatch({
+    ns <- asNamespace("numbat")
+    if (exists("gtf_hg38", envir = ns, inherits = FALSE)) return(get("gtf_hg38", envir = ns))
+    e <- new.env()
+    data("gtf_hg38", package = "numbat", envir = e)
+    if (exists("gtf_hg38", envir = e)) return(get("gtf_hg38", envir = e))
+    NULL
+  }, error = function(e) NULL)
+}
+
+if (!HAS_NUMBAT_VIS) {
+  cat("_(numbat/ggtree/tidygraph not installed - skipping copy number landscape plot)_\n\n")
+} else {
+  numbat_gtf_hg38 <- get_numbat_gtf_hg38()
+  if (is.null(numbat_gtf_hg38)) {
+    cat("_(numbat's bundled `gtf_hg38` dataset isn't available in this R installation -",
+        "usually means numbat's `data/` files weren't installed alongside its code;",
+        "try reinstalling numbat. Skipping copy number landscape plot for all donors.)_\n\n")
+  } else {
+    for (donor in all_donors) {
+      latest <- find_latest_clone_post(donor, RUN_DIR)
+      if (is.na(latest)) next
+      numbat_final_dir <- dirname(latest)
+
+      tryCatch({
+        nb <- numbat::Numbat$new(out_dir = numbat_final_dir, i = 1, gtf = numbat_gtf_hg38, verbose = FALSE)
+        clone_ids <- sort(unique(as.integer(na.omit(nb$clone_post$clone_opt))))
+        pal_clone <- setNames(scales::hue_pal()(length(clone_ids)), as.character(clone_ids))
+
+        cat(sprintf("\n**%s**\n\n", donor))
+        print(nb$plot_phylo_heatmap(clone_bar = TRUE, p_min = 0.9, pal_clone = pal_clone))
+      }, error = function(e) {
+        cat(sprintf("\n_(failed to build Numbat copy number landscape for %s: %s)_\n\n", donor, conditionMessage(e)))
+      })
+    }
+  }
+}
+```
+
+## Numbat calling confidence (p_cnv)
+
+Numbat's `clone_post_<iter>.tsv` reports `p_cnv` per cell - the posterior
+probability that the cell harbors a CNV (i.e. isn't diploid/normal) - and
+`p_opt`, the posterior probability of its assigned clone. These are exactly
+the "how sure is Numbat" numbers: a donor where the "tumor" compartment's
+`p_cnv` values sit right up against 1 means confident, clearly-CNV cells;
+values spread across the 0.5-1 range mean Numbat is calling a lot of
+borderline/low-confidence cells "tumor" - which is expected to be much more
+common in a true normal reference than in an actual tumor sample.
+
+```{r numbat-confidence-build}
+numbat_confidence_df <- map_dfr(all_donors, function(donor) {
+  latest <- find_latest_clone_post(donor, RUN_DIR)
+  if (is.na(latest)) return(NULL)
+  clone_post <- safe_read_tsv(latest)
+  if (is.null(clone_post) || !all(c("p_cnv", "p_opt", "compartment_opt") %in% names(clone_post))) return(NULL)
+  clone_post %>% transmute(donor = donor, p_cnv, p_opt, compartment_opt)
+})
+```
+
+```{r numbat-confidence-table}
+if (nrow(numbat_confidence_df) > 0) {
+  confidence_summary <- numbat_confidence_df %>%
+    group_by(donor, compartment_opt) %>%
+    summarise(
+      n_cells = n(),
+      median_p_cnv = round(median(p_cnv, na.rm = TRUE), 3),
+      pct_high_confidence = round(mean(p_cnv > 0.9, na.rm = TRUE) * 100, 1),
+      median_p_opt = round(median(p_opt, na.rm = TRUE), 3),
+      .groups = "drop"
+    )
+  write_csv(confidence_summary, file.path(RUN_DIR, paste0(RUN_ID, "_numbat_confidence_summary.csv")))
+  datatable(confidence_summary, rownames = FALSE)
+}
+```
+
+```{r numbat-confidence-violin, fig.height=5, results='asis'}
+if (nrow(numbat_confidence_df) > 0) {
+  print(
+    ggplot(numbat_confidence_df, aes(x = compartment_opt, y = p_cnv, fill = compartment_opt)) +
+      geom_violin(scale = "width") +
+      geom_boxplot(width = 0.1, outlier.size = 0.3, alpha = 0.6) +
+      facet_wrap(~ donor, nrow = 1) +
+      scale_fill_manual(values = c(tumor = "firebrick3", normal = "steelblue"), guide = "none") +
+      labs(title = "Numbat calling confidence (p_cnv) by compartment and donor",
+           x = "", y = "p_cnv (posterior probability of CNV)")
+  )
+} else {
+  cat("_No Numbat `clone_post` output available yet for any donor._\n\n")
+}
+```
+
+### Why does calling confidence differ between donors?
+
+Low confidence isn't unique to true-normal samples - the same weak-signal
+failure mode could in principle hit any donor with few informative SNPs,
+few/weak CNV segments, or a low-purity/low-fraction tumor population. The
+table below reports the inputs that actually drive confidence, so a low
+`pct_ambiguous_p_cnv` can be traced back to *why* it's low (or flagged even
+for a nominal "tumor" donor if its signal turns out to be weak too):
+
+- **`n_informative_snps`** - heterozygous SNPs with enough coverage to be
+  usable for the allele-based HMM. Fewer SNPs = less statistical power,
+  independent of biology.
+- **`n_real_segments`** / **`median_seg_LLR`** - number of CNV segments Numbat
+  ultimately called (excluding "neu"/clonal-LOH-excluded ones) and their
+  log-likelihood-ratio evidence strength. Note this isn't just "more is
+  better" - a donor can have very few segments but very high LLR (strong,
+  clonal, unambiguous events) and still call confidently.
+- **`pct_ambiguous_p_cnv`** - % of *all* cells (not just "tumor"-labeled ones)
+  with `p_cnv` in the ambiguous 0.1-0.9 middle band, i.e. neither confidently
+  normal nor confidently CNV-positive. This is the single number to watch:
+  it's low (<5%) for all three real tumor donors here, and 63% for
+  `normal-01` - consistent with `normal-01` both being a true normal
+  reference (nothing real to find) *and* having under half the informative
+  SNPs of the tumor donors (less power to resolve that decision cleanly).
+
+```{r numbat-signal-strength-build}
+numbat_signal_strength <- map_dfr(all_donors, function(donor) {
+  log_path <- find_dir_for_donor(file.path(RUN_DIR, "rds", "09c_numbat_run"), donor, "_numbat_run\\.log$")
+  log_stats <- parse_numbat_run_log(log_path)
+
+  latest <- find_latest_clone_post(donor, RUN_DIR)
+  seg_stats <- tibble(n_real_segments = NA_integer_, median_seg_LLR = NA_real_)
+  ambig_stats <- tibble(pct_ambiguous_p_cnv = NA_real_)
+
+  if (!is.na(latest)) {
+    segs_file <- file.path(dirname(latest), "segs_consensus_1.tsv")
+    segs <- safe_read_tsv(segs_file)
+    if (!is.null(segs) && "cnv_state_post" %in% names(segs)) {
+      real <- segs %>% filter(cnv_state_post != "neu")
+      seg_stats <- tibble(n_real_segments = nrow(real), median_seg_LLR = round(median(real$LLR, na.rm = TRUE), 1))
+    }
+    clone_post <- safe_read_tsv(latest)
+    if (!is.null(clone_post) && "p_cnv" %in% names(clone_post)) {
+      ambig_stats <- tibble(pct_ambiguous_p_cnv = round(mean(clone_post$p_cnv > 0.1 & clone_post$p_cnv < 0.9, na.rm = TRUE) * 100, 1))
+    }
+  }
+
+  bind_cols(tibble(donor = donor), log_stats, seg_stats, ambig_stats)
+})
+
+write_csv(numbat_signal_strength, file.path(RUN_DIR, paste0(RUN_ID, "_numbat_signal_strength.csv")))
+datatable(numbat_signal_strength, rownames = FALSE)
+```
+
+## Clonal comparison: CopyKAT vs Numbat
+
+Combines `MERGE_ANNOTATIONS`' per-cell output (`11_final/<sample>/tables/*_final_metadata.csv`,
+which already carries both `copykat_call` and `numbat_compartment`/`numbat_clone`)
+with the projected UMAP coordinates from `08_annotate`. Note this reflects
+whichever `11_final` metadata last got written for a donor - if Numbat was
+re-run after `MERGE_ANNOTATIONS` last completed (e.g. after fixing a crash),
+this can show Numbat calls that are stale relative to the "Numbat: clonal
+structure" section above; re-run `MERGE_ANNOTATIONS` to refresh it.
+
+```{r clone-compare-build}
+# map_dfr() over an empty/all-NULL set of iterations returns a 0-row AND
+# 0-column tibble, not just 0 rows - so if no sample has 11_final output yet
+# (e.g. a newly-added run before MERGE_ANNOTATIONS has completed),
+# clone_compare_df would be missing columns entirely and break every
+# downstream reference to e.g. UMAP1_projected with "object not found"
+# instead of just having nothing to show. Return this typed empty tibble
+# instead of NULL so the columns always exist.
+empty_clone_compare <- tibble(
+  gex_sample = character(0), donor = character(0), barcode = character(0),
+  copykat_call = character(0), numbat_compartment = character(0), numbat_clone = character(0),
+  UMAP1_projected = numeric(0), UMAP2_projected = numeric(0)
+)
+
+clone_compare_df <- map_dfr(samples, function(sample) {
+  meta_file <- find_one(file.path(RUN_DIR, "11_final", sample, "tables"), "_final_metadata\\.csv$")
+  if (is.na(meta_file)) return(empty_clone_compare)
+  final_meta <- safe_read_csv(meta_file) %>% get_barcode_col()
+  if (is.null(final_meta) || !"sample_name" %in% names(final_meta)) return(empty_clone_compare)
+
+  umap_coords <- safe_read_csv(file.path(RUN_DIR, "08_annotate", sample, "tables", "querydata_projected_labeled.csv"))
+  umap_coords <- if (!is.null(umap_coords)) {
+    umap_coords %>% get_barcode_col() %>% select(barcode, UMAP1_projected, UMAP2_projected)
+  } else {
+    tibble(barcode = character(0), UMAP1_projected = numeric(0), UMAP2_projected = numeric(0))
+  }
+
+  final_meta %>%
+    left_join(umap_coords, by = "barcode") %>%
+    transmute(
+      gex_sample = sample,
+      donor = sample_name,
+      barcode,
+      copykat_call = as.character(copykat_call),
+      numbat_compartment = as.character(numbat_compartment),
+      numbat_clone = as.character(numbat_clone),
+      UMAP1_projected, UMAP2_projected
+    )
+})
+```
+
+```{r clone-compare-alluvial, fig.height=8, fig.width=12, results='asis'}
+if (nrow(clone_compare_df) == 0) {
+  cat("_No combined CopyKAT/Numbat metadata (`11_final/.../*_final_metadata.csv`) found yet for any sample._\n\n")
+} else if (HAS_GGALLUVIAL) {
+  alluvial_df <- clone_compare_df %>%
+    mutate(
+      copykat_call = replace_na(copykat_call, "not called"),
+      numbat_compartment = replace_na(numbat_compartment, "not called"),
+      numbat_clone = replace_na(numbat_clone, "not called")
+    ) %>%
+    count(donor, copykat_call, numbat_compartment, numbat_clone, name = "n")
+
+  print(
+    ggplot(alluvial_df,
+           aes(axis1 = copykat_call, axis2 = numbat_compartment, axis3 = numbat_clone, y = n)) +
+      ggalluvial::geom_alluvium(aes(fill = copykat_call)) +
+      ggalluvial::geom_stratum() +
+      geom_text(stat = ggalluvial::StatStratum, aes(label = after_stat(stratum)), size = 3) +
+      scale_x_discrete(limits = c("CopyKAT call", "Numbat compartment", "Numbat clone"), expand = c(.08, .08)) +
+      facet_wrap(~ donor, scales = "free_y") +
+      labs(title = "CopyKAT vs Numbat clonal calls per donor", y = "Cells", x = "")
+  )
+} else {
+  cat("_(ggalluvial not installed - showing cross-tab instead)_\n\n")
+  datatable(
+    clone_compare_df %>% count(donor, copykat_call, numbat_compartment, name = "n_cells"),
+    rownames = FALSE
+  )
+}
+```
+
+```{r clone-compare-umap, fig.height=8, results='asis'}
+umap_df <- clone_compare_df %>% filter(!is.na(UMAP1_projected), !is.na(UMAP2_projected))
+
+if (nrow(umap_df) == 0) {
+  cat("_No projected UMAP coordinates available yet for CopyKAT/Numbat overlay._\n\n")
+} else {
+  print(
+    umap_df %>%
+      mutate(copykat_call = replace_na(copykat_call, "not called")) %>%
+      ggplot(aes(x = UMAP1_projected, y = UMAP2_projected, color = copykat_call)) +
+      geom_point(size = 0.3, alpha = 0.5) +
+      facet_wrap(~ donor) +
+      scale_color_manual(values = c(aneuploid = "firebrick3", diploid = "steelblue",
+                                    "not.defined" = "grey70", "not called" = "grey85")) +
+      guides(color = guide_legend(override.aes = list(size = 3))) +
+      labs(title = "CopyKAT calls on projected UMAP, by donor", x = "UMAP1", y = "UMAP2", color = "CopyKAT")
+  )
+
+  print(
+    umap_df %>%
+      mutate(numbat_compartment = replace_na(numbat_compartment, "not called")) %>%
+      ggplot(aes(x = UMAP1_projected, y = UMAP2_projected, color = numbat_compartment)) +
+      geom_point(size = 0.3, alpha = 0.5) +
+      facet_wrap(~ donor) +
+      scale_color_manual(values = c(tumor = "firebrick3", unassigned = "grey70", "not called" = "grey85")) +
+      guides(color = guide_legend(override.aes = list(size = 3))) +
+      labs(title = "Numbat clone/normal calls on projected UMAP, by donor", x = "UMAP1", y = "UMAP2", color = "Numbat")
+  )
+}
+```
+
+# Historical context (across runs)
+
+```{r historical, results='asis'}
+if (length(PRIOR_RUNS) == 0) {
+  cat("_No prior runs specified — this is treated as a single, standalone run. ",
+      "Pass `prior_runs = c(\"<run_id>\", ...)` as a report parameter once more runs exist ",
+      "to plot cell counts / saturation / doublet rates in the context of previous runs._\n")
+} else {
+  hist_funnel <- map_dfr(c(PRIOR_RUNS, RUN_ID), function(rid) {
+    rd <- file.path(params$results_dir, rid)
+    samps <- if (dir.exists(file.path(rd, "01_cellranger"))) {
+      list.dirs(file.path(rd, "01_cellranger"), full.names = FALSE, recursive = FALSE)
+    } else character(0)
+    map_dfr(samps, function(s) {
+      m <- safe_read_csv(file.path(rd, "01_cellranger", s, s, "outs", "metrics_summary.csv"))
+      if (is.null(m)) return(NULL)
+      tibble(run = rid, sample = s,
+             n_cells = as.integer(gsub(",", "", m[["Estimated Number of Cells"]][1])),
+             saturation = as.numeric(gsub("%", "", m[["Sequencing Saturation"]][1])))
+    })
+  })
+
+  if (nrow(hist_funnel) > 0) {
+    print(
+      ggplot(hist_funnel, aes(x = run, y = n_cells, color = sample, group = sample)) +
+        geom_line() + geom_point() +
+        theme(axis.text.x = element_text(angle = 30, hjust = 1)) +
+        labs(title = "Cell counts across runs", x = "", y = "Estimated cells")
+    )
+#    print(
+#      ggplot(hist_funnel, aes(x = run, y = saturation, color = sample, #group = sample)) +
+#        geom_line() + geom_point() +
+#        theme(axis.text.x = element_text(angle = 30, hjust = 1)) +
+#        labs(title = "Sequencing saturation across runs", x = "", y = "% #saturation")
+#    )
+  }
+}
+```
+
+---
+
+*Report generated by `21.run_qc_report.Rmd`. Render with, e.g.:*
+```r
+# To run a different run: change run_id below to that run's ID from
+# nextflow/conf/samples.csv (e.g. "260522_VH01624_461_222JLJVNX" for LK1) -
+# sample_short and the output filename are looked up/built automatically.
+run_id <- "260528_VH01624_464_222K7VKNX"
+results_dir <- "../results_nf"
+
+samples_csv_path <- file.path(dirname(dirname(file.path(results_dir, run_id))), "nextflow", "conf", "samples.csv")
+if (!file.exists(samples_csv_path)) samples_csv_path <- "../nextflow/conf/samples.csv"
+samples_csv <- read.csv(samples_csv_path)
+sample_short <- samples_csv$sample_short[samples_csv$run == run_id]
+
+rmarkdown::render("21.run_qc_report.Rmd",
+                   params = list(run_id = run_id,
+                                 results_dir = results_dir,
+                                 prior_runs = character(0)),
+                   output_file = paste0(sample_short, "_", run_id, "_run_report.html"))
+```

@@ -1,0 +1,762 @@
+---
+title: "Recurrent biology in primitive AML cells: continuous surface biotin, genotype and run confounding"
+subtitle: "Donor-level and within-donor analysis of the HSC/MPP-LMPP compartment, LK1-LK6"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  dsb_cache: "../results/DSB_normalisation/cache"
+  cohort_cache: "../results/cohort_biotin_tp53/cache"
+  cohort_tables: "../results/cohort_biotin_tp53/tables"
+  out_dir: "../results/recurrent_biotin_axis"
+  annot_dir: "../annotation"
+  onco_dir: "../results/oncoprint"
+  exclude_donors: !r c("HBDN498-TP53", "normal-CD34-01", "MOLM13")
+  # Runs whose biotin stain failed; biotin is NA for these, so their donors
+  # cannot enter any biotin analysis.
+  biotin_failed_runs: !r c("LK1", "LK2")
+  # A donor enters the within-donor analyses with at least this many
+  # compartment cells; fewer than that cannot support a trend.
+  min_cells_donor: 100
+  # Cells per donor are split into this many equal-count biotin bins and
+  # pseudobulked, so the trend is fitted on bin means rather than on
+  # individual (dropout-dominated) cells.
+  n_bins: 10
+  max_cells_scoring: 2000
+  fdr_cutoff: 0.05
+  rebuild: FALSE
+---
+
+```{r setup, include=FALSE}
+# Figures are written as PNG (embedded in the HTML) and as PDF in the
+# shared figure folder, alongside report 40's.
+PDF_DIR <- "../results/figures/pdfs"
+dir.create(PDF_DIR, recursive = TRUE, showWarnings = FALSE)
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 7, dev = c("png", "pdf"), dpi = 150,
+                      fig.path = file.path(PDF_DIR, "41_"))
+suppressPackageStartupMessages({
+  library(Seurat); library(SeuratObject); library(Matrix); library(edgeR)
+  library(dplyr); library(tidyr); library(tibble); library(stringr); library(purrr)
+  library(ggplot2); library(scales); library(readxl); library(DT); library(patchwork); library(ggrepel)
+  library(ComplexHeatmap); library(AUCell); library(fgsea)
+})
+set.seed(1234)
+theme_set(theme_bw(base_size = 12))
+quiet <- function(expr) { out <- NULL; invisible(capture.output(out <- suppressMessages(expr), type = "output")); out }
+
+OUT_DIR <- params$out_dir; CACHE_DIR <- file.path(OUT_DIR, "cache"); FIG_DIR <- file.path(OUT_DIR, "figures"); TAB_DIR <- file.path(OUT_DIR, "tables")
+for (d in c(OUT_DIR, CACHE_DIR, FIG_DIR, TAB_DIR)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+PALETTE_PATH <- file.path(params$annot_dir, "celltype_color_palette.rds")
+celltype_palette <- if (file.exists(PALETTE_PATH)) readRDS(PALETTE_PATH) else list()
+celltype_cols  <- c(celltype_palette$celltype_cols, "Stromal" = "grey25"); celltype_cols["B"] <- "#33A02C"
+celltype_order <- unique(c(celltype_palette$celltype_order, "Stromal"))
+run_cols <- setNames(RColorBrewer::brewer.pal(6, "Dark2"), paste0("LK", 1:6))
+geno_cols <- c(Normal = "#2171B5", TP53 = "#B2182B", FLT3 = "#E08214", `KRAS/NRAS` = "#7B3294", Other = "grey50")
+UNANNOTATED <- "^(ENSG|AC[0-9]+[.]|AL[0-9]+[.]|AP[0-9]+[.]|LINC[0-9]|RP[0-9]+-|MIR[0-9]|SNOR[AD]|Z[0-9]{5}[.]|[A-Z]+[0-9]+[.][0-9]+$)"
+```
+
+# Aim
+
+Report 40 established two things that limit what can be claimed from it: in the
+HSC/MPP-LMPP compartment ten of fourteen clusters are at least 90% one donor, and
+the "normal" reference is effectively one marrow (HBDN557). Any analysis that
+treats cells or clusters as replicates therefore measures patient identity.
+This report re-asks the same questions with the donor as the unit of replication:
+
+- how far genotype, run and donor are confounded, and which contrasts are
+  therefore uninterpretable;
+- **surface biotin as a continuous phenotype within each donor**: which genes and
+  programmes track it as it rises inside a single patient's primitive cells, and
+  which of those associations recur across patients;
+- whether that axis is simply differentiation, cell cycle or ADT load;
+- whether the biotin axis differs by genotype;
+- the same continuous analysis across the whole 185-antibody panel, i.e. whether
+  biotin-high primitive cells have a sortable surface phenotype;
+- TP53: how heterogeneous the three donors are, what survives leave-one-donor-out,
+  and whether the adhesion/niche pattern holds;
+- a closing evidence table ranked by replication rather than by p-value.
+
+# Conclusions
+
+*To be filled in once the analysis is complete.*
+
+# Inputs
+
+```{r inputs}
+# Compartment object and metadata built in report 40 (HSC MPP + LMPP,
+# Harmony on run, clusters at resolution 0.3), plus the anchored DSB values
+# from report 36's coefficients.
+RUNS <- paste0("LK", 1:6)
+slim <- lapply(RUNS, function(r) readRDS(file.path(params$dsb_cache, paste0("slim_", r, ".rds"))))
+md_raw <- bind_rows(lapply(slim, `[[`, "md"))
+adt <- do.call(cbind, lapply(slim, `[[`, "adt")); dsb <- do.call(cbind, lapply(slim, `[[`, "dsb")); rm(slim); gc(verbose = FALSE)
+colnames(adt) <- colnames(dsb) <- md_raw$cell
+
+onco_files <- sort(list.files(params$onco_dir, pattern = "^AML_cohort_oncoprint_table_.*\\.xlsx$", full.names = TRUE))
+onco <- as.data.frame(read_excel(tail(onco_files, 1), sheet = 1))
+MUT_COLS <- c("TP53", "KRAS_NRAS", "FLT3", "NPM1", "DNMT3A", "Spliceosome", "KMT2A_translocation", "Complex_karyotype")
+donor_meta <- onco %>%
+  transmute(donor = Donor_ID, category = Sample_category, disease_state = Disease_state, BM_Blast_pct,
+            across(all_of(MUT_COLS), ~ !is.na(.x) & .x %in% c("Mutant", "Yes"))) %>%
+  filter(!donor %in% params$exclude_donors) %>%
+  mutate(genotype = case_when(category == "Normal" ~ "Normal", TP53 ~ "TP53", FLT3 ~ "FLT3", KRAS_NRAS ~ "KRAS/NRAS", TRUE ~ "Other"),
+         genotype = factor(genotype, levels = names(geno_cols)))
+
+anchor <- readRDS(file.path(params$dsb_cache, "harmonised_donor_celltype_medians.rds"))$anchor
+dsb_anch <- dsb
+for (r in RUNS) { cf <- anchor %>% filter(run == r) %>% arrange(match(protein, rownames(dsb)))
+  j <- which(md_raw$run == r); dsb_anch[, j] <- (dsb[, j, drop = FALSE] - cf$a) / cf$b }
+isotypes <- grep("^(Mouse|Rat|Armenian-Hamster)-Ig", rownames(dsb), value = TRUE)
+# Failed biotin stain in these runs: set to NA, never to zero.
+dsb_anch["biotin", md_raw$cell[md_raw$run %in% params$biotin_failed_runs]] <- NA_real_
+panel <- setdiff(rownames(dsb_anch), c(isotypes, "biotin"))
+
+hsc <- readRDS(file.path(params$cohort_cache, "hsc_lmpp_clustered.rds"))
+# nFeature_RNA is not carried in report 36's slim metadata, so both RNA
+# depth metrics are taken from the compartment object itself.
+cells <- md_raw %>% filter(cell %in% colnames(hsc)) %>%
+  transmute(cell, donor = sample_name, run = factor(run, levels = RUNS), celltype = predicted_CellType_Broad) %>%
+  mutate(nCount_RNA = hsc$nCount_RNA[cell], nFeature_RNA = hsc$nFeature_RNA[cell]) %>%
+  left_join(donor_meta %>% select(donor, category, genotype, disease_state), by = "donor") %>%
+  filter(!is.na(genotype)) %>%
+  mutate(biotin = dsb_anch["biotin", cell],
+         adt_total = colSums(adt)[cell],
+         cluster = factor(hsc$hsc_cluster[cell]),
+         mt = hsc$percent.mt[cell], ribo = hsc$percent.ribo[cell])
+usable <- cells %>% count(donor) %>% filter(n >= params$min_cells_donor) %>% pull(donor)
+# Donors that can enter a biotin analysis: enough cells AND a working
+# biotin stain. The rest stay in the report for the genotype sections.
+usable_biotin <- cells %>% filter(!is.na(biotin)) %>% count(donor) %>% filter(n >= params$min_cells_donor) %>% pull(donor)
+cells <- cells %>% mutate(usable = donor %in% usable, usable_biotin = donor %in% usable_biotin)
+cat(sprintf("biotin unusable in runs %s, so %d of %d donors are excluded from the biotin analyses\n",
+            paste(params$biotin_failed_runs, collapse = ", "), length(setdiff(usable, usable_biotin)), length(usable)))
+cat(sprintf("%d compartment cells, %d donors, %d with >= %d cells\n", nrow(cells), n_distinct(cells$donor), length(usable), params$min_cells_donor))
+```
+
+# 1. Donor, run and genotype confounding
+
+```{r confounding}
+# Every donor was sequenced in exactly one run, so donor is nested in run.
+# The question is whether genotype is separable from run: if a genotype
+# group sits mostly in one run, its contrast against another group is a
+# run contrast as much as a genotype contrast.
+dtab <- cells %>% filter(usable) %>% distinct(donor, run, genotype, category, disease_state, usable_biotin) %>%
+  left_join(cells %>% count(donor, name = "cells"), by = "donor") %>% arrange(genotype, run, donor)
+write.csv(dtab, file.path(TAB_DIR, "donor_run_genotype.csv"), row.names = FALSE)
+knitr::kable(dtab, caption = "Donors entering the within-donor analyses")
+
+xt <- table(dtab$genotype, dtab$run)
+knitr::kable(as.data.frame.matrix(xt), caption = "Donors per genotype and run")
+
+# Cramer's V on the genotype x run table: 0 = independent, 1 = one run per
+# genotype. With this many empty cells the chi-square approximation is
+# invalid, so the p-value is not reported - only the association strength.
+cv <- sqrt(suppressWarnings(chisq.test(xt)$statistic) / (sum(xt) * (min(dim(xt)) - 1)))
+# Per genotype: the share of its donors and of its cells in the single
+# most-represented run.
+conf <- cells %>% filter(usable) %>% group_by(genotype) %>%
+  summarise(n_donors = n_distinct(donor), n_runs = n_distinct(run),
+            top_run = names(which.max(table(run))), donors_in_top_run = max(table(unique(data.frame(donor, run))$run)),
+            cells_in_top_run = max(tapply(rep(1, n()), run, sum), na.rm = TRUE) / n(), .groups = "drop") %>%
+  mutate(donor_share_top_run = donors_in_top_run / n_donors,
+         risk = case_when(n_runs == 1 ~ "cannot separate genotype from run",
+                          donor_share_top_run >= 0.6 ~ "strongly run-confounded",
+                          TRUE ~ "spread over runs"))
+write.csv(conf, file.path(TAB_DIR, "genotype_run_confounding.csv"), row.names = FALSE)
+knitr::kable(conf %>% select(genotype, n_donors, n_runs, top_run, donor_share_top_run, cells_in_top_run, risk), digits = 2,
+             caption = sprintf("Genotype-run association (Cramer's V = %.2f)", cv))
+```
+
+```{r normal-reference}
+# The normal reference, by cell count. Five donors are labelled normal but
+# one contributes almost every compartment cell, so "vs normal" is close to
+# "vs HBDN557".
+nref <- cells %>% filter(category == "Normal") %>% count(donor, run, name = "cells") %>%
+  mutate(share = cells / sum(cells)) %>% arrange(desc(cells))
+write.csv(nref, file.path(TAB_DIR, "normal_reference_composition.csv"), row.names = FALSE)
+knitr::kable(nref, digits = 3, caption = "Normal reference: compartment cells per donor")
+cat(sprintf("The largest normal donor contributes %.0f%% of normal compartment cells.\n", 100 * max(nref$share)))
+```
+
+```{r confounding-plot, fig.height=5, fig.width=12}
+p1 <- ggplot(dtab, aes(x = run, fill = genotype)) + geom_bar() + scale_fill_manual(values = geno_cols) +
+  labs(x = NULL, y = "donors", title = "Donors per run and genotype")
+p2 <- cells %>% filter(usable) %>% count(run, genotype) %>%
+  ggplot(aes(x = run, y = n, fill = genotype)) + geom_col(position = "fill") + scale_fill_manual(values = geno_cols) +
+  labs(x = NULL, y = "fraction of cells", title = "Compartment cells per run and genotype")
+p1 + p2
+```
+
+Every donor sits in exactly one run, so donor effects and run effects cannot be
+separated at all; what can be judged is whether a *genotype* is spread across
+runs. The table above flags each group, and every later genotype comparison
+carries that flag.
+
+# 2. Continuous biotin within each donor
+
+Instead of splitting each donor at its median, cells are ordered by anchored
+biotin and binned into `r params$n_bins` equal-count bins within the donor. Each
+bin is pseudobulked, so the trend is fitted on bin-level expression rather than
+on individual dropout-dominated cells, and every donor contributes its own
+internal gradient. Associations are then meta-analysed across donors.
+
+```{r bins}
+# Bin assignment and bin-level pseudobulk per donor.
+binned <- cells %>% filter(usable_biotin, !is.na(biotin)) %>% group_by(donor) %>%
+  mutate(bin = ntile(biotin, params$n_bins)) %>% ungroup()
+bin_meta <- binned %>% group_by(donor, run, genotype, category, bin) %>%
+  summarise(n_cells = n(), biotin = median(biotin), adt_total = median(adt_total), genes = median(nFeature_RNA), .groups = "drop") %>%
+  mutate(key = paste(donor, bin, sep = "||"))
+write.csv(bin_meta, file.path(TAB_DIR, "biotin_bins.csv"), row.names = FALSE)
+
+# Biotin range covered inside each donor - the analysis only makes sense
+# where a donor actually spans a range.
+rng <- bin_meta %>% group_by(donor, genotype) %>% summarise(lo = min(biotin), hi = max(biotin), span = hi - lo, .groups = "drop") %>% arrange(desc(span))
+knitr::kable(rng, digits = 2, caption = "Anchored biotin range spanned within each donor (bin medians)")
+```
+
+```{r bin-pseudobulk}
+# Pseudobulk per donor x bin, logCPM, genes kept if expressed in most bins.
+PB_PATH <- file.path(CACHE_DIR, "biotin_bin_pseudobulk.rds")
+if (!file.exists(PB_PATH) || params$rebuild) {
+  cnt <- LayerData(hsc, assay = "RNA", layer = "counts")[, binned$cell]
+  cnt <- cnt[!grepl(UNANNOTATED, rownames(cnt)), ]
+  pb <- as.matrix(t(rowsum(t(as.matrix(cnt)), paste(binned$donor, binned$bin, sep = "||"))))
+  keep <- rowMeans(pb > 0) > 0.5
+  pb <- pb[keep, ]
+  cpm_l <- edgeR::cpm(pb, log = TRUE, prior.count = 1)
+  saveRDS(cpm_l, PB_PATH); rm(cnt, pb); gc(verbose = FALSE)
+}
+bin_cpm <- readRDS(PB_PATH)
+bin_meta <- bin_meta %>% filter(key %in% colnames(bin_cpm))
+cat(sprintf("%d genes x %d donor-bins\n", nrow(bin_cpm), ncol(bin_cpm)))
+```
+
+```{r within-donor-trends}
+# Per donor and gene: Spearman correlation of bin logCPM with the bin's
+# median biotin, and the slope per unit biotin. Spearman because the
+# relationship need not be linear, slope because it carries magnitude.
+TREND_PATH <- file.path(CACHE_DIR, "within_donor_gene_trends.rds")
+if (!file.exists(TREND_PATH) || params$rebuild) {
+  res <- map_dfr(unique(bin_meta$donor), function(d) {
+    m <- bin_meta %>% filter(donor == d) %>% arrange(bin)
+    if (nrow(m) < 5) return(NULL)
+    X <- bin_cpm[, m$key, drop = FALSE]
+    keep <- apply(X, 1, function(v) sd(v) > 0)
+    X <- X[keep, , drop = FALSE]
+    rho <- suppressWarnings(cor(t(X), m$biotin, method = "spearman")[, 1])
+    b <- (X - rowMeans(X)) %*% (m$biotin - mean(m$biotin)) / sum((m$biotin - mean(m$biotin))^2)
+    tibble(donor = d, gene = rownames(X), rho = rho, slope = as.numeric(b))
+  })
+  saveRDS(res, TREND_PATH)
+}
+trends <- readRDS(TREND_PATH)
+
+# Meta-analysis across donors: a gene counts as recurrent if its direction
+# is consistent in most donors and the mean correlation is non-zero by a
+# one-sample t-test over donors. Cancer donors only for the headline, with
+# normals kept aside as a comparison.
+donor_geno <- bin_meta %>% distinct(donor, genotype, category)
+meta_trend <- function(df, label) {
+  df %>% group_by(gene) %>%
+    filter(n() >= 4) %>%
+    summarise(n_donors = n(), mean_rho = mean(rho), median_slope = median(slope, na.rm = TRUE),
+              n_pos = sum(rho > 0), frac_same_direction = max(mean(rho > 0), mean(rho < 0)),
+              p = tryCatch(t.test(rho)$p.value, error = function(e) NA_real_), .groups = "drop") %>%
+    mutate(FDR = p.adjust(p, "BH"), set = label)
+}
+tr_cancer <- trends %>% inner_join(donor_geno %>% filter(category == "Cancer"), by = "donor")
+tr_normal <- trends %>% inner_join(donor_geno %>% filter(category == "Normal"), by = "donor")
+meta <- bind_rows(meta_trend(tr_cancer, "AML donors"), meta_trend(tr_normal, "Normal donors"))
+write.csv(meta, file.path(TAB_DIR, "biotin_gene_trend_meta.csv"), row.names = FALSE)
+knitr::kable(meta %>% group_by(set) %>% summarise(genes = n(), FDR05 = sum(FDR < params$fdr_cutoff, na.rm = TRUE),
+                                                  consistent_up = sum(FDR < params$fdr_cutoff & mean_rho > 0, na.rm = TRUE),
+                                                  consistent_down = sum(FDR < params$fdr_cutoff & mean_rho < 0, na.rm = TRUE), .groups = "drop"),
+             caption = "Genes whose expression tracks continuous biotin consistently across donors")
+```
+
+```{r trend-top-table}
+top_up <- meta %>% filter(set == "AML donors", FDR < params$fdr_cutoff, mean_rho > 0) %>% slice_max(mean_rho, n = 30)
+top_dn <- meta %>% filter(set == "AML donors", FDR < params$fdr_cutoff, mean_rho < 0) %>% slice_min(mean_rho, n = 30)
+knitr::kable(top_up %>% transmute(gene, n_donors, mean_rho = round(mean_rho, 2), frac_same_direction = round(frac_same_direction, 2), FDR = signif(FDR, 2)),
+             caption = "Genes rising with biotin inside AML donors")
+knitr::kable(top_dn %>% transmute(gene, n_donors, mean_rho = round(mean_rho, 2), frac_same_direction = round(frac_same_direction, 2), FDR = signif(FDR, 2)),
+             caption = "Genes falling with biotin inside AML donors")
+```
+
+```{r trend-volcano, fig.height=9, fig.width=10}
+# Recurrence volcano: mean within-donor correlation against the fraction of
+# donors agreeing on the direction. Points in the upper corners are genes
+# that move with biotin the same way in nearly every patient.
+mv <- meta %>% filter(set == "AML donors") %>%
+  mutate(sig = ifelse(FDR < params$fdr_cutoff & abs(mean_rho) > 0.3, ifelse(mean_rho > 0, "up with biotin", "down with biotin"), "ns"))
+ggplot(mv, aes(mean_rho, frac_same_direction, colour = sig)) + geom_point(size = 0.7, alpha = 0.7) +
+  geom_text_repel(data = mv %>% filter(sig != "ns") %>% group_by(sig) %>% slice_max(abs(mean_rho) * frac_same_direction, n = 12) %>% ungroup(),
+                  aes(label = gene), size = 3.2, max.overlaps = 60, colour = "black") +
+  scale_colour_manual(values = c(`up with biotin` = "firebrick3", `down with biotin` = "steelblue4", ns = "grey75")) +
+  labs(x = "mean within-donor Spearman rho (bin logCPM vs biotin)", y = "fraction of donors agreeing on direction",
+       title = "Recurrent within-donor association with continuous biotin", subtitle = "AML donors only; each gene summarises its own per-donor trends")
+```
+
+```{r trend-heatmap, fig.height=11, fig.width=10}
+# Per-donor correlations for the most recurrent genes, so heterogeneity is
+# visible rather than averaged away. Columns are donors grouped by genotype.
+sel <- bind_rows(top_up %>% slice_max(mean_rho, n = 25), top_dn %>% slice_min(mean_rho, n = 25)) %>% pull(gene)
+hm <- trends %>% filter(gene %in% sel) %>% select(gene, donor, rho) %>% pivot_wider(names_from = donor, values_from = rho) %>%
+  column_to_rownames("gene") %>% as.matrix()
+dord <- donor_geno %>% filter(donor %in% colnames(hm)) %>% arrange(genotype, donor)
+hm <- hm[sel[sel %in% rownames(hm)], dord$donor, drop = FALSE]
+Heatmap(hm, name = "rho", cluster_rows = FALSE, cluster_columns = FALSE, column_split = dord$genotype,
+        top_annotation = HeatmapAnnotation(genotype = as.character(dord$genotype), col = list(genotype = geno_cols)),
+        col = circlize::colorRamp2(c(-1, 0, 1), c("steelblue4", "white", "firebrick3")), na_col = "grey92",
+        row_names_gp = grid::gpar(fontsize = 7), column_names_gp = grid::gpar(fontsize = 8),
+        column_title = "Within-donor correlation with biotin, most recurrent genes")
+```
+
+```{r trend-fgsea, fig.height=9, fig.width=11}
+# Pathway level: genes ranked by mean within-donor rho, fgsea against
+# Hallmark and KEGG. This asks what programme rises with biotin inside
+# patients, rather than what differs between patients.
+get_sets <- function(...) tryCatch(msigdbr::msigdbr(species = "Homo sapiens", ...), error = function(e) NULL)
+h <- get_sets(collection = "H"); if (is.null(h)) h <- get_sets(category = "H")
+k <- get_sets(collection = "C2", subcollection = "CP:KEGG_LEGACY"); if (is.null(k)) k <- get_sets(category = "C2", subcategory = "CP:KEGG")
+sets_tbl <- bind_rows(h %>% mutate(source = "HALLMARK"), k %>% mutate(source = "KEGG"))
+paths <- split(sets_tbl$gene_symbol, sets_tbl$gs_name)
+rk <- meta %>% filter(set == "AML donors") %>% { setNames(.$mean_rho, .$gene) }
+set.seed(1234); fg_tr <- quiet(fgsea(paths, rk[is.finite(rk)], eps = 0, nproc = 1)) %>% as_tibble() %>%
+  left_join(sets_tbl %>% distinct(gs_name, source), by = c("pathway" = "gs_name")) %>% arrange(padj)
+write.csv(fg_tr %>% mutate(leadingEdge = map_chr(leadingEdge, paste, collapse = ";")), file.path(TAB_DIR, "fgsea_biotin_trend.csv"), row.names = FALSE)
+# Hallmark and KEGG share several set names, so the source is kept in the
+# label to keep every row distinct, and the order is set explicitly by NES.
+topfg <- fg_tr %>% filter(padj < 0.05) %>% slice_max(abs(NES), n = 30) %>%
+  mutate(label = paste0(str_remove(pathway, "^HALLMARK_|^KEGG_") %>% str_replace_all("_", " ") %>% str_to_sentence(),
+                        " (", substr(source, 1, 1), ")")) %>%
+  arrange(NES) %>% mutate(label = factor(label, levels = label))
+ggplot(topfg, aes(x = NES, y = label, fill = NES > 0)) + geom_col() +
+  scale_fill_manual(values = c(`TRUE` = "firebrick3", `FALSE` = "steelblue4"), guide = "none") +
+  labs(x = "NES (positive = rises with biotin within donors)", y = NULL, title = "Programmes tracking continuous biotin inside AML donors")
+```
+
+# 3. Is the biotin axis just differentiation, cycle or ADT load?
+
+```{r signature-scores}
+# Per-cell scores for the competing explanations: stem/quiescence, myeloid
+# differentiation, inflammatory activation, cell cycle and an LSC
+# programme. AUCell on a subsample of at most max_cells_scoring cells per
+# donor, so every donor is represented without scoring the whole
+# compartment. Van Galen lineage signatures and LSC17 come from the
+# project's own signature files where present; Hallmark sets cover the rest.
+SCORE_PATH <- file.path(CACHE_DIR, "state_scores.rds")
+if (!file.exists(SCORE_PATH) || params$rebuild) {
+  set.seed(1234)
+  sub <- binned %>% group_by(donor) %>% slice_sample(n = params$max_cells_scoring) %>% ungroup()
+  expr <- LayerData(hsc, assay = "RNA", layer = "data")[, sub$cell]
+  expr <- expr[!grepl(UNANNOTATED, rownames(expr)), ]
+  hs <- split(h$gene_symbol, h$gs_name)
+  sig_dir <- file.path("../results/surfaceome_signature", "signatures_broad")
+  vg_path <- file.path("../results/van_galen_signature_scores", "van_galen_signatures_top50.rds")
+  extra <- list()
+  if (file.exists(vg_path)) { vg <- readRDS(vg_path); extra <- vg[intersect(c("HSC_Prog", "GMP", "Myeloid"), names(vg))] }
+  state_sets <- c(list(
+    HSC_quiescence = c("AVP", "CRHBP", "HLF", "MECOM", "NDN", "BEX1", "BEX5", "NAP1L3", "MLLT3", "GATA2", "SPINK2", "PRSS57"),
+    Myeloid_differentiation = c("LYZ", "CD14", "FCN1", "CSF1R", "MNDA", "CEBPD", "CEBPB", "FCGR1A", "S100A8", "S100A9", "CD86", "IRF8", "LY86"),
+    Inflammatory_activation = c("CCL3", "CCL4", "IL1B", "TNF", "NFKBIA", "JUN", "FOS", "SOCS3", "GPR183", "LTB4R", "NCF2"),
+    Cell_cycle_S = cc.genes.updated.2019$s.genes, Cell_cycle_G2M = cc.genes.updated.2019$g2m.genes),
+    extra,
+    hs[c("HALLMARK_OXIDATIVE_PHOSPHORYLATION", "HALLMARK_GLYCOLYSIS", "HALLMARK_MYC_TARGETS_V1", "HALLMARK_TGF_BETA_SIGNALING",
+         "HALLMARK_EPITHELIAL_MESENCHYMAL_TRANSITION", "HALLMARK_APICAL_JUNCTION", "HALLMARK_WNT_BETA_CATENIN_SIGNALING",
+         "HALLMARK_INFLAMMATORY_RESPONSE", "HALLMARK_TNFA_SIGNALING_VIA_NFKB")])
+  state_sets <- lapply(state_sets, function(g) intersect(g, rownames(expr)))
+  state_sets <- state_sets[lengths(state_sets) >= 5]
+  rk2 <- quiet(AUCell_buildRankings(expr, plotStats = FALSE, verbose = FALSE))
+  sc <- getAUC(quiet(AUCell_calcAUC(state_sets, rk2, aucMaxRank = ceiling(0.05 * nrow(expr)), verbose = FALSE)))
+  saveRDS(list(scores = sc, cells = sub$cell), SCORE_PATH); rm(expr, rk2); gc(verbose = FALSE)
+}
+sc_obj <- readRDS(SCORE_PATH)
+sc_md <- binned %>% filter(cell %in% sc_obj$cells)
+scores <- sc_obj$scores[, sc_md$cell]
+cat(sprintf("%d signatures scored on %d cells\n", nrow(scores), ncol(scores)))
+```
+
+```{r state-vs-biotin}
+# Within each donor: Spearman correlation of each score with continuous
+# biotin, then the partial correlation after removing cell cycle, the
+# fraction of LMPP vs HSC MPP identity, and total ADT counts. If biotin is
+# only a proxy for differentiation or for staining load, the partial
+# correlations collapse toward zero.
+part_rho <- function(x, y, Z) {
+  ok <- is.finite(x) & is.finite(y) & apply(is.finite(Z), 1, all)
+  if (sum(ok) < 20) return(NA_real_)
+  rx <- residuals(lm(rank(x[ok]) ~ ., data = as.data.frame(Z[ok, , drop = FALSE])))
+  ry <- residuals(lm(rank(y[ok]) ~ ., data = as.data.frame(Z[ok, , drop = FALSE])))
+  suppressWarnings(cor(rx, ry, method = "pearson"))
+}
+state_res <- map_dfr(rownames(scores), function(sg) {
+  map_dfr(unique(sc_md$donor), function(d) {
+    i <- which(sc_md$donor == d); if (length(i) < 50) return(NULL)
+    x <- scores[sg, i]; y <- sc_md$biotin[i]
+    Z <- cbind(cycle = scores["Cell_cycle_G2M", i] + scores["Cell_cycle_S", i],
+               lmpp = as.numeric(sc_md$celltype[i] == "LMPP"),
+               adt = log1p(sc_md$adt_total[i]), genes = sc_md$nFeature_RNA[i])
+    tibble(signature = sg, donor = d, rho = suppressWarnings(cor(x, y, method = "spearman")),
+           rho_partial = part_rho(x, y, Z))
+  })
+}) %>% left_join(donor_geno, by = "donor")
+write.csv(state_res, file.path(TAB_DIR, "state_scores_vs_biotin.csv"), row.names = FALSE)
+
+state_meta <- state_res %>% filter(category == "Cancer") %>% group_by(signature) %>%
+  summarise(n_donors = n(), mean_rho = mean(rho, na.rm = TRUE), mean_partial = mean(rho_partial, na.rm = TRUE),
+            frac_same_direction = max(mean(rho > 0, na.rm = TRUE), mean(rho < 0, na.rm = TRUE)),
+            p = tryCatch(t.test(rho)$p.value, error = function(e) NA_real_),
+            p_partial = tryCatch(t.test(rho_partial)$p.value, error = function(e) NA_real_), .groups = "drop") %>%
+  mutate(FDR = p.adjust(p, "BH"), FDR_partial = p.adjust(p_partial, "BH"),
+         attenuation = 1 - abs(mean_partial) / pmax(abs(mean_rho), 1e-9)) %>% arrange(desc(abs(mean_rho)))
+write.csv(state_meta, file.path(TAB_DIR, "state_scores_meta.csv"), row.names = FALSE)
+knitr::kable(state_meta %>% transmute(signature, n_donors, mean_rho = round(mean_rho, 2), mean_partial = round(mean_partial, 2),
+                                      attenuation = round(attenuation, 2), frac_same_direction = round(frac_same_direction, 2),
+                                      FDR = signif(FDR, 2), FDR_partial = signif(FDR_partial, 2)),
+             caption = "Within-donor association of each programme with continuous biotin, before and after removing cell cycle, LMPP identity, ADT load and detection depth. Attenuation near 1 means the association was explained by those covariates.")
+```
+
+```{r state-plot, fig.height=7, fig.width=12}
+# Each dot is a donor, so heterogeneity is visible; raw and partial side by
+# side.
+sr <- state_res %>% filter(category == "Cancer") %>%
+  pivot_longer(c(rho, rho_partial), names_to = "kind", values_to = "value") %>%
+  mutate(kind = recode(kind, rho = "raw", rho_partial = "partial (cycle, LMPP, ADT load, depth removed)"),
+         signature = factor(signature, levels = rev(state_meta$signature)))
+ggplot(sr, aes(x = value, y = signature, colour = genotype)) +
+  geom_vline(xintercept = 0, linetype = 3) +
+  geom_point(position = position_jitter(height = 0.15), size = 2, alpha = 0.85) +
+  stat_summary(fun = mean, geom = "point", shape = 124, size = 6, colour = "black") +
+  facet_wrap(~ kind) + scale_colour_manual(values = geno_cols) +
+  labs(x = "within-donor Spearman rho with biotin", y = NULL, title = "Programme activity vs continuous biotin, per donor")
+```
+
+```{r biotin-vs-celltype}
+# The simplest competing explanation: biotin differs between HSC MPP and
+# LMPP cells, so a gradient in biotin is a gradient in cell identity.
+knitr::kable(binned %>% group_by(genotype, celltype) %>% summarise(cells = n(), median_biotin = median(biotin), .groups = "drop") %>%
+               pivot_wider(names_from = celltype, values_from = c(cells, median_biotin)),
+             digits = 2, caption = "Anchored biotin by compartment cell type and genotype")
+```
+
+# 4. Does the biotin axis differ by genotype?
+
+```{r genotype-interaction, fig.height=6, fig.width=11}
+# The per-donor correlations from section 3 compared between genotype
+# groups: this asks whether the biotin-to-state relationship differs by
+# genotype, not whether mean biotin differs. Run confounding from section 1
+# applies to every one of these comparisons.
+inter <- state_res %>% filter(!is.na(rho)) %>%
+  group_by(signature) %>%
+  summarise(p_anova = tryCatch(anova(lm(rho ~ genotype))$`Pr(>F)`[1], error = function(e) NA_real_), .groups = "drop") %>%
+  mutate(FDR = p.adjust(p_anova, "BH")) %>% arrange(p_anova)
+write.csv(inter, file.path(TAB_DIR, "genotype_biotin_interaction.csv"), row.names = FALSE)
+knitr::kable(inter %>% mutate(across(where(is.numeric), ~ signif(.x, 3))), caption = "Does the within-donor biotin association differ by genotype? (one-way ANOVA over donor-level correlations)")
+ggplot(state_res %>% filter(signature %in% head(inter$signature, 6)), aes(x = genotype, y = rho, colour = genotype)) +
+  geom_hline(yintercept = 0, linetype = 3) + geom_point(size = 2.5, alpha = 0.85) +
+  stat_summary(fun = mean, geom = "crossbar", width = 0.5, linewidth = 0.3, colour = "black") +
+  facet_wrap(~ signature, scales = "free_y", ncol = 3) + scale_colour_manual(values = geno_cols, guide = "none") +
+  labs(x = NULL, y = "within-donor rho with biotin", title = "Biotin-state relationship by genotype (each dot a donor)") +
+  theme(axis.text.x = element_text(angle = 25, hjust = 1))
+```
+
+# 5. Biotin across the whole CITE panel: a sortable phenotype?
+
+```{r cite-vs-biotin}
+# Within each donor, the correlation of every antibody with continuous
+# biotin, raw and after removing total ADT counts. The partial version is
+# the one that matters: biotin-high cells bind more of everything, so only
+# antibodies that rise faster than the overall staining load are candidates
+# for a real surface phenotype.
+CITE_PATH <- file.path(CACHE_DIR, "cite_vs_biotin.rds")
+if (!file.exists(CITE_PATH) || params$rebuild) {
+  res <- map_dfr(unique(binned$donor), function(d) {
+    i <- binned %>% filter(donor == d)
+    if (nrow(i) < params$min_cells_donor) return(NULL)
+    y <- rank(i$biotin); load <- rank(log1p(i$adt_total))
+    y_res <- residuals(lm(y ~ load))
+    map_dfr(panel, function(pr) {
+      x <- rank(dsb_anch[pr, i$cell])
+      tibble(donor = d, protein = pr,
+             rho = suppressWarnings(cor(x, y)),
+             rho_partial = suppressWarnings(cor(residuals(lm(x ~ load)), y_res)))
+    })
+  })
+  saveRDS(res, CITE_PATH)
+}
+cite_tr <- readRDS(CITE_PATH) %>% left_join(donor_geno, by = "donor")
+cite_meta <- cite_tr %>% filter(category == "Cancer") %>% group_by(protein) %>%
+  summarise(n_donors = n(), mean_rho = mean(rho, na.rm = TRUE), mean_partial = mean(rho_partial, na.rm = TRUE),
+            frac_same_direction_partial = max(mean(rho_partial > 0, na.rm = TRUE), mean(rho_partial < 0, na.rm = TRUE)),
+            p_partial = tryCatch(t.test(rho_partial)$p.value, error = function(e) NA_real_), .groups = "drop") %>%
+  mutate(FDR_partial = p.adjust(p_partial, "BH")) %>% arrange(desc(mean_partial))
+write.csv(cite_meta, file.path(TAB_DIR, "cite_vs_biotin_meta.csv"), row.names = FALSE)
+knitr::kable(bind_rows(head(cite_meta, 20), tail(cite_meta, 10)) %>%
+               transmute(protein, n_donors, mean_rho = round(mean_rho, 2), mean_partial = round(mean_partial, 2),
+                         frac_same_direction_partial = round(frac_same_direction_partial, 2), FDR_partial = signif(FDR_partial, 2)),
+             caption = "Antibodies tracking continuous biotin within AML donors, before and after removing total ADT load")
+```
+
+```{r cite-biotin-plot, fig.height=8, fig.width=11}
+# Raw against load-corrected association. Points far above the diagonal
+# rise with biotin beyond the general staining effect.
+ggplot(cite_meta, aes(mean_rho, mean_partial)) +
+  geom_abline(slope = 1, intercept = 0, linetype = 2, colour = "grey60") + geom_hline(yintercept = 0, linetype = 3) +
+  geom_point(aes(colour = FDR_partial < 0.05), size = 1.6) +
+  geom_text_repel(data = cite_meta %>% slice_max(abs(mean_partial), n = 30), aes(label = protein), size = 3, max.overlaps = 40) +
+  scale_colour_manual(values = c(`TRUE` = "firebrick3", `FALSE` = "grey65"), name = "FDR < 0.05 (partial)") +
+  labs(x = "mean within-donor rho with biotin", y = "partial rho, total ADT load removed",
+       title = "Surface phenotype of biotin-high primitive AML cells")
+```
+
+```{r cite-biotin-heatmap, fig.height=10, fig.width=10}
+# Per-donor partial correlations for the 40 strongest antibodies, so
+# recurrence across patients is visible.
+sel_p <- bind_rows(head(cite_meta, 25), tail(cite_meta, 15)) %>% pull(protein)
+cm <- cite_tr %>% filter(protein %in% sel_p) %>% select(protein, donor, rho_partial) %>%
+  pivot_wider(names_from = donor, values_from = rho_partial) %>% column_to_rownames("protein") %>% as.matrix()
+dord2 <- donor_geno %>% filter(donor %in% colnames(cm)) %>% arrange(genotype, donor)
+cm <- cm[sel_p[sel_p %in% rownames(cm)], dord2$donor, drop = FALSE]
+Heatmap(cm, name = "partial rho", cluster_rows = FALSE, cluster_columns = FALSE, column_split = dord2$genotype,
+        top_annotation = HeatmapAnnotation(genotype = as.character(dord2$genotype), col = list(genotype = geno_cols)),
+        col = circlize::colorRamp2(c(-0.5, 0, 0.5), c("steelblue4", "white", "firebrick3")), na_col = "grey92",
+        row_names_gp = grid::gpar(fontsize = 8), column_names_gp = grid::gpar(fontsize = 8),
+        column_title = "Antibody vs biotin within donor, ADT load removed")
+```
+
+# 6. TP53: heterogeneity, leave-one-donor-out, and the adhesion hypothesis
+
+```{r tp53-heterogeneity, fig.height=6, fig.width=12}
+# How similar are the three TP53-mutant donors to each other, compared with
+# how similar donors of other genotypes are? Correlation of donor
+# pseudobulk profiles (all compartment cells, logCPM), within and between
+# genotype groups.
+PB_DONOR <- file.path(CACHE_DIR, "donor_pseudobulk.rds")
+if (!file.exists(PB_DONOR) || params$rebuild) {
+  cnt <- LayerData(hsc, assay = "RNA", layer = "counts")[, cells$cell[cells$usable]]
+  cnt <- cnt[!grepl(UNANNOTATED, rownames(cnt)), ]
+  pbd <- as.matrix(t(rowsum(t(as.matrix(cnt)), cells$donor[cells$usable])))
+  pbd <- pbd[rowMeans(pbd > 0) > 0.5, ]
+  saveRDS(edgeR::cpm(pbd, log = TRUE, prior.count = 1), PB_DONOR); rm(cnt, pbd); gc(verbose = FALSE)
+}
+donor_cpm <- readRDS(PB_DONOR)
+hv <- head(order(-apply(donor_cpm, 1, var)), 2000)
+cmat <- cor(donor_cpm[hv, ], method = "spearman")
+dm <- donor_geno %>% filter(donor %in% colnames(cmat)) %>% arrange(genotype, donor)
+cmat <- cmat[dm$donor, dm$donor]
+Heatmap(cmat, name = "rho", cluster_rows = FALSE, cluster_columns = FALSE, column_split = dm$genotype, row_split = dm$genotype,
+        top_annotation = HeatmapAnnotation(genotype = as.character(dm$genotype), col = list(genotype = geno_cols)),
+        col = circlize::colorRamp2(c(0.6, 0.8, 1), c("white", "#FDBF6F", "firebrick3")),
+        row_names_gp = grid::gpar(fontsize = 8), column_names_gp = grid::gpar(fontsize = 8),
+        column_title = "Donor pseudobulk similarity (2000 most variable genes)")
+pair <- as.data.frame(as.table(cmat)) %>% filter(as.character(Var1) < as.character(Var2)) %>%
+  left_join(dm %>% transmute(Var1 = donor, g1 = genotype), by = "Var1") %>%
+  left_join(dm %>% transmute(Var2 = donor, g2 = genotype), by = "Var2") %>%
+  mutate(kind = ifelse(g1 == g2, paste("within", g1), "between genotypes"))
+write.csv(pair, file.path(TAB_DIR, "donor_similarity_pairs.csv"), row.names = FALSE)
+knitr::kable(pair %>% group_by(kind) %>% summarise(pairs = n(), median_rho = round(median(Freq), 3), .groups = "drop") %>% arrange(desc(median_rho)),
+             caption = "Are donors of the same genotype more alike than donors of different genotypes?")
+```
+
+```{r tp53-concordance}
+# Features concordant across the three TP53-mutant donors. Each TP53 donor
+# is compared with the normal donors (donor-level logCPM difference), and a
+# gene is retained only if all three TP53 donors move the same way - and
+# then re-checked leaving each TP53 donor out in turn.
+tp53_donors <- dm %>% filter(genotype == "TP53") %>% pull(donor)
+normal_donors <- dm %>% filter(genotype == "Normal") %>% pull(donor)
+cat("TP53 donors:", paste(tp53_donors, collapse = ", "), "| normal donors:", paste(normal_donors, collapse = ", "), "\n")
+norm_mean <- rowMeans(donor_cpm[, normal_donors, drop = FALSE])
+tp53_delta <- donor_cpm[, tp53_donors, drop = FALSE] - norm_mean
+conc <- tibble(gene = rownames(tp53_delta), n_up = rowSums(tp53_delta > 0), mean_delta = rowMeans(tp53_delta),
+               min_abs = apply(abs(tp53_delta), 1, min)) %>%
+  mutate(concordant = n_up %in% c(0, length(tp53_donors))) %>% arrange(desc(abs(mean_delta)))
+# Leave-one-donor-out: a gene survives only if the remaining donors still
+# agree in direction and the mean difference keeps its sign.
+lodo <- map_dfr(tp53_donors, function(d) {
+  keep <- setdiff(tp53_donors, d); sub <- donor_cpm[, keep, drop = FALSE] - norm_mean
+  tibble(gene = rownames(sub), left_out = d, mean_delta = rowMeans(sub), same_dir = rowSums(sub > 0) %in% c(0, length(keep)))
+})
+lodo_ok <- lodo %>% group_by(gene) %>% summarise(lodo_all_same_direction = all(same_dir), min_abs_lodo = min(abs(mean_delta)), .groups = "drop")
+tp53_tab <- conc %>% left_join(lodo_ok, by = "gene") %>%
+  mutate(robust = concordant & lodo_all_same_direction & abs(mean_delta) > 0.5)
+write.csv(tp53_tab, file.path(TAB_DIR, "tp53_concordance_lodo.csv"), row.names = FALSE)
+knitr::kable(tibble(metric = c("genes tested", "concordant in all 3 TP53 donors", "also robust to leave-one-donor-out and |delta| > 0.5"),
+                    n = c(nrow(conc), sum(conc$concordant), sum(tp53_tab$robust, na.rm = TRUE))),
+             caption = "TP53-mutant vs normal: how much survives a concordance requirement")
+knitr::kable(tp53_tab %>% filter(robust) %>% slice_max(mean_delta, n = 25) %>% transmute(gene, mean_delta = round(mean_delta, 2), min_abs = round(min_abs, 2)),
+             caption = "Genes up in every TP53-mutant donor vs normal, robust to leaving any donor out")
+knitr::kable(tp53_tab %>% filter(robust) %>% slice_min(mean_delta, n = 25) %>% transmute(gene, mean_delta = round(mean_delta, 2), min_abs = round(min_abs, 2)),
+             caption = "Genes down in every TP53-mutant donor vs normal, robust to leave-one-donor-out")
+```
+
+```{r tp53-adhesion, fig.height=9, fig.width=12}
+# The adhesion / extracellular-matrix / niche hypothesis, tested with
+# several independent gene sets rather than one, and with each TP53 donor
+# shown separately so concordance can be judged. Sets: Hallmark TGF-beta,
+# apical junction, EMT and WNT, plus KEGG focal adhesion, ECM-receptor
+# interaction and cell adhesion molecules.
+adh_sets <- paths[intersect(c("HALLMARK_TGF_BETA_SIGNALING", "HALLMARK_APICAL_JUNCTION", "HALLMARK_EPITHELIAL_MESENCHYMAL_TRANSITION",
+                              "HALLMARK_WNT_BETA_CATENIN_SIGNALING", "KEGG_FOCAL_ADHESION", "KEGG_ECM_RECEPTOR_INTERACTION",
+                              "KEGG_CELL_ADHESION_MOLECULES_CAMS", "KEGG_REGULATION_OF_ACTIN_CYTOSKELETON"), names(paths))]
+adh_score <- map_dfr(names(adh_sets), function(sg) {
+  g <- intersect(adh_sets[[sg]], rownames(donor_cpm)); if (length(g) < 10) return(NULL)
+  z <- t(scale(t(donor_cpm[g, , drop = FALSE])))
+  tibble(set = sg, donor = colnames(z), score = colMeans(z, na.rm = TRUE))
+}) %>% left_join(dm, by = "donor") %>% mutate(set = str_remove(set, "^HALLMARK_|^KEGG_"))
+write.csv(adh_score, file.path(TAB_DIR, "tp53_adhesion_sets.csv"), row.names = FALSE)
+p_adh <- ggplot(adh_score, aes(x = genotype, y = score, colour = genotype)) +
+  geom_hline(yintercept = 0, linetype = 3) + geom_point(size = 2.5, alpha = 0.85) +
+  stat_summary(fun = mean, geom = "crossbar", width = 0.5, linewidth = 0.3, colour = "black") +
+  facet_wrap(~ set, scales = "free_y", ncol = 4) + scale_colour_manual(values = geno_cols, guide = "none") +
+  labs(x = NULL, y = "donor mean z-score", title = "Adhesion / ECM / niche programmes by genotype (each dot a donor)") +
+  theme(axis.text.x = element_text(angle = 25, hjust = 1))
+adh_genes <- intersect(c("LAMC1", "EDIL3", "ROR1", "ITGA1", "ST14", "LAMB1", "COL4A5", "THBS1", "FN1", "ITGB7", "CDH2", "VCAN"), rownames(donor_cpm))
+gene_df <- as.data.frame(donor_cpm[adh_genes, , drop = FALSE]) %>% rownames_to_column("gene") %>%
+  pivot_longer(-gene, names_to = "donor", values_to = "logCPM") %>% left_join(dm, by = "donor")
+p_gene <- ggplot(gene_df, aes(x = genotype, y = logCPM, colour = genotype)) +
+  geom_point(size = 2.2, alpha = 0.85) + stat_summary(fun = mean, geom = "crossbar", width = 0.5, linewidth = 0.3, colour = "black") +
+  facet_wrap(~ gene, scales = "free_y", ncol = 4) + scale_colour_manual(values = geno_cols, guide = "none") +
+  labs(x = NULL, y = "donor logCPM", title = "Named adhesion / ECM genes by genotype") +
+  theme(axis.text.x = element_text(angle = 25, hjust = 1))
+p_adh / p_gene
+adh_test <- adh_score %>% group_by(set) %>%
+  summarise(mean_TP53 = mean(score[genotype == "TP53"]), mean_other_AML = mean(score[genotype %in% c("FLT3", "KRAS/NRAS", "Other")]),
+            mean_normal = mean(score[genotype == "Normal"]),
+            p_vs_otherAML = tryCatch(t.test(score[genotype == "TP53"], score[genotype %in% c("FLT3", "KRAS/NRAS", "Other")])$p.value, error = function(e) NA_real_),
+            p_vs_normal = tryCatch(t.test(score[genotype == "TP53"], score[genotype == "Normal"])$p.value, error = function(e) NA_real_),
+            all_TP53_above_normal = all(score[genotype == "TP53"] > mean(score[genotype == "Normal"])), .groups = "drop") %>%
+  mutate(across(where(is.numeric), ~ signif(.x, 3)))
+write.csv(adh_test, file.path(TAB_DIR, "tp53_adhesion_tests.csv"), row.names = FALSE)
+knitr::kable(adh_test, caption = "Adhesion/ECM programmes: TP53-mutant against other AML and against normal (donor-level)")
+```
+
+# 7. RNA and protein together
+
+```{r rna-protein}
+# Antibodies mapped to their gene, where the mapping is unambiguous, so a
+# surface target can be required to move at both levels. Donor-level: mean
+# anchored DSB and pseudobulk logCPM per donor.
+AB2GENE <- c(CD34 = "CD34", `c-Kit` = "KIT", CD33 = "SIGLEC3", CD123 = "IL3RA", CLEC12A = "CLEC12A", `Tim-3` = "HAVCR2",
+             CD47 = "CD47", CD44 = "CD44", CD38 = "CD38", `HLA-DR` = "HLA-DRA", CD13 = "ANPEP", CD36 = "CD36",
+             CD86 = "CD86", CD99 = "CD99", CD43 = "SPN", CD82 = "CD82", CD9 = "CD9", CD49f = "ITGA6", CD49e = "ITGA5",
+             CD49a = "ITGA1", CD49d = "ITGA4", CD11a = "ITGAL", CD11b = "ITGAM", CD11c = "ITGAX", CD18 = "ITGB2",
+             `LFA-3` = "CD58", CD54 = "ICAM1", CD62L = "SELL", CD25 = "IL2RA", CD69 = "CD69", CD133 = "PROM1",
+             Thy1 = "THY1", OX2 = "CD200", NCAM = "NCAM1", `PETA-3` = "CD151", GPR56 = "ADGRG1", EMR2 = "ADGRE2",
+             PVR = "PVR", CD31 = "PECAM1", CD59 = "CD59", CD93 = "CD93", ITGB7 = "ITGB7", CD64 = "FCGR1A")
+AB2GENE <- AB2GENE[AB2GENE %in% rownames(donor_cpm) & names(AB2GENE) %in% rownames(dsb_anch)]
+prot_donor <- vapply(split(cells$cell[cells$usable], cells$donor[cells$usable]),
+                     function(cs) rowMeans(dsb_anch[names(AB2GENE), cs, drop = FALSE]), numeric(length(AB2GENE)))
+rp <- map_dfr(names(AB2GENE), function(ab) {
+  tibble(protein = ab, gene = AB2GENE[[ab]], donor = colnames(prot_donor),
+         dsb = prot_donor[ab, ], rna = donor_cpm[AB2GENE[[ab]], colnames(prot_donor)])
+}) %>% left_join(dm, by = "donor")
+write.csv(rp, file.path(TAB_DIR, "rna_protein_donor.csv"), row.names = FALSE)
+rp_meta <- rp %>% group_by(protein, gene) %>%
+  summarise(rho_rna_protein = suppressWarnings(cor(rna, dsb, method = "spearman")),
+            mean_TP53 = mean(dsb[genotype == "TP53"]), mean_normal = mean(dsb[genotype == "Normal"]),
+            rna_TP53 = mean(rna[genotype == "TP53"]), rna_normal = mean(rna[genotype == "Normal"]),
+            prot_up_in_TP53 = mean_TP53 > mean_normal, rna_up_in_TP53 = rna_TP53 > rna_normal,
+            all_TP53_prot_above_normal = all(dsb[genotype == "TP53"] > max(dsb[genotype == "Normal"])), .groups = "drop") %>%
+  arrange(desc(rho_rna_protein))
+write.csv(rp_meta, file.path(TAB_DIR, "rna_protein_concordance.csv"), row.names = FALSE)
+knitr::kable(rp_meta %>% mutate(across(where(is.numeric), ~ round(.x, 2))), caption = "RNA-protein concordance per antibody and TP53 direction at both levels")
+```
+
+```{r rna-protein-plot, fig.height=10, fig.width=13}
+top_rp <- rp_meta %>% slice_max(abs(rho_rna_protein), n = 12) %>% pull(protein)
+ggplot(rp %>% filter(protein %in% top_rp), aes(rna, dsb, colour = genotype)) +
+  geom_point(size = 2.2) + geom_smooth(method = "lm", se = FALSE, colour = "grey50", linewidth = 0.4) +
+  facet_wrap(~ paste0(protein, " / ", gene), scales = "free", ncol = 4) + scale_colour_manual(values = geno_cols) +
+  labs(x = "donor pseudobulk logCPM", y = "donor mean anchored DSB", title = "RNA against protein per donor, antibodies with the clearest concordance")
+```
+
+# 8. Sensitivity analyses
+
+```{r sensitivity}
+# Two checks on the headline biotin result: downsampling every donor to
+# the same number of cells, and dropping the two clusters that carry
+# mature lineage genes (spillover/doublet risk: clusters 1 and 11 in
+# report 40). No mitochondrial or ribosomal cutoff is used.
+SENS_PATH <- file.path(CACHE_DIR, "sensitivity_trends.rds")
+if (!file.exists(SENS_PATH) || params$rebuild) {
+  run_variant <- function(keep_cells, label) {
+    b <- binned %>% filter(cell %in% keep_cells) %>% group_by(donor) %>% filter(n() >= params$min_cells_donor) %>%
+      mutate(bin = ntile(biotin, params$n_bins)) %>% ungroup()
+    if (n_distinct(b$donor) < 4) return(NULL)
+    bm <- b %>% group_by(donor, bin) %>% summarise(biotin = median(biotin), .groups = "drop") %>% mutate(key = paste(donor, bin, sep = "||"))
+    cnt <- LayerData(hsc, assay = "RNA", layer = "counts")[, b$cell]
+    cnt <- cnt[!grepl(UNANNOTATED, rownames(cnt)), ]
+    pb <- as.matrix(t(rowsum(t(as.matrix(cnt)), paste(b$donor, b$bin, sep = "||"))))
+    pb <- pb[rowMeans(pb > 0) > 0.5, ]; lc <- edgeR::cpm(pb, log = TRUE, prior.count = 1)
+    tr <- map_dfr(unique(bm$donor), function(d) {
+      m <- bm %>% filter(donor == d) %>% arrange(bin); X <- lc[, m$key, drop = FALSE]
+      X <- X[apply(X, 1, sd) > 0, , drop = FALSE]
+      # slope is carried as NA here: the sensitivity variants only need the
+      # direction and strength of the trend, and meta_trend() expects the column.
+      tibble(donor = d, gene = rownames(X), rho = suppressWarnings(cor(t(X), m$biotin, method = "spearman")[, 1]), slope = NA_real_)
+    })
+    tr %>% inner_join(donor_geno %>% filter(category == "Cancer"), by = "donor") %>% meta_trend(label)
+  }
+  set.seed(1234)
+  ds <- binned %>% group_by(donor) %>% slice_sample(n = min(table(binned$donor))) %>% ungroup() %>% pull(cell)
+  spill <- binned %>% filter(!cluster %in% c("1", "11")) %>% pull(cell)
+  saveRDS(bind_rows(run_variant(ds, "downsampled donors"), run_variant(spill, "spillover clusters removed")), SENS_PATH)
+}
+sens <- readRDS(SENS_PATH)
+main_sig <- meta %>% filter(set == "AML donors", FDR < params$fdr_cutoff) %>% pull(gene)
+knitr::kable(sens %>% group_by(set) %>% summarise(genes = n(), FDR05 = sum(FDR < params$fdr_cutoff, na.rm = TRUE),
+                                                  overlap_with_main = sum(gene[FDR < params$fdr_cutoff] %in% main_sig, na.rm = TRUE),
+                                                  recovery = round(overlap_with_main / max(length(main_sig), 1), 2), .groups = "drop"),
+             caption = sprintf("Sensitivity of the %d genes called recurrent in the main analysis", length(main_sig)))
+write.csv(sens, file.path(TAB_DIR, "sensitivity_trends.csv"), row.names = FALSE)
+```
+
+# 9. Evidence ranked by replication
+
+```{r evidence-table}
+# One table, ranked by how often a feature repeats across donors rather
+# than by p-value. Run-confounding risk is carried from section 1.
+risk_of <- conf %>% { setNames(.$risk, as.character(.$genotype)) }
+ev_rna <- meta %>% filter(set == "AML donors", FDR < params$fdr_cutoff) %>%
+  transmute(feature = gene, modality = "RNA (within-donor biotin trend)", n_donors,
+            n_same_direction = round(frac_same_direction * n_donors), effect = round(mean_rho, 2), FDR = signif(FDR, 2),
+            run_confounding = "not applicable (within-donor)",
+            normal_reference = "not used", interpretation = ifelse(mean_rho > 0, "rises with biotin inside patients", "falls with biotin inside patients"))
+ev_cite <- cite_meta %>% filter(FDR_partial < params$fdr_cutoff) %>%
+  transmute(feature = protein, modality = "CITE (within-donor biotin trend, ADT load removed)", n_donors,
+            n_same_direction = round(frac_same_direction_partial * n_donors), effect = round(mean_partial, 2), FDR = signif(FDR_partial, 2),
+            run_confounding = "not applicable (within-donor)", normal_reference = "not used",
+            interpretation = ifelse(mean_partial > 0, "higher on biotin-high cells beyond staining load", "lower on biotin-high cells"))
+ev_tp53 <- tp53_tab %>% filter(robust) %>% slice_max(abs(mean_delta), n = 40) %>%
+  transmute(feature = gene, modality = "RNA (TP53 vs normal, donor level)", n_donors = length(tp53_donors), n_same_direction = length(tp53_donors),
+            effect = round(mean_delta, 2), FDR = NA_real_, run_confounding = risk_of[["TP53"]],
+            normal_reference = sprintf("one donor dominates (%.0f%% of normal cells)", 100 * max(nref$share)),
+            interpretation = ifelse(mean_delta > 0, "up in every TP53 donor vs normal (LODO-robust)", "down in every TP53 donor vs normal (LODO-robust)"))
+evidence <- bind_rows(ev_rna, ev_cite, ev_tp53) %>%
+  mutate(replication = n_same_direction / n_donors) %>%
+  arrange(desc(replication), desc(abs(effect)))
+write.csv(evidence, file.path(TAB_DIR, "evidence_ranked_by_replication.csv"), row.names = FALSE)
+DT::datatable(evidence, rownames = FALSE, options = list(pageLength = 25),
+              caption = "Evidence ranked by replication across donors, not by p-value")
+```
+
+```{r evidence-summary}
+knitr::kable(evidence %>% group_by(modality) %>% summarise(features = n(), fully_concordant = sum(replication == 1),
+                                                           median_effect = round(median(abs(effect)), 2), .groups = "drop"),
+             caption = "Evidence summary by modality")
+```
+
+# Session info
+
+```{r session}
+sessionInfo()
+```

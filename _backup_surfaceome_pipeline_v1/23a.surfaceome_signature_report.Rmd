@@ -1,0 +1,164 @@
+---
+title: "Surfaceome Signature Report"
+subtitle: "Knorr (proteomics) x CSPA (curated reference); Bordeleau shown separately as CD32 pulldown evidence"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE, fig.width = 9)
+
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(ggplot2)
+  library(readr)
+  library(DT)
+  library(scales)
+})
+
+HAS_PDFTOOLS <- requireNamespace("pdftools", quietly = TRUE)
+
+# Same helper as 21.run_qc_report.Rmd - converts a pipeline-generated PDF to
+# PNG and embeds it inline, so figures render directly in the HTML report.
+embed_pdf_figure <- function(pdf_path, dpi = 150, page = 1, width_pct = 100) {
+  if (is.na(pdf_path) || !file.exists(pdf_path)) return(invisible(NULL))
+  if (!HAS_PDFTOOLS) {
+    cat(sprintf("\n_(pdftools not installed - showing path instead)_ `%s`\n\n", pdf_path))
+    return(invisible(NULL))
+  }
+  png_path <- tempfile(fileext = ".png")
+  ok <- tryCatch({
+    pdftools::pdf_convert(pdf_path, format = "png", pages = page, dpi = dpi,
+                          filenames = png_path, verbose = FALSE)
+    TRUE
+  }, error = function(e) {
+    cat(sprintf("\n_(failed to render `%s`: %s)_\n\n", basename(pdf_path), conditionMessage(e)))
+    FALSE
+  })
+  if (ok) cat(sprintf('\n<img src="%s" style="width:%d%%"/>\n\n', png_path, width_pct))
+}
+
+surfaceome_dir <- "../results/surfaceome_signature"
+```
+
+## Dataset overview
+
+Two sources of surfaceome evidence feed the evidence tier here:
+
+- **Knorr** - whole-proteome mass-spec quantification (Spectronaut) of CD32A-KO vs. control K562 clones, already standardised by `22.proteome.R`.
+- **CSPA** (Cell Surface Protein Atlas, `S2_File.csv`) - a curated reference list of ~1500 validated human surface proteins, independent of anything measured in this project.
+
+**"High confidence"** means CSPA membership *and* Knorr detection; **"MS-only"** means Knorr-detected but not in the curated reference; **"CSPA-only"** means curated but not detected in Knorr.
+
+**Bordeleau is not included in the tier.** It's a CD32 IP-MS pulldown, not a surface-proteome survey - a gene showing up there means its protein co-precipitated with a CD32 bait, which says nothing about whether the protein itself is surface-localized (it could be a cytoplasmic signaling partner, or a nonspecific bead binder). It's retained as a separate `CD32_pulldown_hit` column for context, not folded into `evidence_tier`.
+
+```{r load-table}
+sig_file <- file.path(surfaceome_dir, "surfaceome_signature_gene_level.csv")
+sig <- if (file.exists(sig_file)) read_csv(sig_file, show_col_types = FALSE) else NULL
+```
+
+```{r overview-table}
+if (!is.null(sig)) {
+  tier_counts <- sig %>% count(evidence_tier, name = "n_genes") %>% arrange(desc(n_genes))
+  datatable(tier_counts, rownames = FALSE)
+} else {
+  cat("_(surfaceome_signature_gene_level.csv not found - run 23.surfaceome_signature.R first)_")
+}
+```
+
+## Overlap across sources
+
+```{r overlap-plot}
+if (!is.null(sig)) {
+  overlap_df <- sig %>%
+    mutate(
+      source_combo = case_when(
+        in_CSPA & in_Knorr ~ "CSPA + Knorr",
+        in_CSPA            ~ "CSPA only",
+        in_Knorr           ~ "Knorr only",
+        TRUE               ~ "None"
+      )
+    ) %>%
+    count(source_combo, name = "n_genes") %>%
+    arrange(desc(n_genes))
+
+  ggplot(overlap_df, aes(x = reorder(source_combo, n_genes), y = n_genes)) +
+    geom_col(fill = "#2171B5", width = 0.7) +
+    geom_text(aes(label = n_genes), hjust = -0.1, size = 3.5) +
+    coord_flip() +
+    theme_bw(base_size = 12) +
+    labs(title = "Gene counts by source combination (Knorr + CSPA only)", x = NULL, y = "Number of genes") +
+    scale_y_continuous(expand = expansion(mult = c(0, 0.15)))
+}
+```
+
+## CD32 pulldown overlap (Bordeleau, informational only)
+
+Shown separately since it isn't part of the evidence tier above - how many of the surfaceome-signature genes also happen to be CD32 pulldown hits, which may be worth a second look given this project's CD32A focus, but isn't surface-localization evidence in itself.
+
+```{r pulldown-overlap}
+if (!is.null(sig)) {
+  pulldown_summary <- sig %>%
+    count(evidence_tier, CD32_pulldown_hit, name = "n_genes") %>%
+    arrange(evidence_tier, desc(CD32_pulldown_hit))
+  datatable(pulldown_summary, rownames = FALSE)
+}
+```
+
+## High-confidence surface genes
+
+```{r high-conf-table}
+if (!is.null(sig)) {
+  high_conf <- sig %>%
+    filter(evidence_tier == "High confidence") %>%
+    select(gene, CSPA_category, CD_name, Knorr_detection_score, CD32_pulldown_hit) %>%
+    arrange(desc(coalesce(Knorr_detection_score, 0)))
+  datatable(high_conf, rownames = FALSE)
+}
+```
+
+## Signature overlaid on the single-cell data
+
+Per-cell `AddModuleScore` of the high-confidence gene set, shown on both the native (unprojected) UMAP and the BoneMarrowMap-projected UMAP.
+
+```{r overlay-figures, results='asis'}
+for (reduction_name in c("umap", "umap_projected")) {
+  fig_path <- file.path(surfaceome_dir, paste0("surfaceome_signature_", reduction_name, ".pdf"))
+  if (file.exists(fig_path)) {
+    cat(sprintf("\n**%s**\n", reduction_name))
+    embed_pdf_figure(fig_path, dpi = 150)
+  } else {
+    cat(sprintf("\n_(no %s overlay figure found - run 23.surfaceome_signature.R first)_\n", reduction_name))
+  }
+}
+```
+
+## Per-cell signature score distribution by cell type
+
+```{r score-by-celltype}
+score_file <- file.path(surfaceome_dir, "surfaceome_signature_per_cell_scores.csv")
+if (file.exists(score_file)) {
+  scores <- read_csv(score_file, show_col_types = FALSE)
+  if ("predicted_CellType_Broad" %in% names(scores)) {
+    ggplot(
+      scores %>% filter(!is.na(predicted_CellType_Broad)),
+      aes(x = reorder(predicted_CellType_Broad, SurfaceomeSignature, FUN = median), y = SurfaceomeSignature)
+    ) +
+      geom_boxplot(outlier.size = 0.3, fill = "grey85") +
+      coord_flip() +
+      theme_bw(base_size = 12) +
+      labs(title = "Surfaceome signature score by cell type", x = NULL, y = "AddModuleScore")
+  }
+} else {
+  cat("_(surfaceome_signature_per_cell_scores.csv not found - run 23.surfaceome_signature.R first)_")
+}
+```
+
+```{r done}
+cat("Report generated from:", normalizePath(surfaceome_dir, mustWork = FALSE), "\n")
+```

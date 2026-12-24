@@ -1,0 +1,93 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "shinycell-chat.fullname" . }}
+  labels: {{- include "shinycell-chat.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels: {{- include "shinycell-chat.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "shinycell-chat.selectorLabels" . | nindent 8 }}
+      annotations:
+        # Roll the pods when the bundle selection changes
+        checksum/data: {{ printf "%v-%v" .Values.data.existingClaim .Values.data.subPath | sha256sum }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext: {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: app
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext: {{- toYaml .Values.securityContext | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.service.targetPort }}
+              protocol: TCP
+          env:
+            - name: SCMODULAR_DATA_DIR
+              value: {{ .Values.data.mountPath | quote }}
+            - name: SHINY_PORT
+              value: {{ .Values.service.targetPort | quote }}
+            {{- if .Values.llm.model }}
+            - name: SCM_MODEL
+              value: {{ .Values.llm.model | quote }}
+            {{- end }}
+            {{- if .Values.llm.enabled }}
+            {{- range .Values.llm.keys }}
+            # Injected from a Secret created outside this chart. If the Secret
+            # or key is missing the pod will not start - which is the intent:
+            # better a clear CreateContainerConfigError than a chat tab that
+            # silently refuses every question.
+            - name: {{ . }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $.Values.llm.secretName }}
+                  key: {{ . }}
+            {{- end }}
+            {{- end }}
+          volumeMounts:
+            - name: bundle
+              mountPath: {{ .Values.data.mountPath }}
+              readOnly: {{ .Values.data.readOnly }}
+              {{- if and (eq .Values.data.mode "pvc") .Values.data.subPath }}
+              subPath: {{ .Values.data.subPath }}
+              {{- end }}
+            # R, duckdb (~/.duckdb) and arrow all need somewhere writable.
+            - name: tmp
+              mountPath: /tmp
+          {{- if .Values.probes.enabled }}
+          readinessProbe:
+            httpGet: {path: /, port: http}
+            initialDelaySeconds: {{ .Values.probes.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probes.periodSeconds }}
+            failureThreshold: {{ .Values.probes.failureThreshold }}
+          livenessProbe:
+            httpGet: {path: /, port: http}
+            initialDelaySeconds: {{ add .Values.probes.initialDelaySeconds 30 }}
+            periodSeconds: {{ .Values.probes.periodSeconds }}
+            failureThreshold: {{ .Values.probes.failureThreshold }}
+          {{- end }}
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+      volumes:
+        - name: bundle
+          {{- if eq .Values.data.mode "pvc" }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.data.existingClaim }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: tmp
+          emptyDir: {}
+      {{- with .Values.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity: {{- toYaml . | nindent 8 }}
+      {{- end }}

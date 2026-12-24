@@ -1,0 +1,441 @@
+---
+title: "Amgen AML CITE-seq: all runs together"
+subtitle: "One integrated object, one report; choose an analysis with the tabs"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+---
+
+```{r setup, include=FALSE}
+# Shared settings, donor list and colours. The report reads only the small
+# tables written by step 05, so it renders in minutes and can be re-rendered
+# without repeating the integration.
+source("00.config.R")
+suppressPackageStartupMessages({ library(patchwork); library(ggrepel); library(scattermore); library(scales) })
+R <- readRDS(file.path(CACHE_DIR, "report_data.rds")); check_signature(R$signature, "The report data (step 05)")
+
+# Figures are embedded in the HTML and also saved as PDF for slides.
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE, dev = c("png", "pdf"), dpi = 130,
+                      fig.width = 11, fig.height = 7, fig.path = paste0(normalizePath(FIG_DIR), "/"))
+set.seed(CFG$seed); theme_set(theme_bw(base_size = 12))
+
+# Numbered legends, counted separately for figures and tables.
+nfig <- 0; ntab <- 0
+fig <- function(...) { nfig <<- nfig + 1; cat(sprintf("\n\n**Figure %d.** %s\n\n", nfig, paste0(...))) }
+tab <- function(...) { ntab <<- ntab + 1; cat(sprintf("\n\n**Table %d.** %s\n\n", ntab, paste0(...))) }
+show_dt <- function(d, n = 10) htmltools::tagList(DT::datatable(d, rownames = FALSE, filter = "none", options = list(pageLength = n, scrollX = TRUE)))
+
+# One row per cell, with fixed orders for every factor.
+cells <- R$cells %>% mutate(donor = factor(donor, DONORS), run = factor(run, RUNS), category = factor(category, names(cat_cols)),
+                            genotype_group = factor(genotype_group, GENO_ORDER), lineage = lineage_of(celltype))
+ct_cols <- check_palette(cells$celltype)
+cells$celltype <- factor(cells$celltype, intersect(names(ct_cols), unique(cells$celltype)))
+n_norm <- sum(donors$category == "Normal"); n_aml <- sum(donors$category == "AML")
+cohort_txt <- sprintf("%s cells from %d donors (%d AML, %d normal), %d runs", comma(nrow(cells)), nrow(donors), n_aml, n_norm, length(RUNS))
+weak <- donors %>% filter(TP53, grepl("subclonal", flag)) %>% pull(donor)
+weak_txt <- if (length(weak)) paste0(" ", paste(weak, collapse = ", "), " is in the TP53 group on a subclonal call (1-3% VAF).") else ""
+```
+
+<!-- The tabs are the navigation. The floating contents list would point into
+hidden tabs, so it is switched off here and the page uses the full width. The
+output settings at the top stay the project standard. -->
+<style>
+#TOC { display: none; }
+.toc-content { width: 100% !important; padding-left: 15px !important; }
+.row > div:has(> #TOC) { display: none; }
+.main-container { max-width: 1400px !important; }
+.nav-pills { margin-bottom: 20px; }
+</style>
+
+# {.tabset .tabset-pills}
+
+## Overview
+
+**Aim.** Put every finished pipeline run into one object and show the main analyses in one
+place. Runs: `r paste(RUNS, collapse = ", ")`.
+`r if (any(runs_all$include == "no")) paste0("Not included: ", paste(runs_all$run[runs_all$include == "no"], collapse = ", "), ".")`
+
+**Conclusions.** *To be filled in once the results have been reviewed.*
+
+### Things to know before reading the results
+
+- **Protein background.** The joint protein normalisation adopted in report 53 took its
+  background from every droplet that was not a kept cell. With that rule,
+  `r with(R$dsb_background$report53, sprintf("%.0f%%", 100 * sum(background_real_cells) / sum(background)))` of the background droplets here
+  are real cells. This report uses true empty droplets instead and compares both versions in the *Proteins* tab.
+- **Normal stem cells.** `r local({ s <- cells %>% filter(category == "Normal", celltype == "HSC MPP") %>% count(donor, sort = TRUE); sprintf("%s supplies %.0f%% of the %s normal HSC/MPP cells", s$donor[1], 100 * s$n[1] / sum(s$n), comma(sum(s$n))) })`,
+  so AML against normal stem cells leans on that donor.
+- **Runs without normals:** `r local({ x <- setdiff(RUNS, as.character(donors$run[donors$category == "Normal"])); if (length(x)) paste(x, collapse = ", ") else "none" })`.
+  In these runs a run effect cannot be told apart from an AML effect.
+`r if (length(weak)) paste0("- **Weak TP53 call.**", weak_txt)`
+
+### Runs and donors
+
+```{r runs, results="asis"}
+# Donors and cells per run, before and after removing unused donors and cells
+# without a cell type.
+before <- read.csv(file.path(TAB_DIR, "cells_before_filtering.csv")) %>% group_by(run) %>% summarise(`Cells in final object` = sum(cells_in_final))
+run_tab <- cells %>% group_by(Run = run) %>% summarise(Donors = n_distinct(donor), Normals = n_distinct(donor[category == "Normal"]), `Cells used` = n(),
+    `Median RNA counts` = median(nCount_RNA), `Median genes` = median(nFeature_RNA), `Median % mito` = round(median(percent.mt), 1)) %>%
+  left_join(before, by = c(Run = "run")) %>% relocate(`Cells in final object`, .after = Normals)
+tab("Runs in this object. Cells used = cells of the donors in use that have a cell type (BoneMarrowMap). Source: the pipeline's final object of each run.",
+    if (MAX_CELLS > 0) sprintf(" TEST RENDER: at most %s cells per run.", comma(MAX_CELLS)) else "")
+knitr::kable(run_tab, format.args = list(big.mark = ","))
+```
+
+```{r donors, results="asis"}
+# The donor list as used, with cell numbers.
+per_donor <- cells %>% group_by(donor) %>% summarise(Cells = n(), `% stem/progenitor` = round(100 * mean(lineage == "Stem / progenitor"), 1))
+tab("Donors in use, ordered by genotype group (Normal > TP53 > FLT3 > KRAS/NRAS > Other; the first that applies).", weak_txt,
+    " Source: annotation/integration_donors.csv.")
+donors %>% left_join(per_donor %>% mutate(donor = as.character(donor)), by = "donor") %>%
+  transmute(Donor = donor, Run = run, Type = category, Genotype = genotype_group, `Disease state` = disease_state, `Blast %` = blast_pct, Cells, `% stem/progenitor`, Note = replace_na(flag, "")) %>% show_dt(15)
+```
+
+```{r excluded, results="asis"}
+# Donors sequenced in these runs but not used.
+ex <- donors_all %>% filter(run %in% RUNS, use == "no")
+if (nrow(ex)) { tab("Donors sequenced in these runs but left out of every analysis."); print(knitr::kable(ex %>% select(Run = run, Donor = donor, Reason = reason_not_used))) }
+```
+
+### Quality per donor
+
+```{r quality, fig.height=8, results="asis"}
+# Depth, genes and mitochondrial share per donor.
+cells %>% select(donor, run, `RNA counts` = nCount_RNA, `Genes detected` = nFeature_RNA, `% mitochondrial` = percent.mt) %>%
+  pivot_longer(-c(donor, run)) %>% mutate(name = factor(name, c("RNA counts", "Genes detected", "% mitochondrial"))) %>%
+  ggplot(aes(donor, value, fill = run)) + geom_violin(scale = "width", linewidth = 0.2) + facet_wrap(~ name, ncol = 1, scales = "free_y") +
+  scale_fill_manual(values = run_cols[RUNS]) + labs(x = NULL, y = NULL, fill = "Run") + theme(axis.text.x = element_text(angle = 60, hjust = 1))
+fig("Data quality per donor. Each violin is one donor's cells, coloured by run. ", cohort_txt, ". Cells already passed the pipeline's quality filters.")
+```
+
+## Mutations
+
+```{r oncoprint, fig.height=9, fig.width=14, results="asis"}
+# Oncoprint. Blank means "not reported": normals and untested genes are not
+# upgraded to wild type.
+genes_other <- donors$Other_mutations %>% na.omit() %>% strsplit(";") %>% unlist() %>% unique() %>% sort()
+mat <- sapply(DONORS, function(d) { x <- donors[donors$donor == d, ]; o <- strsplit(replace_na(x$Other_mutations, ""), ";")[[1]]
+  c(vapply(MUT_COLS, function(g) if (x[[g]]) "Reported" else "", ""), setNames(ifelse(genes_other %in% o, "Reported", ""), genes_other)) })
+if (length(weak)) mat["TP53", weak] <- "Subclonal"
+rownames(mat) <- gsub("_", " ", sub("KRAS_NRAS", "KRAS/NRAS", rownames(mat)))
+mat <- mat[rowSums(mat != "") > 0, , drop = FALSE]
+box <- function(col, h = 1) { force(col); force(h); function(x, y, w, ht) grid::grid.rect(x, y, w * 0.92, ht * 0.9 * h, gp = grid::gpar(fill = col, col = NA)) }
+state_cols <- setNames(c("#2171B5", RColorBrewer::brewer.pal(8, "Set2"))[seq_along(unique(donors$disease_state))], unique(c("Healthy", donors$disease_state))[seq_along(unique(donors$disease_state))])
+stem_pct <- per_donor$`% stem/progenitor`[match(DONORS, per_donor$donor)]
+top <- ComplexHeatmap::HeatmapAnnotation(Genotype = as.character(donors$genotype_group), Disease = donors$disease_state, Run = as.character(donors$run),
+  `Blast %` = donors$blast_pct, `% stem/progenitor` = ComplexHeatmap::anno_barplot(stem_pct, ylim = c(0, 100), gp = grid::gpar(fill = lineage_cols[["Stem / progenitor"]], col = NA), height = grid::unit(1.6, "cm")),
+  col = list(Genotype = geno_cols, Disease = state_cols, Run = run_cols[RUNS], `Blast %` = circlize::colorRamp2(c(0, 100), c("white", "darkgreen"))),
+  na_col = "grey90", annotation_name_side = "left", annotation_name_rot = 0)
+cols <- c(Reported = "firebrick3", Subclonal = "lightpink2")
+ComplexHeatmap::draw(ComplexHeatmap::oncoPrint(mat, alter_fun = list(background = box("grey95"), Reported = box(cols[["Reported"]]), Subclonal = box(cols[["Subclonal"]], 0.5)),
+  col = cols, row_order = seq_len(nrow(mat)), column_order = seq_along(DONORS), column_split = droplevels(donors$genotype_group), top_annotation = top, right_annotation = NULL,
+  show_column_names = TRUE, column_names_rot = 60, column_names_gp = grid::gpar(fontsize = 9), heatmap_legend_param = list(title = "Mutation")), merge_legends = TRUE, padding = grid::unit(c(2, 12, 2, 2), "mm"))
+fig("Reported mutations per donor. Columns are the ", nrow(donors), " donors, grouped by genotype. Blank = not reported, which can also mean not tested",
+    local({ u <- donors$donor[grepl("only FLT3 was tested", donors$flag)]; if (length(u)) paste0(" (", paste(u, collapse = " and "), ": only FLT3 was tested)") else "" }),
+    ". Grey blast % = not recorded. % stem/progenitor is counted from the cells in this object.", weak_txt, " Source: annotation/integration_donors.csv.")
+```
+
+## Cell map
+
+```{r umap-helper}
+# One map function for all panels. Cells are drawn in random order so no run
+# hides another; points are rasterised to keep the files small.
+umap <- function(d, colour, cols, title, x = "umap_1", y = "umap_2", size = 1.6, labels = FALSE) {
+  p <- ggplot(d[sample.int(nrow(d)), ], aes(.data[[x]], .data[[y]], colour = .data[[colour]])) + geom_scattermore(pointsize = size, pixels = c(1000, 1000)) +
+    scale_colour_manual(values = cols, na.value = "grey85") + guides(colour = guide_legend(override.aes = list(size = 3, pointsize = 12))) +
+    labs(title = title, x = "UMAP 1", y = "UMAP 2", colour = NULL) + theme(panel.grid = element_blank())
+  if (labels) p <- p + geom_label_repel(data = d %>% group_by(.data[[colour]]) %>% summarise(across(all_of(c(x, y)), median)), aes(label = .data[[colour]]), size = 3, colour = "black", alpha = 0.8, max.overlaps = Inf, show.legend = FALSE)
+  p
+}
+map_txt <- paste0(" Method: ", comma(CFG$n_hvg), " variable genes, PCA, Harmony on run, UMAP on ", CFG$n_dims, " dimensions.")
+donor_cols <- setNames(hue_pal()(length(DONORS)), DONORS)
+```
+
+```{r umap-celltype, fig.height=8.5, fig.width=12, results="asis"}
+umap(cells, "celltype", ct_cols, "Cell type", labels = TRUE)
+fig("All cells, coloured by cell type. ", cohort_txt, ". Cell types come from projection onto the healthy BoneMarrowMap atlas, so AML blasts get the label of the healthy cell they resemble most.", map_txt)
+```
+
+```{r umap-groups, fig.height=11, fig.width=14, results="asis"}
+(umap(cells, "run", run_cols, "Run") + umap(cells, "category", cat_cols, "AML or normal")) /
+  (umap(cells, "genotype_group", geno_cols, "Genotype group") + umap(cells, "donor", donor_cols, "Donor") + theme(legend.text = element_text(size = 7)))
+fig("The same map coloured by run, sample type, genotype group and donor. ", cohort_txt, ".", weak_txt)
+```
+
+```{r umap-donors, fig.height=14, fig.width=14, results="asis"}
+# One panel per donor on a grey background of all cells.
+ggplot(cells, aes(umap_1, umap_2)) + geom_scattermore(data = select(cells, umap_1, umap_2), colour = "grey88", pointsize = 1.6) +
+  geom_scattermore(aes(colour = genotype_group), pointsize = 2.6) + facet_wrap(~ donor, ncol = 6) + scale_colour_manual(values = geno_cols) +
+  guides(colour = guide_legend(override.aes = list(size = 3, pointsize = 12))) + labs(x = NULL, y = NULL, colour = "Genotype") + theme(axis.text = element_blank(), axis.ticks = element_blank(), panel.grid = element_blank(), strip.text = element_text(size = 8))
+fig("Where each donor's cells lie. Grey = all cells of all donors; colour = genotype group of the donor.", weak_txt)
+```
+
+### How well are the runs mixed?
+
+```{r mixing, results="asis"}
+# Effective number of runs among each cell's neighbours, before and after
+# Harmony, per cell type.
+mx <- R$mixing %>% pivot_longer(c(before, after), names_to = "when", values_to = "runs") %>% mutate(when = factor(when, c("before", "after"), c("Before Harmony", "After Harmony")))
+mx %>% group_by(celltype) %>% filter(n() >= 100) %>% ungroup() %>%
+  ggplot(aes(reorder(celltype, runs, median), runs, fill = when)) + geom_boxplot(outlier.shape = NA) + coord_flip() + scale_fill_manual(values = c("grey75", "#1B9E77")) +
+  labs(x = NULL, y = "effective number of runs among 30 neighbours", fill = NULL)
+fig("Run mixing by cell type. 1 = a cell's 30 nearest neighbours all come from one run; the maximum is ", length(RUNS), ". Overall median: ",
+    sprintf("%.1f before and %.1f after Harmony", median(R$mixing$before), median(R$mixing$after)), ". ", comma(nrow(R$mixing)),
+    " random cells; cell types with at least 50 of them. Each donor is in one run only, so AML blasts, which differ between patients, are expected to mix less than T cells.")
+```
+
+## Cell types
+
+```{r composition, fig.height=9, fig.width=13, results="asis"}
+# Cell-type make-up of every donor.
+comp <- cells %>% count(donor, genotype_group, celltype) %>% group_by(donor) %>% mutate(pct = 100 * n / sum(n)) %>% ungroup()
+write.csv(comp, file.path(TAB_DIR, "composition_per_donor.csv"), row.names = FALSE)
+ggplot(comp, aes(pct, factor(donor, rev(DONORS)), fill = celltype)) + geom_col() + facet_grid(genotype_group ~ ., scales = "free_y", space = "free_y") +
+  scale_fill_manual(values = ct_cols) + labs(x = "% of the donor's cells", y = NULL, fill = NULL) + theme(strip.text.y = element_text(angle = 0))
+fig("Cell types per donor. ", cohort_txt, ". Cell types by projection onto BoneMarrowMap. HBDN557 and HBDN607 were enriched for CD34+ cells, so their share of stem cells is not that of whole marrow.", weak_txt)
+```
+
+```{r hsc, fig.height=8, results="asis"}
+# Stem cell share per donor and per genotype group.
+hsc <- cells %>% group_by(donor, genotype_group) %>% summarise(n_cells = n(), n_hsc = sum(celltype == "HSC MPP"), .groups = "drop") %>% mutate(pct = 100 * n_hsc / n_cells)
+write.csv(hsc, file.path(TAB_DIR, "hsc_per_donor.csv"), row.names = FALSE)
+p1 <- ggplot(hsc, aes(pct, reorder(donor, pct), fill = genotype_group)) + geom_col() + geom_text(aes(label = comma(n_hsc)), hjust = -0.15, size = 3) + scale_fill_manual(values = geno_cols) +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.15))) + labs(x = "% HSC/MPP", y = NULL, fill = "Genotype")
+p2 <- ggplot(hsc, aes(genotype_group, pct, colour = genotype_group)) + geom_boxplot(outlier.shape = NA, colour = "grey60") + geom_jitter(width = 0.12, height = 0, size = 2.5) + scale_colour_manual(values = geno_cols, guide = "none") + labs(x = NULL, y = "% HSC/MPP")
+p1 + p2 + plot_layout(widths = c(3, 2))
+fig("HSC/MPP cells per donor (left; numbers are cell counts) and per genotype group (right; one point per donor, box = median and quartiles). Percentages are of all cells of that donor.", weak_txt)
+```
+
+## Stem cells
+
+The stem and progenitor cells are mapped again on their own
+(`r paste(intersect(STEM_TYPES, levels(cells$celltype)), collapse = ", ")`), so that differences between them are not hidden by the mature cells.
+
+```{r stem-umap, fig.height=11, fig.width=14, results="asis"}
+stem <- cells %>% filter(!is.na(stem_cluster)) %>% mutate(stem_cluster = factor(stem_cluster, sort(as.integer(unique(stem_cluster)))))
+cl_cols <- setNames(hue_pal()(nlevels(stem$stem_cluster)), levels(stem$stem_cluster))
+su <- function(colour, cols, title, ...) umap(stem, colour, cols, title, "stem_umap_1", "stem_umap_2", 2, ...)
+(su("celltype", ct_cols, "Cell type") + su("stem_cluster", cl_cols, "Cluster", labels = TRUE)) / (su("genotype_group", geno_cols, "Genotype group") + su("run", run_cols, "Run"))
+stem_txt <- sprintf("%s stem/progenitor cells from %d donors", comma(nrow(stem)), n_distinct(stem$donor))
+fig("Stem/progenitor map. ", stem_txt, ". Clusters: resolution ", CFG$stem_resolution, ".", map_txt, " Cluster numbers are not those of reports 44 and 50.", weak_txt)
+```
+
+```{r stem-clusters, fig.height=8, results="asis"}
+# Which genotype groups and donors fill each cluster.
+q1 <- stem %>% count(stem_cluster, genotype_group) %>% ggplot(aes(n, factor(stem_cluster, rev(levels(stem_cluster))), fill = genotype_group)) + geom_col(position = "fill") + scale_fill_manual(values = geno_cols) + scale_x_continuous(labels = percent) + labs(x = "share of cluster", y = "cluster", fill = "Genotype")
+q2 <- stem %>% count(stem_cluster, celltype) %>% ggplot(aes(n, factor(stem_cluster, rev(levels(stem_cluster))), fill = celltype)) + geom_col(position = "fill") + scale_fill_manual(values = ct_cols) + scale_x_continuous(labels = percent) + labs(x = "share of cluster", y = NULL, fill = "Cell type")
+q1 + q2
+fig("What each stem/progenitor cluster consists of: genotype group (left) and cell type (right). ", stem_txt, ". Shares are of cells, so donors with many cells weigh more; the table below names the largest donor.", weak_txt)
+```
+
+```{r stem-table, results="asis"}
+# Cluster table with the largest donor and the strongest marker genes.
+mk <- read.csv(file.path(TAB_DIR, "stem_cluster_markers.csv")) %>% filter(p_val_adj < 0.05, !grepl("^(ENSG|AC[0-9]+[.]|AL[0-9]+[.]|LINC|MT-|RP[LS])", gene)) %>%
+  group_by(cluster) %>% slice_max(avg_log2FC * (pct.1 - pct.2), n = 8, with_ties = FALSE) %>% summarise(Markers = paste(gene, collapse = ", ")) %>% mutate(cluster = as.character(cluster))
+tab("Stem/progenitor clusters. Markers: cluster against all other stem/progenitor cells (Wilcoxon, at most 500 cells per side, adjusted p < 0.05), ranked by fold change x difference in detection. A cluster dominated by one donor describes that patient, not a shared state. Full list: tables/stem_cluster_markers.csv.")
+stem %>% group_by(cluster = as.character(stem_cluster)) %>% summarise(Cells = n(), `% normal cells` = round(100 * mean(category == "Normal"), 1), `Largest donor` = names(sort(table(donor), decreasing = TRUE))[1], `% from it` = round(100 * max(table(donor)) / n(), 1), `Main cell type` = names(sort(table(celltype), decreasing = TRUE))[1]) %>%
+  left_join(mk, by = "cluster") %>% arrange(as.integer(cluster)) %>% rename(Cluster = cluster) %>% show_dt(15)
+```
+
+## AML vs normal: genes
+
+```{r de-fit}
+# RNA counts summed per donor over all stem/progenitor cells, so donors (not
+# cells) are the replicates. edgeR quasi-likelihood, as in script 45.
+UNANNOTATED <- "^(ENSG|AC[0-9]+[.]|AL[0-9]+[.]|AP[0-9]+[.]|LINC[0-9]|RP[0-9]+-|MIR[0-9]|SNOR[AD]|Z[0-9]{5}[.]|[A-Z]+[0-9]+[.][0-9]+$)"
+n_stem <- table(stem$donor)[DONORS]
+used <- DONORS[n_stem >= CFG$min_cells_pseudobulk]; too_few <- setdiff(DONORS, used)
+pb <- R$pb_stem[!grepl(UNANNOTATED, rownames(R$pb_stem)), used]
+pm <- donors %>% filter(donor %in% used) %>% mutate(category = factor(category, c("Normal", "AML")), genotype_group = droplevels(genotype_group), run = droplevels(run)) %>%
+  left_join(stem %>% group_by(donor = as.character(donor)) %>% summarise(hsc10 = 10 * mean(celltype == "HSC MPP")), by = "donor") %>% mutate(hsc10 = hsc10 - mean(hsc10))
+stopifnot(identical(pm$donor, colnames(pb)), sum(pm$category == "Normal") >= 2)
+fit <- function(design, group) { y <- edgeR::DGEList(pb); y <- y[edgeR::filterByExpr(y, group = group), , keep.lib.sizes = FALSE]
+  y <- edgeR::estimateDisp(edgeR::calcNormFactors(y), design); list(y = y, fit = edgeR::glmQLFit(y, design, robust = TRUE), design = design) }
+top_all <- function(test) as_tibble(edgeR::topTags(test, n = Inf)$table, rownames = "gene")
+is_sig <- function(d) d$FDR < CFG$fdr & abs(d$logFC) >= CFG$logfc
+
+# Main result: all AML against normal, then each genotype group with at least
+# two donors. Dispersion is estimated from all donors together.
+m_all <- fit(model.matrix(~ category, pm), pm$category)
+de <- list(`All AML` = top_all(edgeR::glmQLFTest(m_all$fit, coef = "categoryAML")))
+dg <- model.matrix(~ 0 + genotype_group, pm); colnames(dg) <- make.names(levels(pm$genotype_group)); m_geno <- fit(dg, pm$genotype_group)
+for (g in setdiff(names(which(table(pm$genotype_group) >= 2)), "Normal"))
+  de[[g]] <- top_all(edgeR::glmQLFTest(m_geno$fit, contrast = limma::makeContrasts(contrasts = paste0(make.names(g), " - Normal"), levels = dg)))
+
+# Two checks on the main result: cell mix (HSC/MPP share as covariate) and
+# run as covariate. A design that cannot be estimated is reported, not forced.
+check_fit <- function(f) { d <- model.matrix(f, pm); if (qr(d)$rank < ncol(d) || nrow(d) - ncol(d) < 2) return(NULL); top_all(edgeR::glmQLFTest(fit(d, pm$category)$fit, coef = "categoryAML")) }
+chk <- list(`HSC/MPP share` = check_fit(~ hsc10 + category), Run = check_fit(~ run + category))
+iwalk(de, ~ write.csv(.x, file.path(TAB_DIR, paste0("rna_DE_", make.names(.y), "_vs_normal.csv")), row.names = FALSE))
+de_txt <- sprintf("Counts summed per donor over all stem/progenitor cells; donors with at least %d such cells (%d AML, %d normal%s). edgeR quasi-likelihood. Significant = FDR < %g and at least %g-fold.",
+  CFG$min_cells_pseudobulk, sum(pm$category == "AML"), sum(pm$category == "Normal"), if (length(too_few)) paste0("; too few cells: ", paste(too_few, collapse = ", ")) else "", CFG$fdr, 2^CFG$logfc)
+```
+
+```{r de-summary, results="asis"}
+# Number of significant genes per comparison, and how many survive the checks.
+hits <- de[["All AML"]] %>% filter(is_sig(.)) %>% pull(gene)
+survive <- function(x) if (is.null(x)) "not estimable" else sprintf("%s of %s", comma(sum(x$gene[is_sig(x)] %in% hits)), comma(length(hits)))
+tab("Genes that differ from normal, per comparison. ", de_txt, " Of the all-AML genes, ", survive(chk[["HSC/MPP share"]]), " stay significant after adjusting for each donor's share of HSC/MPP cells, and ",
+    survive(chk$Run), " after adjusting for run.", weak_txt)
+knitr::kable(imap_dfr(de, ~ tibble(Comparison = paste(.y, "vs normal"), `AML donors` = if (.y == "All AML") sum(pm$category == "AML") else sum(pm$genotype_group == .y), Normals = sum(pm$category == "Normal"),
+  `Genes tested` = nrow(.x), `Higher in AML` = sum(is_sig(.x) & .x$logFC > 0), `Lower in AML` = sum(is_sig(.x) & .x$logFC < 0))), format.args = list(big.mark = ","))
+```
+
+```{r de-mds, fig.height=6, results="asis"}
+# Donor-level overview: do samples group by biology or by run?
+mds <- limma::plotMDS(m_geno$y, top = 500, plot = FALSE); md <- pm %>% mutate(x = mds$x, y = mds$y)
+mp <- function(col, cols) ggplot(md, aes(x, y, colour = .data[[col]])) + geom_point(size = 3) + geom_text_repel(aes(label = donor), size = 2.8, show.legend = FALSE, max.overlaps = Inf) + scale_colour_manual(values = cols) + labs(x = "MDS 1", y = "MDS 2", colour = NULL)
+mp("genotype_group", geno_cols) + mp("run", run_cols)
+fig("Similarity of donors in their stem/progenitor RNA (multidimensional scaling, 500 most different genes), coloured by genotype (left) and run (right). ", de_txt)
+```
+
+```{r de-volcano, fig.height=10, fig.width=14, results="asis"}
+volcano <- function(d, title, label, lab_n = 10) { d <- d %>% mutate(s = is_sig(.), dir = ifelse(!s, "not significant", ifelse(logFC > 0, "higher in AML", "lower in AML")))
+  ggplot(d, aes(logFC, -log10(FDR), colour = dir)) + geom_scattermore(data = filter(d, !s), pointsize = 2) + geom_point(data = filter(d, s), size = 0.9) +
+    geom_text_repel(data = d %>% filter(s) %>% group_by(dir) %>% slice_min(FDR, n = lab_n, with_ties = FALSE), aes(label = .data[[label]]), size = 3, colour = "black", max.overlaps = Inf) +
+    scale_colour_manual(values = c(`higher in AML` = "firebrick3", `lower in AML` = "steelblue4", `not significant` = "grey75")) + labs(title = title, x = "difference (log2)", y = "-log10 FDR", colour = NULL) }
+wrap_plots(imap(de, ~ volcano(.x, paste(.y, "vs normal"), "gene")), ncol = 3) + plot_layout(guides = "collect") & theme(legend.position = "bottom")
+fig("AML against normal, one panel per comparison. One point per gene; the ten strongest genes each way are named. ", de_txt, weak_txt)
+```
+
+```{r de-heatmap, fig.height=10, fig.width=13, results="asis"}
+# Top genes donor by donor, to show whether a hit is shared or carried by a few.
+g <- de[["All AML"]] %>% filter(is_sig(.), gene %in% rownames(m_geno$y)) %>% slice_min(FDR, n = 40, with_ties = FALSE) %>% arrange(desc(logFC)) %>% pull(gene)
+if (length(g) >= 2) { z <- t(scale(t(edgeR::cpm(m_geno$y, log = TRUE, prior.count = 2)[g, ])))
+  ComplexHeatmap::draw(ComplexHeatmap::Heatmap(z, name = "z-score", cluster_rows = FALSE, cluster_columns = FALSE, column_split = pm$genotype_group, col = circlize::colorRamp2(c(-2, 0, 2), c("#2166AC", "white", "#B2182B")),
+    top_annotation = ComplexHeatmap::HeatmapAnnotation(Genotype = as.character(pm$genotype_group), Run = as.character(pm$run), col = list(Genotype = geno_cols, Run = run_cols[RUNS])), row_names_gp = grid::gpar(fontsize = 8), column_names_gp = grid::gpar(fontsize = 9)))
+  fig("The ", length(g), " genes with the lowest FDR in all AML against normal, per donor. Colour = expression relative to the gene's mean across donors. ", de_txt, weak_txt)
+} else cat("Fewer than two significant genes, so no heatmap.")
+```
+
+```{r de-table, results="asis"}
+# Searchable table, with the two checks side by side.
+add <- function(d, x, nm) if (is.null(x)) d else left_join(d, x %>% transmute(gene, !!nm := ifelse(is_sig(x), "yes", "no")), by = "gene")
+tab("All AML against normal: the 500 genes with the lowest FDR. The last columns say whether the gene is still significant after adjusting for HSC/MPP share or for run. ", de_txt, " All genes and all comparisons: tables/rna_DE_*.csv.")
+de[["All AML"]] %>% filter(is_sig(.)) %>% slice_min(FDR, n = 500, with_ties = FALSE) %>% add(chk[["HSC/MPP share"]], "Holds with HSC share") %>% add(chk$Run, "Holds with run") %>%
+  transmute(Gene = gene, `log2 difference` = round(logFC, 2), FDR = signif(FDR, 2), across(starts_with("Holds"))) %>% show_dt()
+```
+
+## Proteins
+
+### Which background to use
+
+```{r dsb-versions, fig.height=6, fig.width=15, results="asis"}
+# Marker separation and run stability for the three protein versions.
+mc <- R$marker_check %>% mutate(version = factor(version, unique(version)))
+by_marker <- mc %>% group_by(version, marker) %>% summarise(signal = median(gap), auroc = median(auroc), `background spread` = diff(range(background)) / median(gap), .groups = "drop")
+write.csv(mc, file.path(TAB_DIR, "protein_marker_check.csv"), row.names = FALSE)
+v_cols <- c("#1B9E77", "#D95F02", "grey60")
+ggplot(by_marker, aes(reorder(marker, auroc), auroc, colour = version)) + geom_point(size = 2.5, position = position_dodge(0.5)) + coord_flip() + scale_colour_manual(values = v_cols) + geom_hline(yintercept = 0.5, linetype = 3) + labs(x = NULL, y = "AUROC (median over runs)", colour = NULL) +
+ggplot(by_marker, aes(reorder(marker, auroc), signal, colour = version)) + geom_point(size = 2.5, position = position_dodge(0.5)) + coord_flip() + scale_colour_manual(values = v_cols) + labs(x = NULL, y = "signal: positive minus other cells\n(DSB units, median over runs)", colour = NULL) +
+ggplot(by_marker, aes(reorder(marker, auroc), pmin(abs(`background spread`), 3), colour = version)) + geom_point(size = 2.5, position = position_dodge(0.5)) + coord_flip() + scale_colour_manual(values = v_cols) + labs(x = NULL, y = "spread of the background between runs / signal\n(lower is better; capped at 3)", colour = NULL) + plot_layout(guides = "collect")
+fig("Comparison of three protein normalisations on lineage markers. Left: how well a marker separates its own cell types from all other cells within a run (1 = perfectly, 0.5 = not at all). Middle: how far the positive cells sit above the others; the report 53 background gives ", local({ w <- by_marker %>% select(version, marker, signal) %>% pivot_wider(names_from = version, values_from = signal); sprintf("%.0f%%", 100 * median(w[["Joint, report 53 background"]] / w[["Joint, true empty droplets"]])) }), " of the signal obtained with true empty droplets (median marker). Right: how much the marker's background level moves between runs, relative to its signal. Marker and cell-type pairs from report 44; runs with at least 20 cells on each side.")
+```
+
+```{r dsb-background, results="asis"}
+tab("Background droplets used by the two joint versions. 'Real cells' are droplets EmptyDrops called a cell. True empty droplets are few because the pipeline counts antibodies only in droplets with more than 100 RNA molecules.")
+knitr::kable(R$dsb_background$empty %>% select(Run = run, Cells = cells, `True empty droplets` = background) %>%
+  left_join(R$dsb_background$report53 %>% transmute(Run = run, `Report 53 background` = background, `of which real cells` = background_real_cells), by = "Run"), format.args = list(big.mark = ","))
+```
+
+### Proteins by cell type
+
+```{r protein-celltype, fig.height=11, fig.width=12, results="asis"}
+# Mean level of the lineage markers and the AML surface targets per cell type.
+want <- intersect(unique(c(mc$marker, "CD34", "c-Kit", "CD33", "CD123", "CLEC12A", "CD38", "CD45RA", "HLA-DR", "CD47", "CD70", "Tim-3", "CD99", "CD7", "CD64")), rownames(R$protein_celltype))
+ct_n <- table(cells$celltype[cells$has_protein]); ct_use <- intersect(levels(cells$celltype), names(ct_n)[ct_n >= 50])
+h <- R$protein_celltype[want, ct_use]; h <- t(scale(t(h)))
+ComplexHeatmap::draw(ComplexHeatmap::Heatmap(h, name = "z-score", cluster_columns = FALSE, col = circlize::colorRamp2(c(-2, 0, 2), c("#2166AC", "white", "#B2182B")), row_names_gp = grid::gpar(fontsize = 9), column_names_rot = 60))
+fig("Mean protein level per cell type, scaled per protein. Joint DSB with true empty droplets; ", comma(sum(cells$has_protein)), " cells with protein data, cell types with at least 50 cells. Lineage markers of report 44 plus common AML surface targets.")
+```
+
+### AML vs normal
+
+```{r protein-de}
+# Donor medians per cell type, limma ~ run + category (the test set in
+# report 53). Isotypes are left out; biotin drops the runs where its stain
+# failed. A cell type is tested with at least 2 donors on each side.
+pg <- R$protein_groups %>% mutate(category = factor(category, c("Normal", "AML")))
+prot <- setdiff(rownames(R$protein_median), R$isotypes)
+test_ct <- function(ct, proteins, drop_runs = character()) {
+  k <- pg %>% filter(celltype == ct, !run %in% drop_runs) %>% mutate(run = droplevels(factor(run)))
+  if (min(table(k$category)) < 2) return(NULL)
+  d <- if (nlevels(k$run) > 1) model.matrix(~ run + category, k) else model.matrix(~ category, k)
+  if (qr(d)$rank < ncol(d) || nrow(d) - ncol(d) < 2) return(NULL)
+  f <- limma::eBayes(limma::lmFit(R$protein_median[proteins, k$id, drop = FALSE], d), robust = length(proteins) > 10)
+  as_tibble(limma::topTable(f, coef = "categoryAML", number = Inf, sort.by = "none"), rownames = NULL) %>%
+    transmute(protein = proteins, logFC, P.Value, celltype = ct, AML = sum(k$category == "AML"), normal = sum(k$category == "Normal"))
+}
+types <- intersect(names(ct_cols), unique(pg$celltype))
+pde <- bind_rows(map_dfr(types, test_ct, proteins = setdiff(prot, "biotin")), map_dfr(types, test_ct, proteins = "biotin", drop_runs = CFG$biotin_failed_runs))
+if (nrow(pde)) pde <- pde %>% group_by(celltype) %>% mutate(FDR = p.adjust(P.Value, "BH")) %>% ungroup()
+if (nrow(pde)) write.csv(pde, file.path(TAB_DIR, "protein_DE_by_celltype.csv"), row.names = FALSE)
+p_txt <- sprintf("Unit = one donor's median in one cell type (at least %d cells). limma with run and AML/normal in the model; FDR within each cell type. Joint DSB with true empty droplets. Biotin: without %s, where the stain failed.", CFG$min_cells_protein, paste(CFG$biotin_failed_runs, collapse = " and "))
+```
+
+```{r protein-summary, results="asis"}
+tab("Proteins that differ between AML and normal, per cell type. ", p_txt, if (length(setdiff(types, pde$celltype))) paste0(" Not testable (too few donors): ", paste(setdiff(types, pde$celltype), collapse = ", "), ".") else "")
+if (nrow(pde)) knitr::kable(pde %>% group_by(`Cell type` = factor(celltype, types)) %>% summarise(`AML donors` = max(AML), Normals = max(normal), `Higher in AML (FDR < 0.05)` = sum(FDR < CFG$fdr & logFC > 0), `Lower in AML (FDR < 0.05)` = sum(FDR < CFG$fdr & logFC < 0)))
+```
+
+```{r protein-heat, fig.height=11, fig.width=12, results="asis"}
+# Proteins significant in at least one stem, progenitor or myeloid cell type.
+foc <- pde %>% filter(lineage_of(celltype) %in% c("Stem / progenitor", "Myeloid / DC")); sel <- foc %>% filter(FDR < CFG$fdr) %>% group_by(protein) %>% summarise(b = min(FDR)) %>% slice_min(b, n = 45, with_ties = FALSE) %>% pull(protein)
+if (length(sel) >= 2) { print(foc %>% filter(protein %in% sel) %>% ggplot(aes(factor(celltype, types), reorder(protein, logFC), fill = pmax(pmin(logFC, 4), -4))) + geom_tile() + geom_text(aes(label = ifelse(FDR < CFG$fdr, "*", ""))) +
+  scale_fill_gradient2(low = "#2166AC", mid = "white", high = "#B2182B", limits = c(-4, 4)) + labs(x = NULL, y = NULL, fill = "AML - normal\n(DSB units)") + theme(axis.text.x = element_text(angle = 45, hjust = 1)))
+  fig("Proteins that differ between AML and normal in stem, progenitor and myeloid cells (the ", length(sel), " with the lowest FDR). Red = higher in AML; * = FDR < 0.05; colours capped at 4. ", p_txt, weak_txt)
+} else cat("Fewer than two significant proteins in stem, progenitor or myeloid cells, so no figure.")
+```
+
+```{r protein-table, results="asis"}
+tab("Every protein in every tested cell type; sort or search to find a target. ", p_txt)
+pde %>% arrange(FDR) %>% transmute(Protein = protein, `Cell type` = celltype, `AML - normal` = round(logFC, 2), FDR = signif(FDR, 2), `AML donors` = AML, Normals = normal) %>% show_dt()
+```
+
+### Biotin stain per run
+
+```{r biotin, fig.height=5, results="asis"}
+# Stain check: a failed stain has no positive tail.
+if (!is.null(R$biotin)) { print(R$biotin %>% inner_join(select(cells, cell, run), by = "cell") %>% ggplot(aes(biotin, run, fill = run)) + geom_violin(scale = "width") + scale_fill_manual(values = run_cols, guide = "none") + labs(x = "biotin (joint DSB)", y = NULL))
+  fig("Biotin level per run, all cells with protein data. The stain failed in LK1 and LK2, which are left out of every biotin test. LK7 and LK8 were reviewed in report 36.1; later runs need the same review before their biotin values are used.") }
+```
+
+## Malignant cells
+
+```{r cnv, fig.height=9, fig.width=13, results="asis"}
+# Share of each donor's cells called malignant by the two CNV methods.
+cnv <- cells %>% group_by(donor, genotype_group) %>% summarise(CopyKAT = 100 * sum(copykat_call %in% "aneuploid") / sum(copykat_call %in% c("aneuploid", "diploid")), numbat = 100 * sum(numbat_compartment %in% "tumor") / sum(numbat_compartment %in% c("tumor", "normal")),
+  `CopyKAT cells` = sum(copykat_call %in% c("aneuploid", "diploid")), `numbat cells` = sum(numbat_compartment %in% c("tumor", "normal")), .groups = "drop")
+write.csv(cnv, file.path(TAB_DIR, "cnv_calls_per_donor.csv"), row.names = FALSE)
+cnv %>% pivot_longer(c(CopyKAT, numbat)) %>% ggplot(aes(value, factor(donor, rev(DONORS)), fill = genotype_group)) + geom_col() + facet_grid(genotype_group ~ name, scales = "free_y", space = "free_y") + scale_fill_manual(values = geno_cols, guide = "none") + labs(x = "% of called cells labelled malignant", y = NULL) + theme(strip.text.y = element_text(angle = 0))
+rng <- function(m) { v <- na.omit(cnv[[m]][cnv$genotype_group == "Normal"]); if (length(v)) sprintf("%.0f-%.0f%%", min(v), max(v)) else "no calls" }
+fig("Cells called malignant from copy-number changes, per donor. **In healthy donors the same methods label ", rng("CopyKAT"), " (CopyKAT) and ", rng("numbat"), " (numbat) of the cells as malignant**, so these calls cannot be used alone to pick out leukaemic cells. No bar = no call for that donor. Percentages are of cells with a call.")
+```
+
+```{r cnv-table, results="asis"}
+tab("The numbers behind the figure, with how many cells each method could call.")
+cnv %>% mutate(across(c(CopyKAT, numbat), ~ round(.x, 1))) %>% rename(Donor = donor, Genotype = genotype_group, `CopyKAT % malignant` = CopyKAT, `numbat % malignant` = numbat) %>% show_dt(15)
+```
+
+## Methods
+
+The steps, in `scripts/integration/`:
+
+1. **01 Extract** each run's final pipeline object: RNA counts, protein values, cell annotation, raw antibody counts.
+2. **02 Integrate RNA**: merge, normalise, `r comma(CFG$n_hvg)` variable genes, PCA, Harmony on run, UMAP.
+3. **03 Joint DSB**: one protein normalisation over all runs, without clipping. It is recalculated whenever a run is added, so protein values change slightly between versions of this object.
+4. **04 Stem map**: the same recipe on stem/progenitor cells only, clustered at resolution `r CFG$stem_resolution`.
+5. **05 Finalise**: one object, `r sprintf("<code>results/integration/%s/integrated_%s.rds</code>", TAG, TAG)`.
+6. **06 Report**: this page.
+
+Donors and runs are set in `annotation/integration_donors.csv` and `annotation/integration_runs.csv`.
+Tables and PDF figures are in `r sprintf("<code>results/integration/%s/</code>", TAG)`.
+
+```{r session}
+sessionInfo()
+```

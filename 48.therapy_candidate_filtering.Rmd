@@ -1,0 +1,714 @@
+---
+title: "Therapy candidate filtering: AML-specific surface genes, isoforms and RNA-protein agreement"
+subtitle: "Stem/progenitor compartment (script 44 cells, script 45 donors); RNA DE, CITE-seq protein, long-read isoforms and the published proteome database combined"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  sp_cache: "../results/stem_progenitor_umap/cache"
+  de_cache: "../results/cancer_vs_normal_DE/cache"
+  comp_tab: "../results/composition_controlled_DE/tables"
+  joint_cache: "../results/joint_umap/cache"
+  dsb_path: "../results/joint_dsb/joint_dsb_matrix.rds"
+  iso_dir: "../results/isoforms"
+  iso_cache: "../results/isoform_qc/cache"
+  feature_ref: "../annotation/feature_ref.csv"
+  gene_gtf: "../annotation/refdata-gex-GRCh38-2024-A/genes/genes.gtf.gz"
+  protein_db: "../proteome/protein_db"
+  out_dir: "../results/therapy_candidates"
+  # Significance rule, identical to scripts 45 and 47.
+  fdr_cutoff: 0.05
+  logfc_cutoff: 1
+  # "AML-restricted" (stricter than "AML-enriched"): at least 4-fold up AND
+  # the median normal donor below normal_cpm_max CPM in the compartment
+  # pseudobulk, i.e. essentially not expressed in normal stem/progenitors.
+  restricted_logfc: 2
+  normal_cpm_max: 1
+  # CITE-seq: a protein counts as changed at FDR < fdr_cutoff and a shift of
+  # at least this many DSB units in the donor means (DSB is on a log-like
+  # scale where ~1 unit is a clear shift above background; not log2).
+  adt_delta_min: 1
+  # Isoform categories dropped before testing (same as script 46).
+  iso_drop_categories: !r c("UTR")
+  # Safety panel: a candidate "passes" if no normal mature cell type
+  # (non stem/progenitor) of the normal donors exceeds this pseudobulk CPM.
+  # 10 CPM ~ a few transcripts per 1,000 cells at our depth: low, not zero.
+  safety_cpm_max: 10
+  # A normal-donor cell type is shown in the safety panel only with at least
+  # this many cells pooled over the normal donors.
+  safety_min_cells: 20
+  # Established / clinical AML surface targets: flagged, not removed, so
+  # "novel" = not in this list.
+  known_targets: !r c("CD33", "IL3RA", "CLEC12A", "CD34", "KIT", "FLT3", "IL1RAP", "CD47", "LILRB4", "CD38", "CD70", "CD44", "SIGLEC6", "CD7", "ITGAL", "CD123", "TIM3", "HAVCR2", "CD96", "CD99", "FOLR2", "ADGRE2", "CCR1", "LAMP5", "CD19", "CD22", "MS4A1", "CD5", "CD1A", "CD274", "GPR56", "ADGRG1")
+  n_heatmap: 60
+  rebuild: FALSE
+---
+
+```{r setup, include=FALSE}
+# Figures as PNG in the HTML plus a PDF copy with prefix "48_" in the shared
+# figure folder (same convention as scripts 44-47).
+PDF_DIR <- "../results/figures/pdfs"
+dir.create(PDF_DIR, recursive = TRUE, showWarnings = FALSE)
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 7, dev = c("png", "pdf"), dpi = 150,
+                      fig.path = file.path(PDF_DIR, "48_"))
+
+# Packages: edgeR (isoform DE and differential isoform usage), limma (CITE-seq
+# donor means), Seurat for the per-run RNA objects of the safety panel,
+# ComplexHeatmap for the safety heatmap.
+suppressPackageStartupMessages({
+  library(Seurat); library(SeuratObject); library(Matrix); library(edgeR); library(limma); library(data.table)
+  library(dplyr); library(tidyr); library(tibble); library(stringr); library(purrr)
+  library(ggplot2); library(scales); library(DT); library(patchwork); library(ggrepel)
+  library(ComplexHeatmap)
+})
+set.seed(1234)
+theme_set(theme_bw(base_size = 12))
+
+# Output folders.
+OUT_DIR <- params$out_dir; TAB_DIR <- file.path(OUT_DIR, "tables"); CACHE_DIR <- file.path(OUT_DIR, "cache")
+for (d in c(OUT_DIR, TAB_DIR, CACHE_DIR)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+# Shared bespoke cell type palette (Stromal = grey25) and its guard.
+source("lab_archives/7.Benchmarking-cell_type_annotation/00.celltype_palette.R")
+cat_cols <- c(Cancer = "#E31A1C", Normal = "#2171B5")
+route_cols <- c(`A: surface gene` = "#1B9E77", `B: isoform` = "#D95F02", `C: RNA + protein` = "#7570B3")
+
+# Significance rule used throughout, identical to scripts 45 and 47.
+is_up <- function(fdr, lfc, min_lfc = params$logfc_cutoff) !is.na(fdr) & fdr < params$fdr_cutoff & lfc >= min_lfc
+is_down <- function(fdr, lfc, min_lfc = params$logfc_cutoff) !is.na(fdr) & fdr < params$fdr_cutoff & lfc <= -min_lfc
+```
+
+# Aim
+
+Find candidate therapy targets for AML among the stem/progenitor cells. A good
+candidate is **present on the AML cells, absent or low on the normal cells, and
+reachable at the cell surface**. Each source of evidence on its own is weak, so this
+report combines all of them:
+
+| Evidence | Source | What it says |
+|---|---|---|
+| RNA AML vs normal | script 45 (pooled, per genotype, HSC/MPP- and run-adjusted), script 47 (within cell types) | the gene is up in AML, and not just because AML has a different cell mix |
+| CITE-seq protein | joint DSB (script 44 QC), 185 antibodies | the protein is on the surface of *our* cells, AML vs normal |
+| Long-read isoforms | script 46 isoform assay | a specific isoform is up in AML, or its share of the gene shifts |
+| Published proteomes | `proteome/protein_db` (10 studies, 6 AML-vs-healthy DE comparisons) | surface localisation (Bordeleau, CSPA, Triana, de Boer) and protein DE in other cohorts |
+| Normal cell types | all normal-donor cells in the cohort (safety panel) | expression on normal mature blood cells, the main source of on-target toxicity |
+
+The candidates come from three routes:
+
+- **Route A, AML-specific surface gene:** RNA up in AML, surface evidence, and never lower in AML at protein level.
+- **Route B, AML-specific isoform:** a non-canonical isoform up in AML, preferably with a usage shift, in a gene with surface evidence.
+- **Route C, RNA and protein agree:** DE in RNA and in protein (our CITE-seq or the published proteomes), in the same direction.
+
+Candidates from all three routes are merged into one table, scored, and checked
+against the normal cell types. Known AML targets (CD33, CD123, CLEC12A, ...) are
+**flagged, not removed**: they are the positive controls for the filter.
+
+# Conclusions
+
+*To be filled in once the results have been reviewed.*
+
+# 1. Inputs
+
+```{r inputs}
+# Script 45's donor pseudobulk (counts + donor table): the same donors
+# (>= 50 compartment cells) are used for every test below, so all layers are
+# compared on identical donors. Script 44's per-cell table gives the
+# compartment cells.
+pb45 <- readRDS(file.path(params$de_cache, "pseudobulk_rna_donor.rds"))
+pb_meta <- pb45$meta %>% mutate(category = factor(category, levels = c("Normal", "Cancer")))
+used_donors <- pb_meta$donor
+um <- readRDS(file.path(params$sp_cache, "stem_progenitor_umap_cells.rds")) %>%
+  mutate(donor = as.character(donor), celltype = as.character(celltype)) %>% filter(donor %in% used_donors)
+
+# Script 45 and 47 DE results: pooled and per-genotype, HSC/MPP-adjusted,
+# run-adjusted, and the joint within-cell-type model.
+de45     <- readRDS(file.path(params$de_cache, "pseudobulk_rna_DE.rds"))
+de45_hsc <- readRDS(file.path(params$de_cache, "pseudobulk_rna_DE_HSCadjusted.rds"))
+de45_run <- readRDS(file.path(params$de_cache, "pseudobulk_rna_DE_runadjusted_pooled.rds"))
+de47     <- fread(file.path(params$comp_tab, "joint_within_state_DE.csv"))
+
+# Published proteome database: one row per gene (surface tiers, protein DE).
+pdb <- fread(file.path(params$protein_db, "proteome_gene_summary.csv"))
+
+# Gene ID -> symbol from the Cell Ranger reference the RNA was counted
+# against, so the antibody table (Ensembl IDs) maps onto the same symbols as
+# the RNA matrix. awk keeps only the attribute column of gene lines; the IDs
+# are pulled out in R (macOS sed does not understand \t in replacements).
+gene_attr <- readLines(pipe(sprintf("gzip -dc '%s' | awk -F'\\t' '$3==\"gene\"{print $9}'", params$gene_gtf)))
+gene_map <- tibble(gene_id = str_match(gene_attr, 'gene_id "([^"]+)"')[, 2],
+                   gene = str_match(gene_attr, 'gene_name "([^"]+)"')[, 2]) %>%
+  mutate(gene_id = sub("\\..*$", "", gene_id)) %>% filter(!is.na(gene))
+stopifnot(nrow(gene_map) > 30000, !anyDuplicated(gene_map$gene_id))
+
+knitr::kable(pb_meta %>% count(category, genotype_group, name = "donors"),
+             caption = sprintf("Donors used throughout (script 45: >= 50 stem/progenitor cells); %s compartment cells",
+                               comma(nrow(um))))
+```
+
+# 2. Evidence layers
+
+## 2.1 RNA (scripts 45 and 47)
+
+```{r rna-layer}
+# One row per gene tested in script 45's pooled contrast. Expression levels
+# (TMM-normalised CPM per donor) give the "absent in normals" part; the
+# adjusted and within-cell-type fits give robustness to cell mix and batch.
+y45 <- calcNormFactors(DGEList(pb45$counts))
+cpm45 <- cpm(y45)
+is_norm <- pb_meta$category == "Normal"
+expr <- tibble(gene = rownames(cpm45),
+               normal_median_cpm = apply(cpm45[, is_norm, drop = FALSE], 1, median),
+               normal_max_cpm    = apply(cpm45[, is_norm, drop = FALSE], 1, max),
+               aml_median_cpm    = apply(cpm45[, !is_norm, drop = FALSE], 1, median),
+               aml_donors_detected = rowSums(cpm45[, !is_norm, drop = FALSE] >= params$normal_cpm_max))
+
+# Genotype contrasts: in how many genotype groups is the gene significantly
+# up. "Other" has two donors, so it is counted but cannot carry a call alone.
+geno_up <- imap_dfr(de45[setdiff(names(de45), "All AML vs Normal")], ~ .x %>%
+                      filter(is_up(FDR, logFC)) %>% transmute(gene, group = sub(" vs Normal$", "", .y))) %>%
+  group_by(gene) %>% summarise(n_genotypes_up = n(), genotypes_up = paste(group, collapse = ", "), .groups = "drop")
+
+rna <- de45[["All AML vs Normal"]] %>% transmute(gene, rna_logFC = logFC, rna_logCPM = logCPM, rna_FDR = FDR) %>%
+  left_join(expr, by = "gene") %>% left_join(geno_up, by = "gene") %>%
+  left_join(de45_hsc[["All AML vs Normal"]] %>% transmute(gene, hsc_adj_logFC = logFC, hsc_adj_FDR = FDR), by = "gene") %>%
+  left_join(de45_run %>% transmute(gene, run_adj_logFC = logFC, run_adj_FDR = FDR), by = "gene") %>%
+  left_join(de47 %>% transmute(gene, within_state_logFC = logFC, within_state_FDR = FDR), by = "gene") %>%
+  mutate(n_genotypes_up = replace_na(n_genotypes_up, 0L),
+         rna_up = is_up(rna_FDR, rna_logFC), rna_down = is_down(rna_FDR, rna_logFC),
+         # Robustness: still up after each of the three corrections (cell mix
+         # by covariate, batch, and within cell types).
+         up_hsc_adj = is_up(hsc_adj_FDR, hsc_adj_logFC), up_run_adj = is_up(run_adj_FDR, run_adj_logFC),
+         up_within_state = is_up(within_state_FDR, within_state_logFC),
+         n_robust = up_hsc_adj + up_run_adj + up_within_state,
+         rna_tier = case_when(rna_up & rna_logFC >= params$restricted_logfc & normal_median_cpm < params$normal_cpm_max ~ "AML-restricted",
+                              rna_up ~ "AML-enriched", rna_down ~ "down in AML", TRUE ~ "ns"))
+
+knitr::kable(rna %>% count(rna_tier, robust_to_all_3 = n_robust == 3) %>% pivot_wider(names_from = robust_to_all_3, values_from = n, values_fill = 0, names_prefix = "robust_all3_"),
+             caption = sprintf("RNA tiers (pooled AML vs normal). AML-restricted = log2FC >= %g and median normal CPM < %g; robust_all3 = also up after HSC/MPP adjustment, run adjustment and within cell types",
+                               params$restricted_logfc, params$normal_cpm_max))
+```
+
+## 2.2 CITE-seq protein (joint DSB)
+
+The 185 antibodies measure surface protein on the same cells. One value per donor is
+used: the mean joint-DSB value over the donor's compartment cells. Each donor is then
+one replicate in a limma test, AML vs normal. The effect is a **difference in DSB
+units, not a log2 fold change**.
+
+```{r adt-layer}
+# Joint DSB (all six runs normalised together, the version compared in
+# script 44's DSB QC) restricted to compartment cells of the used donors.
+# Isotype controls and the biotin tag are not targets and are removed.
+dsb <- readRDS(params$dsb_path)
+adt_cells <- intersect(um$cell, colnames(dsb$dsb_joint))
+adt_mat <- dsb$dsb_joint[setdiff(rownames(dsb$dsb_joint), c(dsb$isotypes, "biotin")), adt_cells]
+adt_donor <- um$donor[match(adt_cells, um$cell)]
+cat(sprintf("%s of %s compartment cells have joint-DSB values\n", comma(length(adt_cells)), comma(nrow(um))))
+
+# Donor means (proteins x donors), then limma ~ category with robust eBayes.
+D <- Matrix::sparse.model.matrix(~ 0 + d, data.frame(d = factor(adt_donor, levels = used_donors)))
+adt_means <- as.matrix(adt_mat %*% D) / rep(colSums(D), each = nrow(adt_mat))
+colnames(adt_means) <- used_donors
+design_adt <- model.matrix(~ category, pb_meta)
+fit_adt <- eBayes(lmFit(adt_means, design_adt), robust = TRUE)
+adt_de <- topTable(fit_adt, coef = "categoryCancer", number = Inf) %>% rownames_to_column("adt") %>%
+  transmute(adt, adt_delta = logFC, adt_FDR = adj.P.Val,
+            adt_normal_mean = rowMeans(adt_means[adt, is_norm, drop = FALSE]),
+            adt_aml_mean = rowMeans(adt_means[adt, !is_norm, drop = FALSE]))
+
+# Antibody -> gene symbol via the feature reference's Ensembl ID. A protein
+# made of several chains (e.g. HLA-DR_DP_DQ) maps to the one ID listed.
+fref <- fread(params$feature_ref) %>% transmute(adt = id, gene_id = ensembl_id)
+adt_de <- adt_de %>% left_join(fref, by = "adt") %>% left_join(gene_map, by = "gene_id") %>%
+  mutate(adt_up = is_up(adt_FDR, adt_delta, params$adt_delta_min), adt_down = is_down(adt_FDR, adt_delta, params$adt_delta_min))
+if (any(is.na(adt_de$gene))) cat("Antibodies without a gene symbol:", paste(adt_de$adt[is.na(adt_de$gene)], collapse = ", "), "\n")
+write.csv(adt_de, file.path(TAB_DIR, "cite_seq_AML_vs_normal.csv"), row.names = FALSE)
+# Gene-level view (a gene with two antibodies keeps the stronger AML shift).
+adt_gene <- adt_de %>% filter(!is.na(gene)) %>% group_by(gene) %>% slice_max(abs(adt_delta), n = 1, with_ties = FALSE) %>% ungroup()
+
+knitr::kable(adt_de %>% summarise(antibodies = n(), up_in_AML = sum(adt_up), down_in_AML = sum(adt_down)),
+             caption = sprintf("CITE-seq: FDR < %g and |delta DSB| >= %g", params$fdr_cutoff, params$adt_delta_min))
+```
+
+```{r adt-volcano, fig.height=6.5, fig.width=9}
+# Volcano of the antibody panel; every significant antibody labelled.
+adt_plot <- adt_de %>% mutate(sig = case_when(adt_up ~ "up in AML", adt_down ~ "down in AML", TRUE ~ "ns"))
+ggplot(adt_plot, aes(adt_delta, -log10(adt_FDR), colour = sig)) + geom_point(size = 1.5) +
+  geom_text_repel(data = adt_plot %>% filter(sig != "ns"), aes(label = adt), size = 3, max.overlaps = 50, colour = "black") +
+  scale_colour_manual(values = c(`up in AML` = "firebrick3", `down in AML` = "steelblue4", ns = "grey70")) +
+  geom_vline(xintercept = c(-1, 1) * params$adt_delta_min, linetype = 3) + geom_hline(yintercept = -log10(params$fdr_cutoff), linetype = 3) +
+  labs(x = "difference in mean DSB (AML - normal)", y = "-log10 FDR", colour = NULL,
+       title = "CITE-seq surface protein, AML vs normal stem/progenitors (donor means)")
+```
+
+## 2.3 Published proteomes
+
+```{r pdb-layer}
+# Columns used from the protein database, renamed with a "pdb_" prefix.
+# Surface evidence = confident_surface (Bordeleau SPAT >= 8, CSPA
+# high-confidence, Triana Abseq, de Boer PM list) or a Bordeleau SPAT >= 8 hit.
+pdb_g <- pdb %>% transmute(gene, pdb_confident_surface = confident_surface, pdb_bordeleau_surface = Bordeleau_surface,
+                           pdb_bordeleau_pct_AML = Bordeleau_surface_pct_AML, pdb_bordeleau_class = Bordeleau_AML_surface_class,
+                           pdb_CSPA = CSPA_category, pdb_n_studies_up = n_studies_DE_up, pdb_n_studies_down = n_studies_DE_down,
+                           pdb_n_global_AML = n_global_AML_datasets) %>%
+  mutate(across(c(pdb_confident_surface, pdb_bordeleau_surface), ~ replace_na(as.logical(.x), FALSE)),
+         across(c(pdb_n_studies_up, pdb_n_studies_down), ~ replace_na(as.integer(.x), 0L)),
+         pdb_up = pdb_n_studies_up > 0 & pdb_n_studies_down == 0,
+         pdb_down = pdb_n_studies_down > 0 & pdb_n_studies_up == 0)
+cat(sprintf("%s genes in the database; %s with surface evidence; %s up vs healthy in >= 1 study and down in none\n",
+            comma(nrow(pdb_g)), comma(sum(pdb_g$pdb_confident_surface | pdb_g$pdb_bordeleau_surface)), comma(sum(pdb_g$pdb_up))))
+```
+
+## 2.4 One table per gene
+
+```{r gene-table}
+# Every RNA-tested gene with its protein layers. Surface evidence = published
+# surface tiers OR on our CITE-seq panel (an antibody against it stains
+# live cells, so the epitope is extracellular).
+genes <- rna %>% left_join(pdb_g, by = "gene") %>%
+  left_join(adt_gene %>% select(gene, adt, adt_delta, adt_FDR, adt_normal_mean, adt_aml_mean, adt_up, adt_down), by = "gene") %>%
+  mutate(across(c(pdb_confident_surface, pdb_bordeleau_surface, pdb_up, pdb_down, adt_up, adt_down), ~ replace_na(.x, FALSE)),
+         across(c(pdb_n_studies_up, pdb_n_studies_down), ~ replace_na(.x, 0L)),
+         on_cite_panel = !is.na(adt),
+         surface_evidence = pdb_confident_surface | pdb_bordeleau_surface | on_cite_panel,
+         known_target = gene %in% params$known_targets)
+knitr::kable(genes %>% summarise(genes = n(), surface_evidence = sum(surface_evidence), rna_up = sum(rna_up),
+                                 rna_up_and_surface = sum(rna_up & surface_evidence), on_cite_panel = sum(on_cite_panel)),
+             caption = "Genes tested in RNA, and how many carry each kind of evidence")
+```
+
+# 3. Route A: AML-specific surface genes
+
+Rule: **RNA up in AML** (script 45 pooled) **and surface evidence** (published tier or
+CITE-seq panel) **and never lower in AML at protein level** (not down in our CITE-seq,
+and down in no published comparison).
+
+Presence on normal stem/progenitors is **not** a hard filter. Most validated AML
+targets are also on normal HSPCs (see the protein database report). It sets the tier
+instead: *AML-restricted* (median normal donor < `r params$normal_cpm_max` CPM, at least
+`r 2^params$restricted_logfc`-fold) versus *AML-enriched*.
+
+```{r route-a}
+# Route A candidates, sorted by tier, robustness and RNA FDR.
+route_a <- genes %>% filter(rna_up, surface_evidence, !adt_down, pdb_n_studies_down == 0) %>%
+  arrange(rna_tier != "AML-restricted", desc(n_robust), rna_FDR)
+write.csv(route_a, file.path(TAB_DIR, "routeA_surface_genes.csv"), row.names = FALSE)
+knitr::kable(route_a %>% count(rna_tier, n_robust, known_target), caption = "Route A candidates by tier, robustness (0-3) and known-target flag")
+DT::datatable(route_a %>% transmute(gene, rna_tier, known_target, rna_logFC = round(rna_logFC, 2), rna_FDR = signif(rna_FDR, 3),
+                                    normal_median_cpm = round(normal_median_cpm, 2), aml_median_cpm = round(aml_median_cpm, 1),
+                                    n_robust, n_genotypes_up, genotypes_up, adt, adt_delta = round(adt_delta, 2),
+                                    pdb_confident_surface, pdb_bordeleau_pct_AML, pdb_n_studies_up),
+              rownames = FALSE, filter = "top", options = list(pageLength = 15, scrollX = TRUE), caption = "Route A: AML-specific surface genes")
+```
+
+```{r route-a-plot, fig.height=7, fig.width=10}
+# Effect size against normal expression for every RNA-up surface gene: the
+# top-left corner (large AML effect, ~0 normal expression) is where the
+# AML-restricted candidates sit. Known targets labelled in black, the 15
+# strongest novel AML-restricted genes in red.
+lab <- bind_rows(route_a %>% filter(known_target),
+                 route_a %>% filter(!known_target, rna_tier == "AML-restricted") %>% slice_min(rna_FDR, n = 15, with_ties = FALSE))
+ggplot(route_a, aes(normal_median_cpm + 0.1, rna_logFC, colour = rna_tier, size = n_robust)) + geom_point(alpha = 0.7) +
+  geom_text_repel(data = lab, aes(normal_median_cpm + 0.1, rna_logFC, label = gene), inherit.aes = FALSE,
+                  size = 3, max.overlaps = 40, colour = "black") +
+  geom_vline(xintercept = params$normal_cpm_max + 0.1, linetype = 3) + geom_hline(yintercept = params$restricted_logfc, linetype = 3) +
+  scale_x_log10() + scale_size_continuous(range = c(1, 3.5), breaks = 0:3, name = "robust\n(0-3)") +
+  scale_colour_manual(values = c(`AML-restricted` = "firebrick3", `AML-enriched` = "darkorange")) +
+  labs(x = "median normal-donor CPM + 0.1 (compartment pseudobulk)", y = "log2FC AML / normal", colour = "tier",
+       title = "Route A: surface genes up in AML")
+```
+
+# 4. Route B: AML-specific surface isoforms
+
+The long-read isoform counts (script 46, UTR-only isoforms removed) are summed per
+donor over the same compartment cells and donors. Two tests are run on them:
+
+1. **Isoform DE:** edgeR quasi-likelihood test, AML vs normal, isoform by isoform. This asks whether the isoform is up.
+2. **Differential isoform usage:** `diffSpliceDGE`, which asks whether the isoform's share of its gene changes, i.e. it moves more than the gene's other isoforms. This picks out an AML isoform even when the gene total is flat.
+
+A Route B candidate is a **non-canonical isoform** (annotated alternative or novel
+isoform of a known gene) that is **up in AML** and either **gains usage** or sits in a
+gene that is **not up at the gene level**. In both cases the isoform carries a signal
+the gene-level test misses. The gene must also have **surface evidence**.
+
+Isoforms with **intron retention** are flagged rather than removed: they usually do
+not make a surface protein (premature stop or nuclear retention). Whether a particular
+isoform keeps the extracellular and transmembrane parts of its protein is **not tested
+here**, because that needs an ORF and topology prediction per isoform (see
+*Limitations*).
+
+```{r iso-pseudobulk}
+# Isoform pseudobulk per donor over the compartment cells, cached. The
+# full matrix (script 46 cache, all isoforms x joint cells) is read once,
+# UTR-only isoforms dropped, cells restricted, then summed per donor.
+ISO_PB_PATH <- file.path(CACHE_DIR, "isoform_pseudobulk_compartment.rds")
+iso_class <- fread(file.path(params$iso_dir, "isoform_classification.tsv.gz"))
+if (!file.exists(ISO_PB_PATH) || params$rebuild) {
+  counts_all <- readRDS(file.path(params$iso_cache, "isoform_counts_all.rds"))
+  keep_iso <- rownames(counts_all) %in% iso_class$merged_id[!iso_class$category %in% params$iso_drop_categories]
+  iso_cells <- intersect(um$cell, colnames(counts_all))
+  m <- counts_all[keep_iso, iso_cells]; rm(counts_all); invisible(gc(verbose = FALSE))
+  Di <- Matrix::sparse.model.matrix(~ 0 + d, data.frame(d = factor(um$donor[match(iso_cells, um$cell)], levels = used_donors)))
+  pb_iso <- as.matrix(m %*% Di); colnames(pb_iso) <- used_donors
+  saveRDS(list(counts = pb_iso, n_cells = length(iso_cells)), ISO_PB_PATH); rm(m); invisible(gc(verbose = FALSE))
+}
+iso_pb <- readRDS(ISO_PB_PATH)
+cat(sprintf("%s isoforms x %d donors from %s compartment cells\n", comma(nrow(iso_pb$counts)), ncol(iso_pb$counts), comma(iso_pb$n_cells)))
+```
+
+```{r iso-de}
+# Isoform annotation with the same four classes as script 46.
+iso_ann <- iso_class %>%
+  mutate(iso_type = case_when(category == "novel_gene" ~ "novel gene", novel ~ "novel isoform (known gene)",
+                              category == "canonical" ~ "canonical", TRUE ~ "annotated non-canonical")) %>%
+  select(merged_id, gene_id, gene_name, iso_type, category, n_exons, intron_retention, truncated, novel_junction)
+ann <- iso_ann[match(rownames(iso_pb$counts), iso_ann$merged_id), ]
+stopifnot(identical(ann$merged_id, rownames(iso_pb$counts)))
+
+# edgeR QL on isoforms, same settings as script 45. The counts are fractional
+# (reads split between compatible isoforms), which edgeR accepts.
+y_iso <- DGEList(iso_pb$counts, genes = as.data.frame(ann))
+y_iso <- y_iso[filterByExpr(y_iso, group = pb_meta$category), , keep.lib.sizes = FALSE]
+y_iso <- calcNormFactors(y_iso)
+design_iso <- model.matrix(~ category, pb_meta)
+y_iso <- estimateDisp(y_iso, design_iso)
+fit_iso <- glmQLFit(y_iso, design_iso, robust = TRUE)
+iso_de <- topTags(glmQLFTest(fit_iso, coef = "categoryCancer"), n = Inf)$table %>%
+  transmute(merged_id, iso_logFC = logFC, iso_logCPM = logCPM, iso_FDR = FDR)
+
+# Differential usage (new in this project): diffSpliceDGE treats isoforms as
+# the "exons" of their gene and tests each one's log-fold-change against the
+# rest of its gene. Only genes with >= 2 isoforms after filtering are tested.
+# Per-isoform p values are BH-adjusted across all tested isoforms (what
+# topSpliceDGE(test = "exon") does).
+sp <- diffSpliceDGE(fit_iso, coef = "categoryCancer", geneid = "gene_id", exonid = "merged_id", verbose = FALSE)
+iso_use <- tibble(merged_id = sp$genes$merged_id, usage_logFC = sp$coefficients, usage_p = sp$exon.p.value) %>%
+  mutate(usage_FDR = p.adjust(usage_p, "BH"))
+
+# Expression of each isoform in normal and AML donors (TMM CPM).
+icpm <- cpm(y_iso)
+iso_expr <- tibble(merged_id = rownames(icpm),
+                   iso_normal_median_cpm = apply(icpm[, is_norm, drop = FALSE], 1, median),
+                   iso_aml_median_cpm = apply(icpm[, !is_norm, drop = FALSE], 1, median))
+
+iso <- as_tibble(y_iso$genes) %>% left_join(iso_de, by = "merged_id") %>% left_join(iso_use, by = "merged_id") %>%
+  left_join(iso_expr, by = "merged_id") %>% rename(gene = gene_name) %>%
+  left_join(genes %>% select(gene, rna_logFC, rna_FDR, rna_up, surface_evidence, pdb_confident_surface, on_cite_panel, adt_down, pdb_n_studies_down, known_target), by = "gene") %>%
+  mutate(iso_up = is_up(iso_FDR, iso_logFC),
+         usage_up = !is.na(usage_FDR) & usage_FDR < params$fdr_cutoff & usage_logFC > 0,
+         iso_restricted = iso_up & iso_logFC >= params$restricted_logfc & iso_normal_median_cpm < params$normal_cpm_max)
+write.csv(iso, file.path(TAB_DIR, "isoform_DE_and_usage.csv"), row.names = FALSE)
+
+knitr::kable(iso %>% group_by(iso_type) %>% summarise(tested = n(), up_in_AML = sum(iso_up), usage_gain = sum(usage_up),
+                                                      up_and_usage_gain = sum(iso_up & usage_up), AML_restricted = sum(iso_restricted), .groups = "drop"),
+             caption = sprintf("Isoforms tested, by class; %s genes tested for usage", comma(length(unique(sp$genes$gene_id)))))
+```
+
+```{r route-b}
+# Route B: non-canonical isoform up in AML, with a usage gain or in a gene
+# that is not up at gene level, in a surface gene, never lower at protein
+# level. Novel genes have no symbol and so no surface evidence; their AML-up
+# isoforms are listed separately below.
+route_b <- iso %>% filter(iso_type %in% c("annotated non-canonical", "novel isoform (known gene)"), iso_up,
+                          usage_up | !replace_na(rna_up, FALSE),
+                          replace_na(surface_evidence, FALSE), !replace_na(adt_down, FALSE), replace_na(pdb_n_studies_down, 0L) == 0) %>%
+  arrange(desc(iso_restricted), desc(usage_up), iso_FDR)
+write.csv(route_b, file.path(TAB_DIR, "routeB_surface_isoforms.csv"), row.names = FALSE)
+DT::datatable(route_b %>% transmute(merged_id, gene, iso_type, category, intron_retention, known_target,
+                                    iso_logFC = round(iso_logFC, 2), iso_FDR = signif(iso_FDR, 3),
+                                    usage_logFC = round(usage_logFC, 2), usage_FDR = signif(usage_FDR, 3),
+                                    iso_normal_median_cpm = round(iso_normal_median_cpm, 2), iso_aml_median_cpm = round(iso_aml_median_cpm, 1),
+                                    gene_rna_logFC = round(rna_logFC, 2), iso_restricted),
+              rownames = FALSE, filter = "top", options = list(pageLength = 15, scrollX = TRUE),
+              caption = "Route B: non-canonical isoforms up in AML in surface genes")
+```
+
+```{r route-b-plot, fig.height=6.5, fig.width=10}
+# Isoform effect against gene effect for the non-canonical isoforms of
+# surface genes: points above the diagonal rise more than their gene does.
+# Route B candidates highlighted and the 20 strongest labelled.
+pb_df <- iso %>% filter(iso_type %in% c("annotated non-canonical", "novel isoform (known gene)"), replace_na(surface_evidence, FALSE), !is.na(rna_logFC)) %>%
+  mutate(route_b = merged_id %in% route_b$merged_id)
+ggplot(pb_df %>% arrange(route_b), aes(rna_logFC, iso_logFC, colour = route_b)) + geom_point(size = 0.8, alpha = 0.7) +
+  geom_abline(linetype = 3) + geom_hline(yintercept = 0, colour = "grey60") + geom_vline(xintercept = 0, colour = "grey60") +
+  geom_text_repel(data = route_b %>% filter(!is.na(rna_logFC)) %>% slice_min(iso_FDR, n = 20, with_ties = FALSE),
+                  aes(rna_logFC, iso_logFC, label = paste(gene, merged_id, sep = "\n")), inherit.aes = FALSE,
+                  size = 2.6, colour = "black", max.overlaps = 40) +
+  scale_colour_manual(values = c(`TRUE` = route_cols[["B: isoform"]], `FALSE` = "grey75"), name = "Route B") +
+  labs(x = "gene log2FC (script 45)", y = "isoform log2FC", title = "Non-canonical isoforms of surface genes: isoform vs gene effect")
+```
+
+```{r novel-gene-isoforms}
+# AML-up isoforms of novel loci (no gene symbol, so no surface annotation
+# possible): listed for follow-up with ORF prediction.
+novel_up <- iso %>% filter(iso_type == "novel gene", iso_up) %>% arrange(desc(iso_restricted), iso_FDR)
+write.csv(novel_up, file.path(TAB_DIR, "novel_gene_isoforms_up_in_AML.csv"), row.names = FALSE)
+cat(sprintf("%d isoforms of novel genes are up in AML (%d AML-restricted); written to novel_gene_isoforms_up_in_AML.csv\n",
+            nrow(novel_up), sum(novel_up$iso_restricted)))
+```
+
+# 5. Route C: RNA and protein agree
+
+A gene is **concordant** when it is significant in RNA (script 45 pooled) and in at
+least one protein source in the same direction. The protein sources are our CITE-seq,
+or the published comparisons (up, or down, in at least one study and the opposite in
+none). Concordant-up genes are candidates. Concordant-down genes are listed too: they
+are markers the AML cells lose, which are useful for gating, not targeting. Unlike
+routes A and B, Route C does **not** require surface evidence. It is the broad
+"RNA backed by protein" list, and the surface flag is shown as a column.
+
+```{r route-c}
+# Concordance class per gene that has any protein measurement.
+conc <- genes %>% filter(on_cite_panel | !is.na(pdb_n_global_AML) | pdb_n_studies_up > 0 | pdb_n_studies_down > 0) %>%
+  mutate(protein_up = adt_up | pdb_up, protein_down = adt_down | pdb_down,
+         concordance = case_when(rna_up & protein_up & !protein_down ~ "concordant up",
+                                 rna_down & protein_down & !protein_up ~ "concordant down",
+                                 (rna_up & protein_down) | (rna_down & protein_up) ~ "discordant",
+                                 rna_up | rna_down ~ "RNA only",
+                                 protein_up | protein_down ~ "protein only", TRUE ~ "neither"),
+         protein_source = case_when(adt_up | adt_down ~ if_else(pdb_up | pdb_down, "CITE-seq + published", "CITE-seq"),
+                                    pdb_up | pdb_down ~ "published", TRUE ~ NA_character_))
+route_c <- conc %>% filter(concordance == "concordant up") %>% arrange(desc(adt_up), desc(pdb_n_studies_up), rna_FDR)
+write.csv(conc %>% filter(concordance != "neither"), file.path(TAB_DIR, "rna_protein_concordance.csv"), row.names = FALSE)
+write.csv(route_c, file.path(TAB_DIR, "routeC_rna_protein_concordant_up.csv"), row.names = FALSE)
+knitr::kable(conc %>% count(concordance, protein_source) %>% pivot_wider(names_from = protein_source, values_from = n, values_fill = 0),
+             caption = "Genes with protein data, by RNA-protein concordance and protein source")
+```
+
+```{r route-c-plot, fig.height=6.5, fig.width=13}
+# Left: RNA log2FC against CITE-seq delta for every antibody-mapped gene
+# (the cleanest comparison: same cells, same donors). Right: RNA log2FC
+# against the number of published studies up minus down.
+p_adt <- conc %>% filter(on_cite_panel) %>%
+  ggplot(aes(rna_logFC, adt_delta, colour = concordance)) + geom_point(size = 1.6) +
+  geom_text_repel(data = ~ filter(.x, concordance %in% c("concordant up", "concordant down", "discordant")), aes(label = gene), size = 2.8, max.overlaps = 40, colour = "black") +
+  geom_hline(yintercept = 0, colour = "grey60") + geom_vline(xintercept = 0, colour = "grey60") +
+  labs(x = "RNA log2FC (script 45)", y = "CITE-seq delta DSB", title = "Our cells: RNA vs surface protein",
+       subtitle = sprintf("Pearson r = %.2f over %d genes", with(filter(conc, on_cite_panel), cor(rna_logFC, adt_delta, use = "complete.obs")), sum(conc$on_cite_panel)))
+p_pdb <- conc %>% filter(pdb_n_studies_up + pdb_n_studies_down > 0) %>%
+  ggplot(aes(rna_logFC, pdb_n_studies_up - pdb_n_studies_down, colour = concordance)) + geom_jitter(height = 0.15, width = 0, size = 0.8, alpha = 0.7) +
+  geom_hline(yintercept = 0, colour = "grey60") + geom_vline(xintercept = 0, colour = "grey60") +
+  labs(x = "RNA log2FC (script 45)", y = "published studies up - down", title = "Published AML-vs-healthy proteomes")
+conc_cols <- c(`concordant up` = "firebrick3", `concordant down` = "steelblue4", discordant = "darkorange", `RNA only` = "grey50", `protein only` = "grey70", neither = "grey88")
+(p_adt + p_pdb) + plot_layout(guides = "collect") & scale_colour_manual(values = conc_cols, name = NULL)
+```
+
+```{r route-c-table}
+DT::datatable(route_c %>% transmute(gene, surface_evidence, known_target, rna_tier, rna_logFC = round(rna_logFC, 2), rna_FDR = signif(rna_FDR, 3),
+                                    n_robust, protein_source, adt, adt_delta = round(adt_delta, 2), pdb_n_studies_up, pdb_n_studies_down),
+              rownames = FALSE, filter = "top", options = list(pageLength = 15, scrollX = TRUE),
+              caption = "Route C: concordant up (RNA and protein both higher in AML)")
+```
+
+# 6. Safety panel: expression on normal cell types
+
+The compartment comparison only covers normal stem/progenitors. For a target, the
+bigger risk is expression on normal **mature** blood cells. For every candidate from
+routes A to C, RNA is summed over **all cells of the normal donors**, per broad cell
+type, from the per-run objects. The CITE-seq value is also given where an antibody
+exists. A candidate passes the safety check if no normal mature cell type (lymphoid,
+myeloid/DC, erythroid) exceeds `r params$safety_cpm_max` CPM.
+
+Bone marrow cells only are covered here. Other normal tissues need an external atlas
+(GTEx / HPA / Tabula Sapiens); see *Limitations*.
+
+```{r candidates-union}
+# Union of route candidates at gene level, with which routes support each.
+route_genes <- bind_rows(tibble(gene = route_a$gene, route = "A: surface gene"),
+                         tibble(gene = unique(route_b$gene), route = "B: isoform"),
+                         tibble(gene = route_c$gene, route = "C: RNA + protein")) %>% distinct()
+cand_genes <- unique(route_genes$gene)
+cat(sprintf("%d candidate genes (A: %d, B: %d, C: %d)\n", length(cand_genes), sum(route_genes$route == "A: surface gene"),
+            sum(route_genes$route == "B: isoform"), sum(route_genes$route == "C: RNA + protein")))
+```
+
+```{r safety-rna}
+# Per run: read the slim RNA object, keep cohort cells (script 44 cell
+# table: the filtered cohort, all cell types), and sum the candidate genes'
+# counts and each cell's library size per donor x cell type. Only those
+# sums are kept, so one run is in memory at a time. Cached on the gene set.
+SAFE_PATH <- file.path(CACHE_DIR, "safety_pseudobulk.rds")
+md_all <- readRDS(file.path(params$sp_cache, "cohort_cells_md.rds")) %>% mutate(celltype = as.character(celltype))
+safe <- if (file.exists(SAFE_PATH) && !params$rebuild) readRDS(SAFE_PATH) else NULL
+if (is.null(safe) || !setequal(safe$genes, cand_genes)) {
+  parts <- map(paste0("LK", 1:6), function(r) {
+    o <- readRDS(file.path(params$joint_cache, paste0("slim_", r, ".rds")))
+    o <- RenameCells(o, add.cell.id = r)
+    keep <- intersect(colnames(o), md_all$cell)
+    cnt <- LayerData(o, assay = "RNA", layer = "counts")[, keep]; rm(o); invisible(gc(verbose = FALSE))
+    key <- md_all %>% slice(match(keep, cell)) %>% transmute(k = paste(donor, celltype, sep = "||"))
+    K <- Matrix::sparse.model.matrix(~ 0 + k, key); colnames(K) <- sub("^k", "", colnames(K))
+    # Candidate genes x keys, zero rows for any gene absent from this run.
+    g <- intersect(cand_genes, rownames(cnt))
+    m <- matrix(0, length(cand_genes), ncol(K), dimnames = list(cand_genes, colnames(K)))
+    m[g, ] <- as.matrix(cnt[g, , drop = FALSE] %*% K)
+    list(counts = m, lib = setNames(as.vector(colSums(cnt) %*% K), colnames(K)), n = setNames(colSums(K), colnames(K)))
+  })
+  # Combine runs: columns with the same donor x cell type key are summed
+  # (rowsum on the transpose), in case a donor appears in more than one run.
+  cm <- do.call(cbind, map(parts, "counts"))
+  sum_named <- function(v) { x <- unlist(unname(v)); tapply(x, names(x), sum) }
+  safe <- list(genes = cand_genes, counts = t(rowsum(t(cm), colnames(cm))),
+               lib = sum_named(map(parts, "lib")), n = sum_named(map(parts, "n")))
+  saveRDS(safe, SAFE_PATH)
+}
+
+# Pool the normal donors per cell type: CPM = summed counts / summed library
+# size. Cell types with fewer than safety_min_cells normal cells are dropped.
+key_df <- tibble(key = colnames(safe$counts)) %>% separate(key, c("donor", "celltype"), sep = "\\|\\|", remove = FALSE) %>%
+  left_join(md_all %>% distinct(donor, category), by = "donor")
+nk <- key_df %>% filter(category == "Normal")
+ct_lev <- intersect(rev(celltype_order), unique(nk$celltype))
+pool <- function(keys) list(counts = rowSums(safe$counts[, keys, drop = FALSE]), lib = sum(safe$lib[keys]), n = sum(safe$n[keys]))
+normal_ct <- map(set_names(ct_lev), ~ pool(nk$key[nk$celltype == .x]))
+normal_ct <- normal_ct[map_dbl(normal_ct, "n") >= params$safety_min_cells]
+safety_cpm <- sapply(normal_ct, function(p) 1e6 * p$counts / p$lib)
+mature_types <- colnames(safety_cpm)[lineage_of(colnames(safety_cpm)) %in% c("Myeloid / DC", "Lymphoid", "Erythroid")]
+safety <- tibble(gene = rownames(safety_cpm),
+                 normal_mature_max_cpm = apply(safety_cpm[, mature_types, drop = FALSE], 1, max),
+                 normal_mature_max_type = mature_types[apply(safety_cpm[, mature_types, drop = FALSE], 1, which.max)],
+                 normal_stem_max_cpm = apply(safety_cpm[, setdiff(colnames(safety_cpm), mature_types), drop = FALSE], 1, max)) %>%
+  mutate(safety_pass = normal_mature_max_cpm <= params$safety_cpm_max)
+knitr::kable(tibble(`normal cell type` = names(normal_ct), cells = map_dbl(normal_ct, "n"), lineage = lineage_of(names(normal_ct))),
+             caption = sprintf("Normal-donor cell types in the safety panel (>= %d cells)", params$safety_min_cells))
+```
+
+```{r safety-adt}
+# CITE-seq on the same normal cell types: mean joint DSB per cell type over
+# all normal-donor cells, for antibody-mapped candidates. Max over mature
+# types is the protein-level safety number.
+nd_cells <- md_all %>% filter(category == "Normal", cell %in% colnames(dsb$dsb_joint), celltype %in% colnames(safety_cpm))
+cand_adt <- adt_de %>% filter(gene %in% cand_genes) %>% distinct(adt, gene)
+if (nrow(cand_adt)) {
+  Dn <- Matrix::sparse.model.matrix(~ 0 + ct, data.frame(ct = factor(nd_cells$celltype, levels = colnames(safety_cpm))))
+  adt_ct <- as.matrix(dsb$dsb_joint[cand_adt$adt, nd_cells$cell, drop = FALSE] %*% Dn) / rep(colSums(Dn), each = nrow(cand_adt))
+  colnames(adt_ct) <- colnames(safety_cpm)
+  # Mature types with DSB cells only (a type with no CITE cells gives NaN).
+  mt <- intersect(mature_types, colnames(adt_ct)[colSums(Dn) > 0])
+  adt_safe <- tibble(gene = cand_adt$gene, adt_normal_mature_max_dsb = apply(adt_ct[, mt, drop = FALSE], 1, max),
+                     adt_normal_mature_max_type = mt[apply(adt_ct[, mt, drop = FALSE], 1, which.max)]) %>%
+    group_by(gene) %>% slice_max(adt_normal_mature_max_dsb, n = 1, with_ties = FALSE) %>% ungroup()
+  safety <- safety %>% left_join(adt_safe, by = "gene")
+}
+write.csv(safety, file.path(TAB_DIR, "safety_normal_celltypes.csv"), row.names = FALSE)
+```
+
+# 7. Combined candidate table
+
+One row per candidate gene. The **score** counts the independent pieces of evidence, one point each:
+
+- RNA AML-restricted (not just enriched);
+- robust to all three corrections (HSC/MPP fraction, run, within cell type);
+- up in at least two genotype groups;
+- surface protein up in our CITE-seq;
+- up in at least one published proteome comparison;
+- detected on the surface in at least 50% of Bordeleau's 100 AML specimens;
+- an AML-up isoform from Route B;
+- passes the normal-cell-type safety check.
+
+The score orders the list for review. It is not a probability. Known targets are kept
+and flagged, so they show where validated targets land.
+
+```{r combined}
+# Best Route B isoform per gene (strongest restricted, then lowest FDR).
+best_iso <- route_b %>% group_by(gene) %>% arrange(desc(iso_restricted), iso_FDR, .by_group = TRUE) %>% slice(1) %>% ungroup() %>%
+  transmute(gene, best_isoform = merged_id, isoform_type = iso_type, isoform_logFC = round(iso_logFC, 2), isoform_usage_logFC = round(usage_logFC, 2),
+            isoform_intron_retention = intron_retention)
+combined <- route_genes %>% group_by(gene) %>% summarise(routes = paste(sort(route), collapse = " | "), n_routes = n(), .groups = "drop") %>%
+  left_join(genes, by = "gene") %>% left_join(best_iso, by = "gene") %>% left_join(safety, by = "gene") %>%
+  mutate(ev_restricted = rna_tier == "AML-restricted", ev_robust = n_robust == 3, ev_genotypes = n_genotypes_up >= 2,
+         ev_cite = adt_up, ev_published = pdb_n_studies_up > 0, ev_bordeleau = replace_na(pdb_bordeleau_pct_AML >= 50, FALSE),
+         ev_isoform = !is.na(best_isoform), ev_safety = replace_na(safety_pass, FALSE),
+         score = ev_restricted + ev_robust + ev_genotypes + ev_cite + ev_published + ev_bordeleau + ev_isoform + ev_safety) %>%
+  arrange(desc(score), desc(n_routes), rna_FDR)
+write.csv(combined, file.path(TAB_DIR, "therapy_candidates_combined.csv"), row.names = FALSE)
+saveRDS(combined, file.path(CACHE_DIR, "therapy_candidates_combined.rds"))
+
+DT::datatable(combined %>% transmute(gene, score, routes, known_target, surface_evidence, rna_tier,
+                                     rna_logFC = round(rna_logFC, 2), rna_FDR = signif(rna_FDR, 3), normal_median_cpm = round(normal_median_cpm, 2),
+                                     n_robust, n_genotypes_up, adt, adt_delta = round(adt_delta, 2), pdb_n_studies_up, pdb_bordeleau_pct_AML,
+                                     best_isoform, isoform_type, isoform_logFC, isoform_intron_retention,
+                                     normal_mature_max_cpm = round(normal_mature_max_cpm, 1), normal_mature_max_type, safety_pass),
+              rownames = FALSE, filter = "top", extensions = "Buttons",
+              options = list(pageLength = 20, scrollX = TRUE, dom = "Bfrtip", buttons = "csv"),
+              caption = "All candidates, ranked by evidence score")
+```
+
+```{r score-plot, fig.height=5, fig.width=11}
+# Score distribution split by route support, with known targets marked:
+# if the filter works, known targets should sit towards the high end.
+ggplot(combined, aes(factor(score), fill = known_target)) + geom_bar() + facet_wrap(~ n_routes, labeller = label_both) +
+  scale_fill_manual(values = c(`TRUE` = "black", `FALSE` = "grey65"), name = "known target") +
+  labs(x = "evidence score (0-8)", y = "genes", title = "Candidate genes by evidence score and number of supporting routes")
+```
+
+## Safety heatmap of the top candidates
+
+```{r safety-heatmap, fig.height=13, fig.width=12}
+# Top n_heatmap candidates by score (ties broken by RNA FDR): log10(CPM + 1)
+# in each normal-donor cell type, next to the AML and normal compartment
+# medians from section 2.1. Columns coloured with the bespoke cell type
+# palette; row annotation shows routes and the known-target flag.
+top <- combined %>% filter(gene %in% rownames(safety_cpm)) %>% slice_head(n = params$n_heatmap)
+mat <- log10(cbind(`AML compartment` = top$aml_median_cpm, `Normal compartment` = top$normal_median_cpm,
+                   safety_cpm[top$gene, , drop = FALSE]) + 1)
+rownames(mat) <- top$gene
+ct_pal <- check_palette(colnames(safety_cpm))
+col_ann <- HeatmapAnnotation(`cell type` = c(NA, NA, colnames(safety_cpm)),
+                             col = list(`cell type` = ct_pal[colnames(safety_cpm)]), na_col = "white", show_legend = FALSE)
+row_ann <- rowAnnotation(A = grepl("A:", top$routes), B = grepl("B:", top$routes), C = grepl("C:", top$routes), known = top$known_target,
+                         score = anno_barplot(top$score, width = unit(1.5, "cm")),
+                         col = list(A = c(`TRUE` = route_cols[[1]], `FALSE` = "grey95"), B = c(`TRUE` = route_cols[[2]], `FALSE` = "grey95"),
+                                    C = c(`TRUE` = route_cols[[3]], `FALSE` = "grey95"), known = c(`TRUE` = "black", `FALSE` = "grey95")),
+                         show_legend = FALSE)
+draw(Heatmap(mat, name = "log10\n(CPM + 1)", cluster_columns = FALSE, cluster_rows = FALSE,
+             column_split = c("AML vs normal", "AML vs normal", ifelse(colnames(safety_cpm) %in% mature_types, "normal mature", "normal stem/progenitor")),
+             top_annotation = col_ann, right_annotation = row_ann, row_names_gp = grid::gpar(fontsize = 7), column_names_gp = grid::gpar(fontsize = 8),
+             col = circlize::colorRamp2(c(0, 1, 2, 3), c("white", "#FEE08B", "#F46D43", "#A50026")),
+             column_title = sprintf("Top %d candidates: expression in normal-donor cell types", nrow(top))))
+```
+
+## Shortlist
+
+The shortlist holds candidates with **score >= 5, surface evidence, passing the safety
+check and not a known target**. These are the novel candidates to take forward.
+
+```{r shortlist}
+shortlist <- combined %>% filter(score >= 5, surface_evidence, replace_na(safety_pass, FALSE), !known_target)
+write.csv(shortlist, file.path(TAB_DIR, "therapy_candidates_shortlist.csv"), row.names = FALSE)
+knitr::kable(shortlist %>% transmute(gene, score, routes, rna_tier, rna_logFC = round(rna_logFC, 2), n_robust, adt, adt_delta = round(adt_delta, 2),
+                                     pdb_n_studies_up, pdb_bordeleau_pct_AML, best_isoform, normal_mature_max_cpm = round(normal_mature_max_cpm, 1)),
+             caption = sprintf("Shortlist: %d novel candidates (score >= 5, surface evidence, safety pass, not a known target)", nrow(shortlist)))
+# Where the known targets landed, as a sanity check on the scoring.
+knitr::kable(combined %>% filter(known_target) %>% transmute(gene, score, routes, rna_tier, safety_pass, normal_mature_max_type),
+             caption = "Known AML targets among the candidates (positive controls)")
+```
+
+# Limitations
+
+- **Isoform surface topology is not tested.** Route B requires the *gene* to have
+  surface evidence, but an alternative isoform can lose the signal peptide,
+  transmembrane segment or epitope. The next step for the Route B list is ORF
+  prediction on the isoform sequences, then topology (DeepTMHMM / SignalP), then a
+  comparison of the extracellular domain with the canonical protein. An isoform with a
+  new extracellular sequence would be the most interesting kind of candidate.
+- **The protein evidence is at gene level.** Neither CITE-seq nor the published
+  proteomes tell isoforms apart (see the protein database report).
+- **Few normal donors.** 4-5 normals per test. In the stem/progenitor compartment the
+  normal side is dominated by HBDN557 (script 47). AML-restricted calls rest on a small
+  normal reference.
+- **The safety check covers marrow only.** Expression in other normal tissues is not
+  checked. Before a candidate goes forward, it needs GTEx/HPA/Tabula Sapiens tissue
+  expression.
+- **The CITE-seq panel is fixed** at 185 antibodies, so Route C's own-cohort protein
+  evidence exists only for genes on the panel. All other genes rely on the published
+  cohorts.
+
+```{r session}
+sessionInfo()
+```

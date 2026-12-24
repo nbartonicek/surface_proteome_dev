@@ -1,0 +1,406 @@
+---
+title: "HSC-only UMAP with external normal marrow from the AML atlas"
+subtitle: "LK1-LK6 HSC MPP cells (19 donors) as a Symphony reference; 7 AML-atlas normal donors projected onto it"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  # Script 44's stem/progenitor object (raw counts of our HSCs are taken from
+  # it; it is read, never rewritten).
+  sp_cache: "../results/stem_progenitor_umap/cache"
+  # Script 50's per-cell named groups (normal HSC / TP53 HSC / FLT3 HSC ...).
+  named_cache: "../results/report_261009/cache"
+  # AML atlas (CELLxGENE h5ad, raw counts in /raw/X) and the BoneMarrowMap
+  # reference downloaded by script 16.
+  atlas_h5ad: "../results/AML_atlas/6e37b9b1-185c-4505-9842-8138157c1923.h5ad"
+  bmm_ref_dir: "../results/AML_atlas_bonemarrowmap_normal_projection/reference"
+  out_dir: "../results/report_261009_atlas_normal_HSC"
+  # HBDN498-TP53 = B-ALL; AWEI486 = removed from cohort on request;
+  # MOLM13 = cell line; normal-CD34-01 = CD34-depleted, not whole marrow
+  # (mislabelled "CD34-enriched" in older scripts).
+  exclude_donors: !r c("HBDN498-TP53", "AWEI486", "MOLM13", "normal-CD34-01")
+  expected_normals: !r c("normal-01", "normal-02", "HBDN557", "HBDN619", "HBDN601")
+  # Atlas normal donors with the most HSC/HSPC-labelled cells, across all three
+  # platforms in the atlas (10x 3' v2, 10x 3' v3, Seq-Well), chosen
+  # 2026-10-22 so a platform effect can be checked.
+  atlas_donors: !r c("HS_BM_1", "HS_BM_2", "HS_BM_3", "BMA00", "BMCTRL0005", "BM5", "BM4")
+  # Our chemistry, read from the cellranger web summaries of all six runs
+  # (results_nf/*/01_cellranger/*/outs/web_summary.html).
+  our_platform: "10x 3' v4"
+  # BoneMarrowMap broad label that defines an HSC here (as in scripts 44/50).
+  hsc_label: "HSC MPP"
+  # Symphony reference: variable genes per run (vst), PCs, Harmony clusters.
+  n_hvg: 2000
+  n_dims: 30
+  harmony_k: 100
+  # k for the kNN transfer of the named group onto atlas cells.
+  knn_k: 10
+  rebuild: FALSE
+---
+
+```{r setup, include=FALSE}
+# Same conventions as script 50: figures embedded in the HTML and written as
+# PDFs (prefix "50.6_") to the shared figure folder.
+PDF_DIR <- "../results/figures/pdfs"
+dir.create(PDF_DIR, recursive = TRUE, showWarnings = FALSE)
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 7, dev = c("png", "pdf"), dpi = 150,
+                      fig.path = file.path(PDF_DIR, "50.6_"))
+
+# Packages: Seurat (read script 44's object), rhdf5 (read the atlas h5ad
+# without loading all 6 GB), BoneMarrowMap (annotate atlas cells the same way
+# as ours), symphony (build our HSC reference and map atlas cells onto it;
+# new for a reference built from our own data).
+suppressPackageStartupMessages({
+  library(Seurat); library(SeuratObject); library(Matrix); library(rhdf5)
+  library(BoneMarrowMap); library(symphony)
+  library(dplyr); library(tidyr); library(tibble); library(stringr); library(purrr)
+  library(ggplot2); library(scales); library(patchwork); library(ggrepel)
+})
+set.seed(1234)
+theme_set(theme_bw(base_size = 12))
+
+# Output folders: this report's own.
+OUT_DIR <- params$out_dir; CACHE_DIR <- file.path(OUT_DIR, "cache"); TAB_DIR <- file.path(OUT_DIR, "tables")
+for (d in c(OUT_DIR, CACHE_DIR, TAB_DIR)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+# Shared bespoke cell type palette (Stromal = grey25).
+source("lab_archives/7.Benchmarking-cell_type_annotation/00.celltype_palette.R")
+
+# Numbered legends: html_document does not number figures, so a counter does.
+fig_n <- 0; tab_n <- 0
+figcap <- function(finding, method) { fig_n <<- fig_n + 1; sprintf("**Figure %d.** %s %s", fig_n, finding, method) }
+tabcap <- function(finding, method) { tab_n <<- tab_n + 1; sprintf("**Table %d.** %s %s", tab_n, finding, method) }
+
+# Group colours carried over from script 50 so figures stay comparable.
+geno_cols  <- c(Normal = "#2171B5", TP53 = "#B2182B", FLT3 = "#E08214", `KRAS/NRAS` = "#7B3294", Other = "grey50")
+group_cols <- c(`normal HSC` = "#2171B5", `TP53 HSC` = "#B2182B", `FLT3 HSC` = "#E08214",
+                `FLT3/KRAS GMP` = "#7B3294", other = "grey70")
+# Source of a cell: our AML, our normals, atlas normals (green, so it does not
+# read as either of our groups).
+source_cols <- c(`our AML` = "#E31A1C", `our normal` = "#2171B5", `atlas normal` = "#1B9E77")
+# Platform colours: ours grey (the reference), the three atlas chemistries
+# distinct. Names must match the atlas "assay" values (stopped on below).
+platform_cols <- setNames(c("grey60", "#1F78B4", "#33A02C", "#FF7F00"),
+                          c(params$our_platform, "10x 3' v2", "10x 3' v3", "Seq-Well"))
+
+# Draws points in random order so no group is systematically painted on top.
+shuffle_rows <- function(d) d[sample.int(nrow(d)), , drop = FALSE]
+```
+
+# Aim
+
+Show where **normal HSCs from other studies** fall on an HSC-only UMAP of our cohort,
+and check whether their position depends on sequencing **platform**.
+
+1. Our HSC MPP cells (LK1-LK6, 19 donors after the four standard exclusions) are
+   embedded on their own: Harmony on run, as in script 44. They form a Symphony
+   reference.
+2. Seven normal bone marrow donors from the AML atlas are read from the atlas raw
+   counts. They are annotated with BoneMarrowMap, the same tool used on our cells, and
+   their HSC MPP cells are **projected** onto our UMAP. Projection keeps our map fixed,
+   so the atlas cells cannot reshape it.
+3. Each atlas cell receives script 50's named group (normal HSC / TP53 HSC / FLT3 HSC /
+   other) from its nearest reference neighbours. These calls are compared across
+   donors and platforms.
+
+# Conclusions
+
+*To be filled in once the figures have been reviewed.*
+
+# 1. Our HSCs (reference)
+
+```{r our-cells}
+# Per-cell named groups from script 50 (cluster groups at resolution 0.8,
+# genotype, cell type). HSC MPP cells only. The cohort checks of script 50
+# are repeated: none of the four excluded donors, exactly the five normals.
+ng <- readRDS(file.path(params$named_cache, "named_group_cells.rds"))
+ref_md <- ng$cells %>% filter(celltype == params$hsc_label) %>%
+  mutate(across(c(donor, run, genotype_group, group), as.character))
+stopifnot(!any(ref_md$donor %in% params$exclude_donors))
+our_normals <- sort(unique(ref_md$donor[ref_md$category == "Normal"]))
+if (!setequal(our_normals, params$expected_normals))
+  stop("Normals with HSCs (", paste(our_normals, collapse = ", "), ") differ from expected (",
+       paste(params$expected_normals, collapse = ", "), ")")
+ref_md <- ref_md %>% mutate(source = ifelse(category == "Normal", "our normal", "our AML"),
+                            platform = params$our_platform, study = "this study")
+cat(sprintf("Our HSC MPP cells: %s from %d donors (%d normal)\n", comma(nrow(ref_md)),
+            n_distinct(ref_md$donor), length(our_normals)))
+```
+
+```{r our-counts}
+# Raw RNA counts of those cells from script 44's object (767 MB, read once,
+# then dropped). Cached in this report's folder with the cell list.
+REF_COUNTS <- file.path(CACHE_DIR, "our_hsc_counts.rds")
+if (!file.exists(REF_COUNTS) || params$rebuild || !setequal(colnames(readRDS(REF_COUNTS)), ref_md$cell)) {
+  obj <- readRDS(file.path(params$sp_cache, "stem_progenitor_harmony.rds"))
+  stopifnot(all(ref_md$cell %in% colnames(obj)))
+  saveRDS(LayerData(obj, assay = "RNA", layer = "counts")[, ref_md$cell], REF_COUNTS)
+  rm(obj); invisible(gc(verbose = FALSE))
+}
+ref_counts <- readRDS(REF_COUNTS)[, ref_md$cell]
+```
+
+```{r build-reference}
+# Symphony reference on our HSCs: log-normalisation (CP10k), variable genes by
+# vst within each run (vargenes_groups = run, then pooled), PCA, Harmony on
+# run, UMAP saved as a uwot model so query cells can be placed on it.
+# Cached with its settings; rebuilt when they or the cells change.
+REF_PATH <- file.path(CACHE_DIR, "symphony_reference_hsc.rds")
+UWOT_PATH <- file.path(CACHE_DIR, "symphony_reference_hsc_uwot")
+ref_key <- list(cells = sort(ref_md$cell), n_hvg = params$n_hvg, n_dims = params$n_dims, K = params$harmony_k)
+ref <- if (file.exists(REF_PATH)) readRDS(REF_PATH) else NULL
+if (is.null(ref) || params$rebuild || !identical(ref$key, ref_key)) {
+  ref <- symphony::buildReference(exp_ref = ref_counts, metadata_ref = as.data.frame(ref_md), vars = "run",
+                                  K = params$harmony_k, verbose = FALSE, do_umap = TRUE, do_normalize = TRUE,
+                                  vargenes_method = "vst", vargenes_groups = "run", topn = params$n_hvg,
+                                  d = params$n_dims, save_uwot_path = UWOT_PATH, seed = 1234)
+  ref$key <- ref_key
+  saveRDS(ref, REF_PATH)
+}
+# The uwot model path is stored inside ref and must point at this cache.
+ref$save_uwot_path <- UWOT_PATH
+
+# Per-cell plotting table of the reference.
+ref_um <- ref$meta_data %>% as_tibble() %>%
+  mutate(UMAP1 = ref$umap$embedding[, 1], UMAP2 = ref$umap$embedding[, 2])
+cat(sprintf("Reference: %s cells, %d variable genes, %d Harmony dims\n",
+            comma(nrow(ref_um)), nrow(ref$vargenes), params$n_dims))
+```
+
+```{r ref-umap, fig.width=16, fig.height=7, fig.cap = figcap("Our HSCs separate by named group and genotype on an HSC-only UMAP.", sprintf("UMAP of the Symphony reference: %s HSC MPP cells (BoneMarrowMap broad label) from 19 donors (5 normal, 14 AML), LK1-LK6, after excluding %s. Built from raw counts: CP10k log-normalisation, %d vst variable genes per run, %d PCs, Harmony on run (K = %d). Left: script 50's named groups (resolution-0.8 cluster groups; 'other' = HSCs in other clusters). Right: donor genotype group. Source: script 44 object, script 50 named_group_cells.rds.", comma(nrow(ref_um)), paste(params$exclude_donors, collapse = ", "), params$n_hvg, params$n_dims, params$harmony_k))}
+# Two panels: named group (script 50) and genotype group, points shuffled.
+p1 <- ggplot(shuffle_rows(ref_um), aes(UMAP1, UMAP2, colour = group)) + geom_point(size = 0.2, alpha = 0.6) +
+  scale_colour_manual(values = group_cols) + labs(title = "Named group (script 50)", colour = NULL)
+p2 <- ggplot(shuffle_rows(ref_um), aes(UMAP1, UMAP2, colour = genotype_group)) + geom_point(size = 0.2, alpha = 0.6) +
+  scale_colour_manual(values = geno_cols) + labs(title = "Genotype group", colour = NULL)
+(p1 | p2) & theme_void(base_size = 12) & guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1)))
+```
+
+# 2. Atlas normal donors
+
+The AML atlas `/X` holds log-normalised values, not counts. The earlier projection in
+script 16 passed that matrix to BoneMarrowMap with `do_normalize = TRUE`, so it was
+normalised twice. Here, counts are read from `/raw/X` instead.
+
+```{r atlas-read}
+# Reads the chosen donors' cells from the atlas raw counts. The h5ad is 6 GB
+# with 1.35e9 non-zeros, so instead of loading /raw/X whole, each donor's
+# block of cells is read as one slice (rhdf5 start/count hyperslab, new in
+# this project). Cells of one donor are stored together, apart from
+# BMCTRL0005, which is spread over a block of ~9,400 cells: the whole block is
+# read and the other cells dropped. Cached.
+ATLAS_COUNTS <- file.path(CACHE_DIR, "atlas_donor_counts.rds")
+if (!file.exists(ATLAS_COUNTS) || params$rebuild || !identical(readRDS(ATLAS_COUNTS)$donors, params$atlas_donors)) {
+  f <- params$atlas_h5ad
+  # Categorical obs columns are stored as codes + categories.
+  obs_cat <- function(col) { codes <- h5read(f, paste0("/obs/", col, "/codes")); cats <- h5read(f, paste0("/obs/", col, "/categories"))
+                             out <- rep(NA_character_, length(codes)); ok <- codes >= 0; out[ok] <- as.character(cats[codes[ok] + 1]); out }
+  obs <- tibble(cell = as.character(h5read(f, "/obs/_index")), donor = obs_cat("donor_id"), sample = obs_cat("Sample"),
+                study = obs_cat("Study"), platform = obs_cat("assay"), disease = obs_cat("disease"),
+                tissue = obs_cat("tissue"), author_celltype = obs_cat("Author Cell Type"))
+  # Genes of /raw/X: symbol, falling back to Ensembl ID where it is blank.
+  sym <- as.character(h5read(f, "/raw/var/gene_symbol")); ens <- as.character(h5read(f, "/raw/var/ensembl_id"))
+  sym[is.na(sym) | sym == ""] <- ens[is.na(sym) | sym == ""]
+  genes <- make.unique(sym)
+  # CSR: indptr has one entry per cell + 1. Kept as double (1.35e9 is close to
+  # the integer limit).
+  ip <- as.numeric(h5read(f, "/raw/X/indptr"))
+  stopifnot(length(ip) == nrow(obs) + 1)
+  mats <- map(params$atlas_donors, function(dn) {
+    idx <- which(obs$donor == dn)
+    if (length(idx) == 0) stop("Atlas donor not found: ", dn)
+    lo <- min(idx); hi <- max(idx); s <- ip[lo]; n <- ip[hi + 1] - s
+    x <- as.numeric(h5read(f, "/raw/X/data", start = s + 1, count = n))
+    j <- as.integer(h5read(f, "/raw/X/indices", start = s + 1, count = n))
+    # A cells x genes CSR block is a genes x cells CSC matrix.
+    m <- sparseMatrix(i = j + 1L, p = ip[lo:(hi + 1)] - s, x = x, dims = c(length(genes), hi - lo + 1),
+                      dimnames = list(genes, obs$cell[lo:hi]))
+    m[, obs$cell[idx], drop = FALSE]
+  })
+  h5closeAll()
+  counts <- do.call(cbind, mats)
+  saveRDS(list(donors = params$atlas_donors, counts = counts, md = obs %>% filter(cell %in% colnames(counts))), ATLAS_COUNTS)
+  rm(mats, counts, obs, ip); invisible(gc(verbose = FALSE))
+}
+atl <- readRDS(ATLAS_COUNTS)
+atlas_counts <- atl$counts; atlas_md <- atl$md %>% slice(match(colnames(atlas_counts), cell))
+# Checks: raw integer counts, normal marrow only, platforms known to the palette.
+stopifnot(all(atlas_counts@x == round(atlas_counts@x)), all(atlas_md$disease == "normal"),
+          all(atlas_md$tissue == "bone marrow"), all(atlas_md$platform %in% names(platform_cols)))
+```
+
+```{r atlas-bmm}
+# BoneMarrowMap on all cells of the seven donors, as our cells were annotated
+# (script 8: map_Query, mapping error with MAD 2.5, predict_CellTypes). The
+# mapping-error threshold is set per donor; ours was set per run object, so
+# this is the closest equivalent, and it stops one platform's overall
+# distance from failing all of its cells. Cached.
+BMM_PATH <- file.path(CACHE_DIR, "atlas_bonemarrowmap_labels.rds")
+if (!file.exists(BMM_PATH) || params$rebuild || !setequal(readRDS(BMM_PATH)$cell, atlas_md$cell)) {
+  bm_ref <- readRDS(file.path(params$bmm_ref_dir, "BoneMarrowMap_SymphonyReference.rds"))
+  bm_ref$save_uwot_path <- file.path(params$bmm_ref_dir, "BoneMarrowMap_uwot_model.uwot")
+  q <- map_Query(exp_query = atlas_counts, metadata_query = as.data.frame(atlas_md) %>% `rownames<-`(atlas_md$cell),
+                 ref_obj = bm_ref, vars = "donor", verbose = FALSE)
+  q <- calculate_MappingError(q, reference = bm_ref, MAD_threshold = 2.5, threshold_by_donor = TRUE, donor_key = "donor")
+  q <- predict_CellTypes(query_obj = q, ref_obj = bm_ref, final_label = "predicted_CellType")
+  # The query metadata already carries the "cell" column passed in above.
+  saveRDS(q@meta.data %>% as_tibble() %>%
+            select(cell, mapping_error_QC, predicted_CellType, predicted_CellType_Broad), BMM_PATH)
+  rm(q, bm_ref); invisible(gc(verbose = FALSE))
+}
+atlas_md <- atlas_md %>% left_join(readRDS(BMM_PATH), by = "cell")
+atlas_md %>% count(donor, celltype = predicted_CellType_Broad) %>% write.csv(file.path(TAB_DIR, "atlas_donor_celltypes.csv"), row.names = FALSE)
+```
+
+```{r atlas-table}
+# Donor overview: study, platform, cells read, cells passing mapping QC, and
+# HSC MPP cells (the ones projected below).
+atlas_tbl <- atlas_md %>% group_by(donor, study, platform) %>%
+  summarise(cells = n(), pass_QC = sum(mapping_error_QC == "Pass", na.rm = TRUE),
+            HSC_MPP = sum(predicted_CellType_Broad == params$hsc_label, na.rm = TRUE),
+            `% HSC_MPP` = round(100 * HSC_MPP / pass_QC, 1), .groups = "drop") %>%
+  arrange(platform, donor)
+write.csv(atlas_tbl, file.path(TAB_DIR, "atlas_donors.csv"), row.names = FALSE)
+knitr::kable(atlas_tbl, format.args = list(big.mark = ","),
+             caption = tabcap("Seven atlas normal marrow donors across three platforms supply the external HSCs.",
+                              sprintf("One row per AML-atlas donor (disease = normal, tissue = bone marrow): all of its cells read from /raw/X; pass_QC = BoneMarrowMap mapping error within 2.5 MADs of the donor's median; HSC_MPP = passing cells with broad label '%s', the cells projected in section 3. HSC fractions differ widely between donors; the atlas metadata does not record whether a sample was enriched for CD34+ cells. Source: AML atlas h5ad.", params$hsc_label)))
+```
+
+# 3. Atlas HSCs projected onto our UMAP
+
+```{r map-query}
+# Atlas HSC MPP cells (passing mapping QC) mapped onto our reference with
+# Symphony: normalised with the reference's CP10k log scheme, scaled with the
+# reference gene means/SDs, projected onto the reference PCs, corrected with
+# the reference's Harmony clusters and placed on the saved UMAP model.
+# Mapped twice: with each atlas donor as its own batch (main result), and
+# without any query batch correction. If the two agree, the correction is not
+# what puts the cells where they are.
+q_md <- atlas_md %>% filter(mapping_error_QC == "Pass", predicted_CellType_Broad == params$hsc_label) %>%
+  mutate(source = "atlas normal") %>% as.data.frame() %>% `rownames<-`(.$cell)
+q_counts <- atlas_counts[, q_md$cell]
+map_one <- function(vars) {
+  mq <- symphony::mapQuery(exp_query = q_counts, metadata_query = q_md, ref_obj = ref, vars = vars,
+                           verbose = FALSE, do_normalize = TRUE, do_umap = TRUE)
+  # Named group of each atlas cell from its k nearest reference cells in the
+  # corrected Harmony space (knnPredict, majority vote; prob = vote share).
+  mq <- symphony::knnPredict(mq, ref, train_labels = ref$meta_data$group, k = params$knn_k, save_as = "pred_group")
+  # Per-cell mapping distance (Mahalanobis to the reference cluster
+  # centroids; higher = less like any reference cell). Symphony's own metric.
+  mq$meta_data$mapping_dist <- symphony::calcPerCellMappingMetric(ref, mq)
+  as_tibble(mq$meta_data) %>% mutate(UMAP1 = mq$umap[, 1], UMAP2 = mq$umap[, 2])
+}
+q_um    <- map_one("donor")
+q_um_nc <- map_one(NULL)
+n_found <- sum(ref$vargenes$symbol %in% rownames(q_counts))
+cat(sprintf("%s atlas HSC MPP cells projected; %d of %d reference variable genes present in the atlas\n",
+            comma(nrow(q_um)), n_found, nrow(ref$vargenes)))
+write.csv(q_um %>% select(cell, donor, study, platform, UMAP1, UMAP2, pred_group, pred_group_prob, mapping_dist),
+          file.path(TAB_DIR, "atlas_hsc_projected.csv"), row.names = FALSE)
+
+# One table for plotting: reference cells and projected atlas cells.
+all_um <- bind_rows(ref_um %>% transmute(cell, donor, source, platform, study, group, UMAP1, UMAP2),
+                    q_um %>% transmute(cell, donor, source, platform, study, group = pred_group, UMAP1, UMAP2)) %>%
+  mutate(source = factor(source, levels = names(source_cols)), platform = factor(platform, levels = names(platform_cols)))
+```
+
+```{r umap-source, fig.width=11, fig.height=8, fig.cap = figcap("Where external normal HSCs fall relative to our normal and AML HSCs.", sprintf("Reference HSC UMAP (Figure 1) with the %s atlas HSC MPP cells from %d donors projected onto it (Symphony mapQuery, each atlas donor its own batch). Colour = source: our AML HSCs (14 donors), our normal HSCs (5 donors), atlas normal HSCs. Atlas cells drawn last, on top. Source: section 1 reference, AML atlas /raw/X.", comma(nrow(q_um)), n_distinct(q_um$donor)))}
+# Reference first, atlas cells on top.
+ggplot(mapping = aes(UMAP1, UMAP2, colour = source)) +
+  geom_point(data = shuffle_rows(all_um %>% filter(source != "atlas normal")), size = 0.2, alpha = 0.5) +
+  geom_point(data = all_um %>% filter(source == "atlas normal"), size = 0.4, alpha = 0.7) +
+  scale_colour_manual(values = source_cols) + theme_void(base_size = 12) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) + labs(colour = NULL, title = "Source")
+```
+
+```{r umap-platform, fig.width=16, fig.height=9, fig.cap = figcap("HSCs from all three atlas platforms land in the same region of this HSC-only map.", sprintf("Same UMAP as Figure 2, one panel per platform with that platform's cells coloured over all cells in grey. %s = our cohort (reference, Single Cell 3' v4 polyA in all six runs); atlas platforms from the atlas 'assay' field: 10x 3' v2 = Setty 2019 (HS_BM_1-3); 10x 3' v3 = Beneyto-Calabuig 2023 (BMA00) and Lasry 2022 (BMCTRL0005); Seq-Well = van Galen 2019 (BM4, BM5). This does not rule out a platform effect: on the full stem/progenitor map of report 50.6.1 most Seq-Well HSCs fall outside the normal HSC cluster. Platform cannot be separated from study or donor here: each platform comes from one or two studies and two or three donors. Panel titles give cell counts.", params$our_platform))}
+# Faceted by platform on a grey background of every cell.
+d <- all_um %>% add_count(platform, name = "n") %>% mutate(panel = factor(sprintf("%s (n=%s)", platform, comma(n))))
+d$panel <- factor(d$panel, levels = unique(d$panel[order(d$platform)]))
+ggplot(d, aes(UMAP1, UMAP2)) + geom_point(data = all_um %>% select(UMAP1, UMAP2), colour = "grey88", size = 0.1) +
+  geom_point(aes(colour = platform), size = 0.3, alpha = 0.7, show.legend = FALSE) +
+  facet_wrap(~ panel, ncol = 2) + scale_colour_manual(values = platform_cols) + theme_void(base_size = 11) +
+  theme(strip.text = element_text(size = 11, face = "bold", margin = margin(b = 3)))
+```
+
+```{r umap-donor, fig.width=16, fig.height=9, fig.cap = figcap("Each atlas donor's HSCs on our UMAP.", "One panel per atlas donor (colour = its platform), on a grey background of all reference cells. Panel title: donor, study, platform, projected HSC MPP cells. Projection as Figure 2.")}
+# One panel per atlas donor, coloured by its platform.
+d <- q_um %>% add_count(donor, name = "n") %>% mutate(panel = sprintf("%s\n%s, %s (n=%s)", donor, study, platform, comma(n)),
+                                                     platform = factor(platform, levels = names(platform_cols)))
+d$panel <- factor(d$panel, levels = unique(d$panel[order(d$platform, d$donor)]))
+ggplot(d, aes(UMAP1, UMAP2)) + geom_point(data = ref_um %>% select(UMAP1, UMAP2), colour = "grey88", size = 0.1) +
+  geom_point(aes(colour = platform), size = 0.4, alpha = 0.8) + facet_wrap(~ panel, ncol = 4) +
+  scale_colour_manual(values = platform_cols, drop = TRUE) + theme_void(base_size = 10) +
+  guides(colour = guide_legend(override.aes = list(size = 3))) + labs(colour = NULL) +
+  theme(strip.text = element_text(size = 9, face = "bold", margin = margin(b = 3)), legend.position = "bottom")
+```
+
+```{r umap-groups-overlay, fig.width=11, fig.height=8, fig.cap = figcap("Atlas HSCs against script 50's named groups.", "Reference cells coloured by named group (as Figure 1, left); projected atlas HSCs as black points on top. Projection as Figure 2.")}
+# Named groups of the reference with the atlas cells in black on top.
+ggplot(mapping = aes(UMAP1, UMAP2)) +
+  geom_point(data = shuffle_rows(ref_um), aes(colour = group), size = 0.2, alpha = 0.5) +
+  geom_point(data = q_um, colour = "black", size = 0.3, alpha = 0.5) +
+  scale_colour_manual(values = group_cols) + theme_void(base_size = 12) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) + labs(colour = NULL, title = "Named groups + atlas HSCs (black)")
+```
+
+## Which named group the atlas HSCs land in
+
+```{r group-calls-table}
+# Named-group call per atlas donor (% of its projected HSCs), with the
+# platform, for the main mapping.
+grp_levels <- names(group_cols)
+call_tbl <- q_um %>% mutate(pred_group = factor(pred_group, levels = grp_levels)) %>%
+  count(platform, donor, pred_group, .drop = FALSE) %>% group_by(donor) %>% filter(sum(n) > 0) %>%
+  mutate(pct = round(100 * n / sum(n), 1), cells = sum(n)) %>% ungroup()
+write.csv(call_tbl, file.path(TAB_DIR, "atlas_hsc_named_group_calls.csv"), row.names = FALSE)
+knitr::kable(call_tbl %>% select(-n) %>% pivot_wider(names_from = pred_group, values_from = pct, values_fill = 0) %>%
+               arrange(platform, donor),
+             caption = tabcap("Share of each atlas donor's HSCs assigned to each named group.",
+                              sprintf("Rows = atlas donors (platform, projected HSC MPP cells); columns = %% of the donor's cells whose %d nearest reference HSCs (corrected Harmony space, Symphony knnPredict, majority vote) belong to that script 50 named group. 'other' = reference HSCs outside the named clusters. Source: section 3 mapping (each atlas donor its own batch).", params$knn_k)))
+```
+
+```{r group-calls-bar, fig.width=12, fig.height=6, fig.cap = figcap("Most atlas HSCs are called normal HSC in every donor, but fewer Seq-Well cells are without query correction.", sprintf("Bars = atlas donors, split by platform; fill = %% of the donor's projected HSCs assigned to each named group (kNN, k = %d, as Table 2). Top: main mapping (each atlas donor its own batch). Bottom: the same cells mapped with no query batch correction. A difference between the rows is the effect of the correction. Our normal HSC donors are shown for comparison, using their own reference groups.", params$knn_k))}
+# Stacked bars per donor for both mappings, plus our five normals (their own
+# reference groups) as the expected pattern for normal HSCs.
+bar_d <- bind_rows(
+  q_um %>% transmute(donor, platform, grp = pred_group, mapping = "donor-corrected mapping"),
+  q_um_nc %>% transmute(donor, platform, grp = pred_group, mapping = "no query correction"),
+  ref_um %>% filter(source == "our normal") %>% transmute(donor, platform, grp = group, mapping = "donor-corrected mapping"),
+  ref_um %>% filter(source == "our normal") %>% transmute(donor, platform, grp = group, mapping = "no query correction")) %>%
+  count(mapping, platform, donor, grp) %>% group_by(mapping, donor) %>% mutate(pct = 100 * n / sum(n)) %>% ungroup() %>%
+  mutate(grp = factor(grp, levels = grp_levels), platform = factor(platform, levels = names(platform_cols)))
+ggplot(bar_d, aes(donor, pct, fill = grp)) + geom_col() +
+  facet_grid(mapping ~ platform, scales = "free_x", space = "free_x") +
+  scale_fill_manual(values = group_cols) + labs(x = NULL, y = "% of donor's HSCs", fill = NULL) +
+  theme(axis.text.x = element_text(angle = 40, hjust = 1), strip.text.x = element_text(size = 9))
+```
+
+```{r mapping-dist, fig.width=10, fig.height=5.5, fig.cap = figcap("How well each atlas donor's HSCs match our reference, by platform.", "Per-cell Symphony mapping distance (calcPerCellMappingMetric: Mahalanobis distance to the reference Harmony cluster centroids; higher = less like any reference HSC) of the projected atlas HSCs, one violin per donor, coloured by platform, median/IQR box inside. A platform with systematically higher distances maps less well, so its position on the UMAP is less reliable.")}
+# Violin of mapping distance per atlas donor, coloured by platform.
+ggplot(q_um %>% mutate(platform = factor(platform, levels = names(platform_cols))),
+       aes(reorder(donor, as.integer(platform)), mapping_dist, fill = platform)) +
+  geom_violin(scale = "width", linewidth = 0.2) + geom_boxplot(width = 0.12, outlier.shape = NA, fill = "white") +
+  scale_fill_manual(values = platform_cols, drop = TRUE) + labs(x = NULL, y = "mapping distance", fill = NULL) +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+```
+
+```{r umap-nocorr, fig.width=16, fig.height=7, fig.cap = figcap("Without query batch correction the cells stay in the same region, but the platforms separate more within it.", "Atlas HSCs coloured by platform on the reference UMAP (grey). Left: main mapping (each atlas donor its own batch in Symphony's correction). Right: the same cells with no query batch correction (vars = NULL), i.e. only the reference's normalisation, gene scaling and PCs are applied.")}
+# Side-by-side UMAPs of the two mappings, coloured by platform.
+nc_plot <- function(d, title) ggplot(mapping = aes(UMAP1, UMAP2)) +
+  geom_point(data = ref_um, colour = "grey88", size = 0.1) +
+  geom_point(data = shuffle_rows(d) %>% mutate(platform = factor(platform, levels = names(platform_cols))),
+             aes(colour = platform), size = 0.4, alpha = 0.7) +
+  scale_colour_manual(values = platform_cols, drop = TRUE) + theme_void(base_size = 12) + labs(title = title, colour = NULL) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1)))
+(nc_plot(q_um, "Donor-corrected (main)") | nc_plot(q_um_nc, "No query correction")) + plot_layout(guides = "collect")
+```
+
+```{r session}
+sessionInfo()
+```

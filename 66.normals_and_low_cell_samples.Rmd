@@ -1,0 +1,265 @@
+---
+title: "Are our normals enough? Normal and low-cell samples on the BoneMarrowMap projection"
+subtitle: "LK1-LK6, all 23 samples (19 cohort donors + 4 excluded), reference-projected UMAPs"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  # Per-run cell metadata (QC-passed cells) - the same source as scripts 40/50.
+  dsb_cache: "../results/DSB_normalisation/cache"
+  # Script 35's cache of the BoneMarrowMap projected coordinates of every cell.
+  emb_cache: "../results/projected_umaps/cache/umap_projected_embeddings.rds"
+  # BoneMarrowMap reference (healthy marrow atlas the cells were projected on).
+  bmm_ref: "../results/AML_atlas_bonemarrowmap_normal_projection/reference/BoneMarrowMap_SymphonyReference.rds"
+  onco_dir: "../results/oncoprint"
+  out_dir: "../results/normals_and_low_cell_samples"
+  # HBDN498-TP53 = B-ALL; AWEI486 = removed from cohort on request;
+  # MOLM13 = cell line; normal-CD34-01 = CD34-depleted, not whole marrow.
+  # Shown in this report (marked), never pooled with the cohort.
+  exclude_donors: !r c("HBDN498-TP53", "AWEI486", "MOLM13", "normal-CD34-01")
+  expected_normals: !r c("normal-01", "normal-02", "HBDN557", "HBDN619", "HBDN601")
+  # A sample below this many QC-passed cells is "low-cell".
+  min_cells: 1000
+  # Reference cells drawn as the grey background (random subset, for speed;
+  # the coloured reference figure uses the same subset).
+  n_ref_bg: 60000
+---
+
+```{r setup, include=FALSE}
+# Same conventions as scripts 50.x: figures embedded in the HTML and written
+# as PDFs (prefix "61_") to the shared figure folder.
+PDF_DIR <- "../results/figures/pdfs"
+dir.create(PDF_DIR, recursive = TRUE, showWarnings = FALSE)
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 7, dev = c("png", "pdf"), dpi = 150,
+                      fig.path = file.path(PDF_DIR, "61_"))
+
+# Packages: tidyverse pieces, readxl for the oncoprint table, patchwork.
+suppressPackageStartupMessages({
+  library(dplyr); library(tidyr); library(tibble); library(stringr); library(purrr)
+  library(ggplot2); library(scales); library(readxl); library(patchwork)
+})
+set.seed(1234)
+theme_set(theme_bw(base_size = 12))
+
+# Output folders: this report's own.
+OUT_DIR <- params$out_dir; CACHE_DIR <- file.path(OUT_DIR, "cache"); TAB_DIR <- file.path(OUT_DIR, "tables")
+for (d in c(OUT_DIR, CACHE_DIR, TAB_DIR)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+# Shared bespoke cell type palette (Stromal = grey25), celltype_order,
+# lineage_of() and check_palette().
+source("lab_archives/7.Benchmarking-cell_type_annotation/00.celltype_palette.R")
+
+# Numbered legends: html_document does not number figures, so a counter does.
+fig_n <- 0; tab_n <- 0
+figcap <- function(finding, method) { fig_n <<- fig_n + 1; sprintf("**Figure %d.** %s %s", fig_n, finding, method) }
+tabcap <- function(finding, method) { tab_n <<- tab_n + 1; sprintf("**Table %d.** %s %s", tab_n, finding, method) }
+
+# Sample status colours: cohort normal / cohort AML / excluded.
+status_cols <- c(`normal (cohort)` = "#2171B5", `AML (cohort)` = "#E31A1C", excluded = "grey55")
+```
+
+# Aim
+
+Two questions about the cohort's coverage:
+
+1. **Are our normals enough?** Each normal donor's cells are shown on the BoneMarrowMap
+   projection, against the healthy marrow reference they were projected onto, with
+   the number of cells each normal contributes per cell type.
+2. **Which samples have very few cells** (below `r comma(params$min_cells)` QC-passed
+   cells), and what do they look like?
+
+The four excluded samples (`r paste(params$exclude_donors, collapse = ", ")`) are shown
+too, marked as excluded, so it is visible what was removed. They are never pooled with
+the cohort.
+
+# Conclusions
+
+*To be filled in once the figures have been reviewed.*
+
+# 1. Cells per sample
+
+```{r data}
+# QC-passed, annotated cells of all six runs (the per-run caches scripts 40
+# and 50 read), with their BoneMarrowMap broad cell type.
+RUNS <- paste0("LK", 1:6)
+md <- bind_rows(lapply(RUNS, function(r) readRDS(file.path(params$dsb_cache, paste0("slim_", r, ".rds")))$md)) %>%
+  filter(!is.na(predicted_CellType_Broad)) %>%
+  transmute(cell, run, donor = sample_name, celltype = predicted_CellType_Broad)
+
+# Projected coordinates from script 35's cache. Its cell IDs are the bare
+# barcode, the per-run caches prefix the run ("LK1_<barcode>"), so the run is
+# added before joining. Cells without coordinates are counted and reported.
+emb <- readRDS(params$emb_cache) %>% transmute(cell = paste(run, cell, sep = "_"), UMAP1 = UMAP_1, UMAP2 = UMAP_2)
+md <- md %>% left_join(emb, by = "cell")
+n_no_xy <- sum(is.na(md$UMAP1))
+
+# Sample category from the newest oncoprint table (as script 50).
+onco_files <- sort(list.files(params$onco_dir, pattern = "^AML_cohort_oncoprint_table_.*\\.xlsx$", full.names = TRUE))
+onco <- as.data.frame(read_excel(tail(onco_files, 1), sheet = 1)) %>% transmute(donor = Donor_ID, category = Sample_category)
+
+# Status per sample: excluded first, then cohort normal / AML. Hard check:
+# the cohort normals are exactly the five expected.
+samples <- md %>% count(donor, run, name = "cells") %>% left_join(onco, by = "donor") %>%
+  mutate(status = case_when(donor %in% params$exclude_donors ~ "excluded",
+                            category == "Normal" ~ "normal (cohort)", TRUE ~ "AML (cohort)"),
+         status = factor(status, levels = names(status_cols)),
+         reason = recode(donor, `HBDN498-TP53` = "B-ALL, not AML", AWEI486 = "removed on request",
+                         MOLM13 = "cell line", `normal-CD34-01` = "CD34-depleted, not whole marrow", .default = ""),
+         low = cells < params$min_cells) %>%
+  arrange(cells)
+stopifnot(setequal(samples$donor[samples$status == "normal (cohort)"], params$expected_normals),
+          all(params$exclude_donors %in% samples$donor))
+md <- md %>% left_join(samples %>% select(donor, status), by = "donor")
+write.csv(samples, file.path(TAB_DIR, "cells_per_sample.csv"), row.names = FALSE)
+cat(sprintf("%s QC-passed annotated cells in %d samples; %d cells (%.2f%%) have no projected coordinates\n",
+            comma(nrow(md)), nrow(samples), n_no_xy, 100 * n_no_xy / nrow(md)))
+```
+
+```{r cells-bar, fig.width=11, fig.height=7, fig.cap = figcap(sprintf("%d samples have fewer than %s cells.", sum(samples$low), comma(params$min_cells)), sprintf("QC-passed, BoneMarrowMap-annotated cells per sample (all 23 samples of LK1-LK6, including the 4 excluded, shown in grey). Dashed line = %s cells. Bars coloured by status; run in brackets. Source: per-run caches of report 36 (as scripts 40/50).", comma(params$min_cells)))}
+# Horizontal bars, smallest at the bottom, with the threshold line.
+ggplot(samples, aes(cells, reorder(sprintf("%s (%s)", donor, run), cells), fill = status)) +
+  geom_col() + geom_text(aes(label = comma(cells)), hjust = -0.15, size = 3.2) +
+  geom_vline(xintercept = params$min_cells, linetype = 2, colour = "grey30") +
+  scale_x_continuous(labels = comma, expand = expansion(mult = c(0, 0.12))) +
+  scale_fill_manual(values = status_cols) + labs(x = "QC-passed cells", y = NULL, fill = NULL)
+```
+
+```{r cells-table}
+# Every sample with its count, status and exclusion reason.
+knitr::kable(samples %>% transmute(sample = donor, run, status, cells, `below threshold` = ifelse(low, "yes", ""), `excluded because` = reason),
+             format.args = list(big.mark = ","),
+             caption = tabcap(sprintf("Cells per sample; %s are below %s cells.", paste(samples$donor[samples$low], collapse = " and "), comma(params$min_cells)),
+                              "All 23 samples of LK1-LK6, smallest first: QC-passed, BoneMarrowMap-annotated cells (the cells every cohort analysis uses), status, and the reason for each exclusion. Source: per-run caches of report 36; sample category from the newest oncoprint table."))
+```
+
+# 2. The reference: healthy bone marrow
+
+```{r reference}
+# BoneMarrowMap reference cells: UMAP coordinates and broad type. The full
+# reference object is 345 MB, so only these columns are cached. A random
+# subset is drawn as the background of every projected UMAP below.
+REF_PATH <- file.path(CACHE_DIR, "bmm_reference_umap.rds")
+if (!file.exists(REF_PATH)) {
+  r <- readRDS(params$bmm_ref)
+  saveRDS(tibble(UMAP1 = r$umap$embedding[, 1], UMAP2 = r$umap$embedding[, 2], celltype = r$meta_data$CellType_Broad,
+                 sorting = r$meta_data$Sorting, donor = r$meta_data$Donor), REF_PATH)
+  rm(r); invisible(gc(verbose = FALSE))
+}
+ref <- readRDS(REF_PATH)
+ref_bg <- ref[sample.int(nrow(ref), min(params$n_ref_bg, nrow(ref))), ]
+# Every cell type present (ours and the reference's) must have a palette
+# entry; check_palette warns rather than dropping unknown labels.
+pal <- check_palette(unique(c(ref$celltype, md$celltype)))
+ct_levels <- intersect(celltype_order, unique(c(ref$celltype, md$celltype)))
+```
+
+```{r ref-umap, fig.width=11, fig.height=8, fig.cap = figcap("The BoneMarrowMap healthy reference that every sample was projected onto.", sprintf("BoneMarrowMap reference UMAP (%s cells, %d donors, bulk and sorted healthy marrow; a random %s shown), coloured by broad cell type (bespoke palette). Every UMAP below uses these coordinates, with the reference in grey behind. Source: BoneMarrowMap Symphony reference.", comma(nrow(ref)), n_distinct(ref$donor), comma(nrow(ref_bg))))}
+# Reference coloured by broad type, labelled at each type's median.
+lab <- ref %>% group_by(celltype) %>% summarise(UMAP1 = median(UMAP1), UMAP2 = median(UMAP2), .groups = "drop")
+ggplot(ref_bg %>% mutate(celltype = factor(celltype, levels = ct_levels)), aes(UMAP1, UMAP2, colour = celltype)) +
+  geom_point(size = 0.1, alpha = 0.4) +
+  ggrepel::geom_text_repel(data = lab, aes(label = celltype), colour = "black", size = 3, inherit.aes = TRUE, seed = 1, max.overlaps = 30) +
+  scale_colour_manual(values = pal) + theme_void(base_size = 12) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1), ncol = 1)) + labs(colour = NULL)
+```
+
+```{r helpers}
+# One projected UMAP per sample: reference in light grey behind, the
+# sample's cells coloured by broad cell type on top. Panel title = sample,
+# run, cell count (and "excluded" where it applies).
+sample_umaps <- function(donors, ncol = 3) {
+  d <- md %>% filter(donor %in% donors, !is.na(UMAP1)) %>%
+    left_join(samples %>% select(donor, cells, run_s = run), by = "donor") %>%
+    mutate(panel = sprintf("%s (%s, n=%s)%s", donor, run_s, comma(cells), ifelse(status == "excluded", " - excluded", "")),
+           celltype = factor(celltype, levels = ct_levels))
+  d$panel <- factor(d$panel, levels = unique(d$panel[order(match(d$donor, donors))]))
+  ggplot(d, aes(UMAP1, UMAP2)) +
+    geom_point(data = ref_bg %>% select(UMAP1, UMAP2), colour = "grey90", size = 0.05) +
+    geom_point(aes(colour = celltype), size = 0.25, alpha = 0.7) +
+    facet_wrap(~ panel, ncol = ncol) + scale_colour_manual(values = pal, drop = TRUE) +
+    theme_void(base_size = 11) + guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+    labs(colour = NULL) + theme(strip.text = element_text(size = 10, face = "bold", margin = margin(b = 3)))
+}
+# Cells per broad cell type for a set of samples (wide table, types in
+# palette order, plus a total row).
+celltype_counts <- function(donors) {
+  md %>% filter(donor %in% donors) %>% mutate(celltype = factor(celltype, levels = ct_levels)) %>%
+    count(celltype, donor) %>% pivot_wider(names_from = donor, values_from = n, values_fill = 0) %>%
+    select(celltype, any_of(donors)) %>% mutate(celltype = as.character(celltype)) %>%
+    bind_rows(summarise(., celltype = "total", across(-celltype, sum)))
+}
+```
+
+# 3. Our normals
+
+```{r umap-normals, fig.width=15, fig.height=10, fig.cap = figcap("Each normal donor's cells on the healthy reference.", sprintf("Projected UMAP (BoneMarrowMap) of each normal: the five cohort normals (%s) and the excluded normal-CD34-01 (CD34-depleted, last panel). QC-passed cells coloured by broad cell type over the reference in grey (Figure 2). Panel title: sample, run, cells.", paste(params$expected_normals, collapse = ", ")))}
+# Five cohort normals, then the excluded normal last.
+sample_umaps(c(params$expected_normals, "normal-CD34-01"), ncol = 3)
+```
+
+```{r umap-normals-pooled, fig.width=17, fig.height=7.5, fig.cap = figcap("The five cohort normals pooled, next to the reference.", "Left: all QC-passed cells of the five cohort normals together, coloured by broad cell type, on the reference in grey. Right: the reference coloured the same way (as Figure 2), for comparing which regions the normals fill. normal-CD34-01 not included.")}
+# Pooled normals vs the coloured reference.
+pn <- md %>% filter(status == "normal (cohort)", !is.na(UMAP1)) %>% mutate(celltype = factor(celltype, levels = ct_levels))
+p1 <- ggplot(pn, aes(UMAP1, UMAP2)) + geom_point(data = ref_bg %>% select(UMAP1, UMAP2), colour = "grey90", size = 0.05) +
+  geom_point(aes(colour = celltype), size = 0.2, alpha = 0.6) + labs(title = sprintf("Five cohort normals (n=%s)", comma(nrow(pn))))
+p2 <- ggplot(ref_bg %>% mutate(celltype = factor(celltype, levels = ct_levels)), aes(UMAP1, UMAP2, colour = celltype)) +
+  geom_point(size = 0.1, alpha = 0.4) + labs(title = "BoneMarrowMap reference")
+(p1 | p2) + plot_layout(guides = "collect") & scale_colour_manual(values = pal, drop = FALSE) & theme_void(base_size = 12) &
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) & labs(colour = NULL)
+```
+
+```{r normals-composition, fig.width=12, fig.height=6, fig.cap = figcap("Cell type composition of each normal against healthy marrow.", "Stacked bars = % of each sample's QC-passed cells per broad cell type (bespoke palette): the five cohort normals, the excluded normal-CD34-01, and for reference the BoneMarrowMap reference donors sampled as unsorted ('Bulk') marrow, pooled. Large differences from the reference show which compartments a normal under- or over-represents.")}
+# Composition bars: normals, the excluded normal, and the bulk reference.
+comp <- bind_rows(md %>% filter(donor %in% c(params$expected_normals, "normal-CD34-01")) %>% count(sample = donor, celltype),
+                  ref %>% filter(sorting == "Bulk") %>% count(celltype) %>% mutate(sample = "reference (bulk BM)")) %>%
+  group_by(sample) %>% mutate(pct = 100 * n / sum(n)) %>% ungroup() %>%
+  mutate(sample = factor(sample, levels = c(params$expected_normals, "normal-CD34-01", "reference (bulk BM)")),
+         celltype = factor(celltype, levels = ct_levels))
+ggplot(comp, aes(sample, pct, fill = celltype)) + geom_col() + scale_fill_manual(values = pal, drop = TRUE) +
+  labs(x = NULL, y = "% of cells", fill = NULL) + theme(axis.text.x = element_text(angle = 30, hjust = 1)) +
+  guides(fill = guide_legend(ncol = 1))
+```
+
+```{r normals-counts}
+# Cells per broad type per normal, plus the five pooled. This is the
+# "enough?" table: a population with a few dozen cells pooled is too thin
+# for a normal reference in DE or pseudobulk.
+nc <- celltype_counts(c(params$expected_normals, "normal-CD34-01")) %>%
+  mutate(`5 normals pooled` = rowSums(across(all_of(params$expected_normals))),
+         `normals with >= 50` = rowSums(across(all_of(params$expected_normals), ~ .x >= 50)))
+nc$`normals with >= 50`[nc$celltype == "total"] <- NA
+write.csv(nc, file.path(TAB_DIR, "normals_cells_per_celltype.csv"), row.names = FALSE)
+knitr::kable(nc, format.args = list(big.mark = ","),
+             caption = tabcap("Cells each normal contributes per cell type.",
+                              "QC-passed cells per BoneMarrowMap broad cell type for the five cohort normals and the excluded normal-CD34-01 (CD34-depleted). '5 normals pooled' excludes normal-CD34-01. 'normals with >= 50' = how many of the five have at least 50 cells of that type (the scale at which a donor gives a usable pseudobulk; script 50 used a 10-cell floor). Source: per-run caches of report 36."))
+```
+
+# 4. Samples below `r comma(params$min_cells)` cells
+
+```{r umap-low, fig.width=12, fig.height=6, fig.cap = figcap(sprintf("The %d samples below %s cells.", sum(samples$low), comma(params$min_cells)), sprintf("Projected UMAP of each sample with fewer than %s QC-passed cells (%s), as Figure 3.", comma(params$min_cells), paste(sprintf("%s: %s", samples$donor[samples$low], comma(samples$cells[samples$low])), collapse = "; ")))}
+# Low-cell samples, smallest first.
+sample_umaps(samples$donor[samples$low], ncol = 2)
+```
+
+```{r low-counts}
+# Cells per broad type in the low-cell samples.
+knitr::kable(celltype_counts(samples$donor[samples$low]), format.args = list(big.mark = ","),
+             caption = tabcap("Cell types in the low-cell samples.",
+                              sprintf("QC-passed cells per BoneMarrowMap broad cell type for each sample below %s cells. Source: per-run caches of report 36.", comma(params$min_cells))))
+```
+
+# 5. Excluded samples
+
+```{r umap-excluded, fig.width=12, fig.height=10, fig.cap = figcap("The four excluded samples.", "Projected UMAP of each excluded sample, as Figure 3: HBDN498-TP53 (B-ALL, not AML), AWEI486 (removed on request), MOLM13 (cell line), normal-CD34-01 (CD34-depleted, not whole marrow). None is used in any cohort analysis.")}
+# The four excluded samples.
+sample_umaps(params$exclude_donors, ncol = 2)
+```
+
+```{r session}
+sessionInfo()
+```

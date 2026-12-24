@@ -1,0 +1,1305 @@
+---
+title: "Candidate explorer: single-file HTML version 2 (adds WEHI proteomics)"
+subtitle: "Script 61's score, interactive in the browser, for viewers without R or the cluster"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  # The Shiny app's data (script 61.1) and the app itself (its field
+  # descriptions are reused, so the two never drift apart).
+  app_data: "../results/candidate_app"
+  app_r: "apps/candidate_explorer/app.R"
+  # Genes with full per-gene plots: script 61's top n_detail, plus every
+  # Bordeleau clinical antigen and every gene with a CITE-seq antibody. All
+  # other genes keep their scores, ranks and score profile.
+  n_detail: 1000
+  # Cells on the UMAPs: a fixed random subsample of the app's display cells
+  # (stem/progenitor cells on script 50's UMAP, other cells on the projected
+  # UMAP only).
+  n_sp: 4000
+  n_other: 4000
+  seed: 612
+  # WEHI proteomics: DE table (significant proteins only) and the donor list
+  # matched by hand against the RNA cohort.
+  wehi_de: "../proteome/WEHI/DE_proteomics_batch1_2026-11-06.csv"
+  wehi_donors: "../proteome/WEHI/donor_matches_proteomics_vs_RNA.csv"
+  # The page; it stops with an error above max_mb.
+  out_dir: "../results/candidate_explorer"
+  max_mb: 60
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE, fig.width = 10, fig.height = 7, dpi = 150)
+
+# Packages: rhdf5 to read the app's per-cell counts, jsonlite to pack the
+# data into the page, V8 to run the page's scoring code from R and check it
+# against script 61 and the Shiny app.
+suppressPackageStartupMessages({
+  library(Matrix); library(rhdf5); library(jsonlite); library(V8)
+  library(dplyr); library(tidyr); library(tibble); library(purrr); library(stringr)
+  library(knitr)
+})
+Sys.setenv(HDF5_USE_FILE_LOCKING = "FALSE")
+
+OUT_DIR <- params$out_dir
+dir.create(OUT_DIR, recursive = TRUE, showWarnings = FALSE)
+OUT_FILE <- file.path(OUT_DIR, sprintf("AML_candidate_explorer_v2_%s.html", Sys.Date()))
+
+# Copies a local file to the share without ever leaving a broken file in
+# place (as script 61.1): copied under a ".partial" name, size checked, then
+# renamed over the old file.
+copy_checked <- function(src, dest) {
+  part <- paste0(dest, ".partial"); unlink(part)
+  ok <- file.copy(src, part, overwrite = TRUE) && file.size(part) == file.size(src)
+  if (!ok) { unlink(part); stop("Copy to the share failed or was truncated: ", dest) }
+  stopifnot(file.rename(part, dest))
+  invisible(dest)
+}
+# R colour names (e.g. grey25) to hex: the browser does not know R's names.
+to_hex <- function(x) setNames(rgb(t(col2rgb(x)), maxColorValue = 255), names(x))
+```
+
+```{r legends, include=FALSE}
+# Numbered table legends (no figures in this report), as in scripts 61 / 61.1.
+LEG <- list(); TAB_ORDER <- c("geneset", "cells", "parts", "check", "controls", "prot", "prot_surface", "donors", "file")
+tab_n <- 0
+tabcap <- function(key) {
+  tab_n <<- tab_n + 1
+  if (!isTRUE(match(key, TAB_ORDER) == tab_n)) stop("Table order drifted at ", key)
+  sprintf("**Table %d.** %s", tab_n, paste(LEG[[key]], collapse = " "))
+}
+EXCL <- "Script 50 cohort (HBDN498-TP53, AWEI486, MOLM13 and normal-CD34-01 excluded; 19 donors, 5 normal, 14 AML)."
+```
+
+# Aim
+
+Make the candidate explorer usable by someone who has neither R nor the cluster: one
+HTML file on the share that opens with a double-click in Safari or Chrome. The Shiny app
+(`scripts/apps/candidate_explorer`) needs R running behind it; here the score is
+recomputed in the browser instead (JavaScript), and everything the page shows is packed
+into the file.
+
+- **Same score as the app, for every gene:** weights, both detection thresholds,
+  contrasts, groups, absence measure, mass-spec option and surface mode. Surface is fixed
+  at Bordeleau's own cut-off, SPAT >= 8 (script 61 uses > 8, so the page's default ranks
+  differ slightly from script 61's; Table 5);
+  hockey plot, ranking table, score profile violins and the Values tab.
+- **Full per-gene plots for a fixed gene set:** script 61's top
+  `r format(params$n_detail, big.mark = ",")`, the clinical antigens and the CITE-seq
+  genes (dot plots, UMAPs, isoforms).
+- **Smaller UMAPs:** `r format(params$n_sp + params$n_other, big.mark = ",")` cells
+  instead of the app's 60,000.
+
+**New in version 2:** two components from WEHI's DE table, proteomics and WEHI surface
+(both weight 0 by default, so the default ranks do not change), with one tick box per
+proteomics comparison (section 5). The
+Shiny app and script 61 do not have them; only this page does.
+
+The page's scoring code is run from this report (V8) and must reproduce script 61's
+ranks and the Shiny app's scoring under other settings, or the render stops.
+
+# How to open it
+
+On the Mac: Finder → Go → Connect to Server → bioinf_scratch, then double-click
+`projects/amgen/results/candidate_explorer/AML_candidate_explorer_v2_<date>.html`. It opens
+in the default browser (Safari 16.4 or later, Chrome or Firefox) and takes a few seconds
+to load. Copying it to the laptop makes it faster; it contains patient-level data, so
+keep it on Peter Mac storage (no email, no cloud links).
+
+# Conclusions
+
+*Packaging only; no conclusions.*
+
+# 1. Inputs and gene set
+
+```{r load}
+# The app's data (script 61.1) and its field descriptions (taken from the
+# app's source, so the page explains the same fields in the same words).
+D_DIR <- params$app_data
+meta  <- readRDS(file.path(D_DIR, "meta.rds"))
+genes <- readRDS(file.path(D_DIR, "genes.rds"))
+thr   <- readRDS(file.path(D_DIR, "thresholds.rds"))
+rna_dot <- readRDS(file.path(D_DIR, "rna_dot.rds"))
+cells <- readRDS(file.path(D_DIR, "cells.rds"))
+cite  <- readRDS(file.path(D_DIR, "cite.rds"))
+iso   <- readRDS(file.path(D_DIR, "isoforms.rds"))
+H5 <- file.path(D_DIR, "rna_display_counts.h5")
+
+app_exprs <- parse(params$app_r)
+is_fd <- map_lgl(as.list(app_exprs), ~ is.call(.x) && identical(.x[[1]], as.name("<-")) && identical(.x[[2]], as.name("FIELD_DESC")))
+stopifnot(sum(is_fd) == 1)
+FIELD_DESC <- eval(app_exprs[[which(is_fd)]][[3]])
+# The page's Values tab names no scripts: "(script 61)" marks values fixed at
+# the default settings (all four contrasts, >= 1 count), so it becomes
+# "(fixed, default settings)"; the other script mentions are dropped.
+FIELD_DESC <- FIELD_DESC %>% mutate(meaning = meaning %>%
+  str_replace_all(fixed("(script 50 limma-voom; script 61)"), "(pseudobulk limma-voom; fixed, default settings)") %>%
+  str_replace_all(fixed("(passed filterByExpr in script 50)"), "(passed filterByExpr)") %>%
+  str_replace_all(fixed("(script 51: "), "(") %>%
+  str_replace_all(fixed(" (script 51)"), "") %>%
+  str_replace_all(fixed("(script 61)"), "(fixed, default settings)"))
+stopifnot(!any(str_detect(FIELD_DESC$meaning, regex("script", ignore_case = TRUE))))
+
+# Hard checks: the cohort exclusions and one unit table for RNA, CITE and
+# isoforms (the page indexes all three by the same unit order).
+stopifnot(!any(c("HBDN498-TP53", "AWEI486", "MOLM13", "normal-CD34-01") %in% meta$donor_order),
+          sum(meta$donor_geno == "Normal") == 5, length(meta$donor_order) == 19,
+          identical(rna_dot$units, cite$dot$units), identical(rna_dot$units$unit, iso$units$unit),
+          identical(names(iso$unit_n), rna_dot$units$unit), identical(thr$groups, meta$aml_groups))
+```
+
+```{r geneset}
+# Genes with full plots: script 61's top n_detail, the clinical antigens and
+# the genes with a CITE-seq antibody (all in script 61's table).
+top_n <- genes$gene[genes$rank <= params$n_detail]
+ctrl  <- genes$gene[!is.na(genes$control_status)]
+citeg <- intersect(cite$ab_gene$gene, genes$gene)
+DETAIL <- unique(c(top_n, ctrl, citeg))
+stopifnot(all(DETAIL %in% rownames(rna_dot$mean)))
+LEG$geneset <- c("Genes with full per-gene plots in the page.",
+  sprintf("Script 61's ranking (%s genes scored, default weights); a gene counts once, in the first row it qualifies for. All %s genes keep their scores, ranks, score profile and values.",
+          format(nrow(genes), big.mark = ","), format(nrow(genes), big.mark = ",")),
+  "Clinical antigens: Bordeleau 2024 Table S3, scored in script 61. CITE-seq genes: genes with an antibody on the panel (joint DSB, script 61.1).", EXCL)
+kable(tibble(source = c(sprintf("script 61 top %s", format(params$n_detail, big.mark = ",")), "clinical antigens (not in the top)",
+                        "CITE-seq genes (not above)", "total"),
+             genes = c(length(top_n), length(setdiff(ctrl, top_n)), length(setdiff(citeg, c(top_n, ctrl))), length(DETAIL))),
+      caption = tabcap("geneset"))
+```
+
+# 2. Cells on the UMAPs
+
+```{r cells}
+# Fixed random subsample of the app's display cells: n_sp stem/progenitor
+# cells (both UMAPs) and n_other other cells (projected UMAP only).
+set.seed(params$seed)
+sp_i <- which(cells$in_sp); ot_i <- which(!cells$in_sp)
+SUB <- sort(c(sample(sp_i, params$n_sp), sample(ot_i, params$n_other)))
+sub_cells <- cells[SUB, ]
+LEG$cells <- c("Cells drawn on the page's UMAPs.",
+  sprintf("A fixed random subsample (seed %d) of the Shiny app's 60,000 display cells (script 61.1): %s stem/progenitor cells (script 50's UMAP and the BoneMarrowMap projection) and %s other cohort cells (projection only). Rows: script 50's named group (stem/progenitor) or the broad cell type lineage (others).",
+          params$seed, format(params$n_sp, big.mark = ","), format(params$n_other, big.mark = ",")), EXCL)
+kable(sub_cells %>% mutate(group = ifelse(in_sp, paste("stem/progenitor:", sp_group), paste("other:", meta$lineage[celltype]))) %>%
+        count(group, name = "cells"), format.args = list(big.mark = ","), caption = tabcap("cells"))
+```
+
+# 3. Packing the data
+
+The data goes into the page as one JSON object, compressed (zlib) and base64-encoded; the
+browser unpacks it with its built-in decompression. Values are rounded to what the plots
+need; the scoring inputs keep full precision (15 significant digits: rounding to 7 merges near-tied t values and swaps neighbouring ranks; checked in section 4).
+
+```{r pack}
+# JSON helpers: column lists with R NA as null; matrices flattened gene-major
+# (row by row), which is how the page indexes them.
+js <- function(x, ...) toJSON(x, na = "null", digits = NA, ...)
+flat <- function(m) as.vector(t(m))
+
+# Gene table and the scoring inputs at every threshold k: penetrance per AML
+# group, % expressing per normal mature cell type.
+# WEHI proteomics. The table lists only significant proteins, so an unlisted
+# protein may be unchanged or unmeasured. Per comparison: up in AML scores
+# 0.5-1 and down 0-0.5, ordered by |log2FC| within the direction; the page
+# gives unlisted proteins a neutral 0.5.
+wehi <- read.csv(params$wehi_de, stringsAsFactors = FALSE)
+stopifnot(!anyDuplicated(wehi[c("AML_group", "gene")]), all(wehi$FDR <= 0.05),
+          all((wehi$effect > 0) == (wehi$direction == "up in AML")))
+wehi <- wehi %>% group_by(AML_group, up = effect > 0) %>% mutate(pos = min_rank(abs(effect)) / n()) %>% ungroup() %>%
+  mutate(prot_c = ifelse(up, 0.5 + 0.5 * pos, 0.5 - 0.5 * pos))
+PROT <- wehi %>% distinct(id = AML_group, comparison, AML_donors, normal_donors) %>% arrange(desc(AML_donors)) %>%
+  mutate(label = sprintf("%s (%d AML vs %d normal donors)", comparison, AML_donors, normal_donors))
+prot_wide <- wehi %>% filter(gene %in% genes$gene) %>% transmute(gene, AML_group, prot_c, prot_log2FC = effect, prot_p = p_value, prot_FDR = FDR) %>%
+  pivot_wider(names_from = AML_group, values_from = c(prot_c, prot_log2FC, prot_p, prot_FDR))
+stopifnot(all(paste0("prot_c_", PROT$id) %in% names(prot_wide)))
+# WEHI's protein-level annotations: one value per gene, so the render stops if
+# two comparisons disagree. Blank transmembrane text = no annotated domain.
+prot_annot <- wehi %>% filter(gene %in% genes$gene) %>%
+  distinct(gene, prot_accession = protein_accession, prot_cell_surface = cellSurface, prot_transmembrane = na_if(Transmembrane, ""))
+stopifnot(!anyDuplicated(prot_annot$gene))
+prot_wide <- prot_wide %>% left_join(prot_annot, by = "gene")
+# The new fields' meanings for the Values tab.
+FIELD_DESC <- bind_rows(FIELD_DESC, tibble(field = c("c_proteomics", "c_wehi_surface"), meaning = c("Proteomics component (0-1) under the ticked comparisons; 0.5 = not in WEHI's list",
+    "WEHI surface component: 1 = cell surface Yes, 0 = No, 0.5 = not in WEHI's list")),
+  tibble(field = c("prot_accession", "prot_cell_surface", "prot_transmembrane"),
+         meaning = c("Protein accession in WEHI's table (NA = not in the significant-only list)",
+                     "WEHI's cell surface annotation, Yes or No (separate from Bordeleau SPAT; NA = not listed)",
+                     "WEHI's transmembrane domain annotation (NA = no domain recorded, or not listed)")),
+  map_dfr(PROT$id, ~ tibble(field = paste0(c("prot_c_", "prot_log2FC_", "prot_p_", "prot_FDR_"), .x),
+    meaning = paste(c("Proteomics component in", "WEHI log2FC (AML / normal), total samples, in", "WEHI limma p value in", "WEHI limma FDR in"), PROT$comparison[PROT$id == .x], "(NA = not in the significant-only list)"))))
+stopifnot(!any(str_detect(FIELD_DESC$meaning, regex("script", ignore_case = TRUE))))
+
+# WEHI surface component: Yes = 1, No = 0, not in WEHI's list = neutral 0.5
+# (unlisted proteins have no annotation), the same neutral as proteomics.
+G <- genes %>% left_join(prot_wide, by = "gene") %>%
+  mutate(c_wehi_surface = case_when(prot_cell_surface == "Yes" ~ 1, prot_cell_surface == "No" ~ 0, TRUE ~ 0.5)) %>%
+  mutate(across(where(is.double), ~ signif(.x, 15)))
+stopifnot(identical(G$gene, genes$gene))
+PEN  <- map(thr$pen, ~ signif(.x[genes$gene, thr$groups, drop = FALSE], 15))
+MPCT <- map(thr$mature_pct, ~ signif(.x[genes$gene, thr$mature_types, drop = FALSE], 15))
+col_hex <- to_hex(meta$celltype_cols)
+meta_js <- list(aml_groups = meta$aml_groups, mature_types = thr$mature_types, k = thr$k, donor_order = meta$donor_order,
+                donor_geno = as.list(meta$donor_geno), celltype_levels = meta$celltype_levels, celltype_cols = as.list(col_hex),
+                lineage = as.list(meta$lineage), pops = meta$pops, made = meta$made, page_made = as.character(Sys.time()),
+                n_detail_top = params$n_detail, n_sp = params$n_sp, n_other = params$n_other,
+                field_desc = unname(map2(FIELD_DESC$field, FIELD_DESC$meaning, c)), detail = DETAIL,
+                prot = unname(map2(PROT$id, PROT$label, c)))
+core <- list(
+  meta = js(meta_js, auto_unbox = TRUE),
+  G    = js(as.list(G)),
+  pen  = js(map(PEN, flat)),
+  mp   = js(map(MPCT, flat)))
+
+# RNA per gene (detail set): dot plot values per donor x cell type unit
+# (% cells x 10 at each k, mean log-norm) and the counts of the subsampled
+# cells (sparse: cell index, count), read from the app's HDF5 file.
+h5_genes <- as.character(h5read(H5, "genes")); h5_ptr <- as.numeric(h5read(H5, "indptr"))
+stopifnot(identical(as.character(h5read(H5, "cells")), cells$cell), all(DETAIL %in% h5_genes))
+sub_pos <- match(seq_len(nrow(cells)), SUB) - 1L
+rna <- map(setNames(DETAIL, DETAIL), function(g) {
+  j <- match(g, h5_genes); a <- h5_ptr[j]; b <- h5_ptr[j + 1]
+  ci <- integer(0); cc <- numeric(0)
+  if (b > a) {
+    idx <- list((a + 1):b)
+    ii <- as.integer(h5read(H5, "indices", index = idx)) + 1L; xx <- as.numeric(h5read(H5, "counts", index = idx))
+    keep <- !is.na(sub_pos[ii]); ci <- sub_pos[ii][keep]; cc <- xx[keep]
+  }
+  c(map(rna_dot$pct10, ~ unname(.x[g, ])), list(mean = unname(round(rna_dot$mean[g, ], 3)), i = ci, c = cc))
+})
+h5closeAll()
+
+# Cells: both UMAPs (NA = not a stem/progenitor cell), cell type, script 50
+# group, library size (for log-normalising the counts in the page).
+cells_js <- with(sub_cells, list(U1 = round(UMAP1, 3), U2 = round(UMAP2, 3), P1 = round(pUMAP1, 3), P2 = round(pUMAP2, 3),
+                                 ct = celltype, sp = sp_group, lib = lib))
+
+# CITE-seq (joint DSB): antibodies per gene, dot plot values per unit and
+# per-cell values of the subsampled cells.
+ab_of <- split(cite$ab_gene$adt, cite$ab_gene$gene)
+cite_js <- list(ab_of = ab_of,
+  dot = map(setNames(rownames(cite$dot$mean), rownames(cite$dot$mean)), ~ list(pct = unname(round(cite$dot$pct[.x, ], 1)), mean = unname(round(cite$dot$mean[.x, ], 3)))),
+  cells = map(setNames(rownames(cite$cells), rownames(cite$cells)), ~ unname(round(cite$cells[.x, sub_cells$cell], 2))))
+
+# Isoforms per gene (detail set): annotation, counts and cells per population
+# (usage bars), per unit (dot plot, sparse) and exons (schematic).
+ann_d <- iso$ann %>% filter(gene %in% DETAIL)
+ex_d <- iso$exons %>% filter(merged_id %in% ann_d$merged_id)
+ex_by <- split(ex_d, ex_d$merged_id)
+sparse_rows <- function(M) map(seq_len(nrow(M)), function(r) { v <- M[r, ]; nz <- which(v != 0); list(i = nz - 1L, x = signif(unname(v[nz]), 5)) })
+iso_genes <- map(split(ann_d, ann_d$gene), function(a) {
+  ids <- a$merged_id
+  ex <- bind_rows(ex_by[ids])
+  gp <- if (a$gene[1] %in% rownames(iso$gene_pop_P)) unname(iso$gene_pop_P[a$gene[1], meta$pops]) else NULL
+  list(id = ids, type = a$iso_type, aml = a$aml_only, cat = a$category, nex = a$n_exons,
+       popS = flat(signif(iso$pop_S[ids, meta$pops, drop = FALSE], 5)), popP = flat(iso$pop_P[ids, meta$pops, drop = FALSE]), gP = gp,
+       uS = sparse_rows(as.matrix(iso$unit_S[ids, , drop = FALSE])), uP = sparse_rows(as.matrix(iso$unit_P[ids, , drop = FALSE])),
+       ex = list(id = match(ex$merged_id, ids) - 1L, s = ex$start, e = ex$end),
+       chr = unbox(if (nrow(ex)) ex$chr[1] else NA_character_), strand = unbox(if (nrow(ex)) ex$strand[1] else NA_character_))
+})
+iso_js <- list(pop_n = unname(iso$pop_n[meta$pops]), unit_n = unname(iso$unit_n), unit_lib = unname(iso$unit_lib), genes = iso_genes)
+
+parts <- c(core, list(
+  units = js(list(donor = rna_dot$units$donor, celltype = rna_dot$units$celltype)),
+  rna = js(rna), cells = js(cells_js), cite = js(cite_js), iso = js(iso_js)))
+data_json <- paste0("{", paste0('"', names(parts), '":', unlist(parts), collapse = ","), "}")
+data_z <- memCompress(charToRaw(data_json), type = "gzip")
+data_b64 <- base64_enc(data_z)
+
+LEG$parts <- c("Size of each part of the packed data.",
+  "MB of JSON before compression; the page holds all parts as one zlib-compressed, base64-encoded block (total in the last row). Detail parts cover the gene set of Table 1; the cells and CITE-seq per-cell values cover the subsample of Table 2.")
+kable(tibble(part = c(names(parts), "all, compressed + base64"),
+             MB = round(c(nchar(unlist(parts), type = "bytes"), nchar(data_b64, type = "bytes")) / 1e6, 1)),
+      caption = tabcap("parts"))
+```
+
+# 4. Check: the page's score against script 61 and the app
+
+The page's scoring code (below) is run here in V8 on exactly the data packed into the
+page. Under the default settings its ranks must equal script 61's; under other settings
+they must equal the Shiny app's scoring, reimplemented in R as in `app.R`.
+
+```{cat, engine.opts = list(file = file.path(tempdir(), "score.js"))}
+// Scoring: the same components, score and ranks as the Shiny app's
+// scored(). Used by the page and run by the report's V8 check.
+"use strict";
+var COMP = ["target", "penetrance", "absence", "surface", "isoform", "specificity", "breadth", "normal_breadth", "proteomics", "wehi_surface"];
+
+// Numeric columns of the gene table: JSON null (R NA) -> NaN, so the
+// arithmetic matches R's NA handling; text and TRUE/FALSE columns stay.
+function prepData(D) {
+  var G = D.G;
+  Object.keys(G).forEach(function (k) {
+    var col = G[k];
+    if (col.some(function (v) { return typeof v === "number"; }))
+      G[k] = Float64Array.from(col, function (v) { return v === null ? NaN : v; });
+  });
+  D.n = G.gene.length; D.gidx = {};
+  G.gene.forEach(function (g, i) { D.gidx[g] = i; });
+}
+
+// dplyr::percent_rank: (min rank - 1) / (non-NA values - 1); NA stays NA.
+function pctRank(x) {
+  var n = x.length, idx = [], out = new Float64Array(n).fill(NaN);
+  for (var i = 0; i < n; i++) if (!isNaN(x[i])) idx.push(i);
+  idx.sort(function (a, b) { return x[a] - x[b]; });
+  var m = idx.length, j = 0;
+  while (j < m) {
+    var k = j;
+    while (k + 1 < m && x[idx[k + 1]] === x[idx[j]]) k++;
+    var v = m > 1 ? j / (m - 1) : NaN;
+    for (var q = j; q <= k; q++) out[idx[q]] = v;
+    j = k + 1;
+  }
+  return out;
+}
+
+// dplyr::min_rank(desc(score)) over the kept genes; also returns the genes
+// in rank order (ties in table order, as arrange()).
+function rankDesc(score, keep) {
+  var n = score.length, idx = [], r = new Float64Array(n).fill(NaN);
+  for (var i = 0; i < n; i++) if (keep[i] && !isNaN(score[i])) idx.push(i);
+  idx.sort(function (a, b) { return score[b] - score[a]; });
+  var j = 0;
+  while (j < idx.length) {
+    var k = j;
+    while (k + 1 < idx.length && score[idx[k + 1]] === score[idx[j]]) k++;
+    for (var q = j; q <= k; q++) r[idx[q]] = j + 1;
+    j = k + 1;
+  }
+  return { rank: r, order: idx };
+}
+
+function median(v) {
+  var s = v.slice().sort(function (a, b) { return a - b; }), n = s.length;
+  return n % 2 ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2;
+}
+
+// S: w (weights by component), k / k_abs ("k1", "k2", ...), contrasts and
+// groups (names), absence ("pct" or "cpm"), spat_cut (surface = SPAT > cut),
+// need_ms, surface_only, prot (proteomics comparison ids).
+function scoreAll(D, S) {
+  var G = D.G, n = D.n, A = D.meta.aml_groups, nm = D.meta.mature_types.length, na = A.length;
+  var cons = [].concat(S.contrasts), grps = [].concat(S.groups);
+  var tc = cons.map(function (c) { return G["t_" + c.replace(/ /g, "_")]; }), nc = tc.length;
+  var gi = grps.map(function (g) { return A.indexOf(g); });
+  var pc = [].concat(S.prot).map(function (id) { return G["prot_c_" + id]; }), prot = new Float64Array(n);
+  var P = D.pen[S.k], M = D.mp[S.k_abs];
+  var max_t = new Float64Array(n), tau = new Float64Array(n), xmaxA = new Float64Array(n), min_t = new Float64Array(n),
+      pen = new Float64Array(n), absv = new Float64Array(n), med = new Float64Array(n), nexp = new Int32Array(n),
+      spec = new Float64Array(n), spec_c = new Array(n), abs_type = new Array(n), surf = new Uint8Array(n);
+  for (var i = 0; i < n; i++) {
+    // Contrasts: best t (NA if untested in all), x = max(t, 0) with
+    // untested = 0, tau, strongest contrast, min t.
+    var mt = -Infinity, any = false, xm = 0, xmi = -1, mn = Infinity, x = new Array(nc);
+    for (var j = 0; j < nc; j++) {
+      var t = tc[j][i];
+      if (!isNaN(t)) { any = true; if (t > mt) mt = t; }
+      var t0 = isNaN(t) ? 0 : t;
+      x[j] = Math.max(t0, 0);
+      if (x[j] > xm) { xm = x[j]; xmi = j; }
+      if (t0 < mn) mn = t0;
+    }
+    max_t[i] = any ? mt : NaN; xmaxA[i] = xm; min_t[i] = mn;
+    if (nc >= 2 && xm > 0) { var s = 0; for (j = 0; j < nc; j++) s += 1 - x[j] / xm; tau[i] = s / (nc - 1); } else tau[i] = NaN;
+    spec_c[i] = xmi >= 0 ? cons[xmi] : null;
+    var ss = xm * tau[i]; spec[i] = isNaN(ss) ? 0 : ss;
+    // Penetrance: best selected group at threshold k.
+    var p = -Infinity; for (j = 0; j < gi.length; j++) p = Math.max(p, P[i * na + gi[j]]); pen[i] = p;
+    // Normal mature types at threshold k_abs: worst type (first max), median,
+    // types with >= 5% expressing.
+    var row = new Array(nm), mx = -Infinity, mxi = 0, ne = 0;
+    for (j = 0; j < nm; j++) { var v = M[i * nm + j]; row[j] = v; if (v > mx) { mx = v; mxi = j; } if (v >= 5) ne++; }
+    absv[i] = S.absence === "pct" ? mx : G.mature_max_cpm[i];
+    abs_type[i] = D.meta.mature_types[mxi]; med[i] = median(row); nexp[i] = ne;
+    // Surface: SPAT above the cut-off; NA detection = not detected.
+    var sp = G.SPAT[i], ok = !isNaN(sp) && sp > S.spat_cut;
+    if (S.need_ms) ok = ok && G.bordeleau_ms_detected[i] === true;
+    surf[i] = ok ? 1 : 0;
+    // Proteomics: best value among the ticked comparisons listing the protein;
+    // listed in none = neutral 0.5.
+    var pb = -Infinity; for (j = 0; j < pc.length; j++) if (!isNaN(pc[j][i]) && pc[j][i] > pb) pb = pc[j][i];
+    prot[i] = pb === -Infinity ? 0.5 : pb;
+  }
+  var C = {
+    target: pctRank(max_t).map(function (v) { return isNaN(v) ? 0 : v; }),
+    penetrance: pctRank(pen),
+    absence: pctRank(absv).map(function (v) { return 1 - v; }),
+    surface: Float64Array.from(surf),
+    isoform: Float64Array.from(G.c_isoform),
+    specificity: nc >= 2 ? pctRank(spec) : new Float64Array(n),
+    breadth: pctRank(min_t),
+    normal_breadth: pctRank(med).map(function (v) { return 1 - v; }),
+    proteomics: prot,
+    wehi_surface: Float64Array.from(G.c_wehi_surface)
+  };
+  var wsum = COMP.reduce(function (a, c) { return a + S.w[c]; }, 0), score = new Float64Array(n);
+  for (i = 0; i < n; i++) { var sc = 0; for (j = 0; j < COMP.length; j++) sc += C[COMP[j]][i] * S.w[COMP[j]]; score[i] = sc / wsum; }
+  var keep = S.surface_only ? surf : new Uint8Array(n).fill(1);
+  var rk = rankDesc(score, keep);
+  return { c: C, score: score, rank: rk.rank, order: rk.order, surf: surf, max_t: max_t, tau: tau, xmax: xmaxA, spec: spec,
+           spec_c: spec_c, min_t: min_t, pen: pen, absv: absv, abs_type: abs_type, med: med, nexp: nexp };
+}
+```
+
+```{r check}
+# R reference: the Shiny app's scored() (app.R) on the same rounded inputs.
+r_score <- function(S) {
+  w <- unlist(S$w); tcols <- paste0("t_", str_replace_all(S$contrasts, " ", "_"))
+  Tm <- as.matrix(G[tcols]); max_t <- suppressWarnings(apply(Tm, 1, max, na.rm = TRUE)); max_t[!is.finite(max_t)] <- NA
+  T0 <- Tm; T0[is.na(T0)] <- 0; X <- pmax(T0, 0); xmax <- apply(X, 1, max); n <- ncol(X)
+  tau <- if (n >= 2) ifelse(xmax > 0, rowSums(1 - X / ifelse(xmax > 0, xmax, 1)) / (n - 1), NA_real_) else rep(NA_real_, nrow(X))
+  pen <- apply(PEN[[S$k]][, S$groups, drop = FALSE], 1, max)
+  MP <- MPCT[[S$k_abs]]
+  absv <- if (S$absence == "pct") apply(MP, 1, max) else G$mature_max_cpm
+  surf <- !is.na(G$SPAT) & G$SPAT > S$spat_cut
+  if (S$need_ms) surf <- surf & replace_na(G$bordeleau_ms_detected, FALSE)
+  prot <- rep(0.5, nrow(G))
+  if (length(S$prot)) { p <- suppressWarnings(apply(as.matrix(G[paste0("prot_c_", S$prot)]), 1, max, na.rm = TRUE)); prot <- ifelse(is.finite(p), p, 0.5) }
+  C <- cbind(target = replace_na(percent_rank(max_t), 0), penetrance = percent_rank(pen), absence = 1 - percent_rank(absv),
+             surface = as.numeric(surf), isoform = G$c_isoform,
+             specificity = if (n >= 2) percent_rank(replace_na(xmax * tau, 0)) else 0,
+             breadth = percent_rank(apply(T0, 1, min)), normal_breadth = 1 - percent_rank(apply(MP, 1, median)), proteomics = prot, wehi_surface = G$c_wehi_surface)
+  score <- as.vector(C[, names(w)] %*% w) / sum(w)
+  if (S$surface_only) score[!surf] <- NA
+  list(score = score, rank = min_rank(desc(score)))
+}
+
+# The page's code in V8, on the page's own JSON.
+ct <- v8()
+ct$eval(paste(readLines(file.path(tempdir(), "score.js")), collapse = "\n"))
+ct$eval(paste0("var D = {", paste0('"', names(core), '":', unlist(core), collapse = ","), "}; prepData(D);"))
+js_score <- function(S) {
+  ct$eval(paste0("var out = scoreAll(D, ", toJSON(S, auto_unbox = TRUE), ");"))
+  list(score = ct$get(JS("Array.from(out.score)")), rank = ct$get(JS("Array.from(out.rank)")))
+}
+
+W0 <- list(target = 1, penetrance = 1, absence = 1, surface = 1, isoform = 0.25, specificity = 0, breadth = 0, normal_breadth = 0, proteomics = 0, wehi_surface = 0)
+S0 <- list(w = W0, k = "k1", k_abs = "k1", contrasts = meta$aml_groups, groups = meta$aml_groups, absence = "pct",
+           spat_cut = 8, need_ms = FALSE, surface_only = FALSE, prot = PROT$id)
+mod <- function(...) modifyList(S0, list(...))
+# The page's own default: surface fixed at SPAT >= 8 (spat_cut 7, SPAT
+# scores are whole numbers); S0 (> 8) is script 61's rule, kept to check
+# the page's code against script 61's ranks.
+S_PAGE <- mod(spat_cut = 7)
+SETTINGS <- list(
+  `script 61 (SPAT > 8)` = S0,
+  `page default (SPAT >= 8)` = S_PAGE,
+  `absence at >= 3 counts` = mod(k_abs = "k3"),
+  `penetrance at >= 2, absence at >= 5` = mod(k = "k2", k_abs = "k5"),
+  `two HSC contrasts, two HSC groups` = mod(contrasts = c("TP53 HSC", "FLT3 HSC"), groups = c("TP53 HSC", "FLT3 HSC")),
+  `one contrast (KRAS GMP)` = mod(contrasts = "KRAS GMP"),
+  `absence as max CPM` = mod(absence = "cpm"),
+  `SPAT >= 8 + mass spec` = mod(spat_cut = 7, need_ms = TRUE),
+  `surface genes only` = mod(surface_only = TRUE),
+  `all ten components at 1` = mod(w = map(W0, ~ 1)),
+  `proteomics at 1, both comparisons` = mod(spat_cut = 7, w = modifyList(W0, list(proteomics = 1))),
+  `proteomics at 2, FLT3 only` = mod(spat_cut = 7, w = modifyList(W0, list(proteomics = 2)), prot = "FLT3"),
+  `proteomics at 1, TP53 only` = mod(spat_cut = 7, w = modifyList(W0, list(proteomics = 1)), prot = "TP53"),
+  `proteomics at 1, none ticked` = mod(spat_cut = 7, w = modifyList(W0, list(proteomics = 1)), prot = character(0)),
+  `WEHI surface at 1` = mod(spat_cut = 7, w = modifyList(W0, list(wehi_surface = 1))),
+  `WEHI surface at 1, Bordeleau surface at 0` = mod(spat_cut = 7, w = modifyList(W0, list(wehi_surface = 1, surface = 0))))
+chk <- imap_dfr(SETTINGS, function(S, nm) {
+  r <- r_score(S); j <- js_score(S)
+  tibble(settings = nm, genes_ranked = sum(!is.na(r$rank)),
+         ranks_identical = identical(as.integer(r$rank), as.integer(j$rank)),
+         max_score_diff = max(abs(r$score - j$score), na.rm = TRUE),
+         equals_script_61 = if (nm == "script 61 (SPAT > 8)") identical(as.integer(j$rank), as.integer(genes$rank)) else NA)
+})
+stopifnot(all(chk$ranks_identical), isTRUE(chk$equals_script_61[1]), all(chk$max_score_diff < 1e-12))
+LEG$check <- c("The page's JavaScript score reproduces script 61 and the Shiny app.",
+  sprintf("Each row: one combination of sidebar settings, scored by the page's code (V8, on the packed data) and by the app's scored() reimplemented in R on the same inputs; all %s genes of script 61. Settings not named are the defaults: weights 1 / 1 / 1 / 1 / 0.25 / 0 / 0 / 0 / 0 / 0 (target, penetrance, absence, surface, isoform, specificity, breadth, normal breadth, proteomics, WEHI surface), >= 1 count for both thresholds, all four contrasts and groups, absence = max %% normal mature cells, surface = SPAT > 8 (script 61's rule; the page itself uses SPAT >= 8, second row).",
+          format(nrow(genes), big.mark = ",")),
+  "Ranks: min_rank of the descending score. The render stops if any rank differs or the ranks under script 61's settings are not script 61's.")
+kable(chk %>% mutate(max_score_diff = signif(max_score_diff, 2)), format.args = list(big.mark = ","), caption = tabcap("check"))
+```
+
+```{r controls}
+LEG$controls <- c("Clinical antigens: ranks in the page under its default settings (SPAT >= 8) next to script 61 (SPAT > 8).",
+  "Bordeleau 2024 (PMID 38838225) Table S3 antigens scored in script 61, page ranks (V8) next to script 61's; trial status Active = antibody in an ongoing AML trial. Full plots = in the detail gene set of Table 1.", EXCL)
+j0 <- js_score(S_PAGE)
+kable(genes %>% mutate(page_rank = as.integer(j0$rank)) %>% filter(!is.na(control_status)) %>% arrange(rank) %>%
+        transmute(gene, control_label, control_status, script_61_rank = rank, page_rank, full_plots = gene %in% DETAIL),
+      format.args = list(big.mark = ","), caption = tabcap("controls"))
+```
+
+# 5. Proteomics (WEHI)
+
+WEHI's table holds only significant proteins (FDR <= 0.05), on total samples. Up in AML
+scores 0.5-1 and down 0-0.5, ordered by |log2FC| within the direction; unlisted proteins
+score a neutral 0.5, because the table cannot separate unchanged from unmeasured. With
+several comparisons ticked, a protein takes its best value among those listing it.
+
+```{r prot_tab}
+# Proteins per comparison and direction, and how many reach the score.
+LEG$prot <- c("WEHI proteomics hits by comparison and direction.",
+  sprintf("Total (unsorted) samples, limma, FDR <= 0.05, AML vs 3 healthy donors; n AML donors in the table. In scored genes = also among the %s genes of the pseudobulk RNA DE, the only genes the score covers. Source: %s.", format(nrow(genes), big.mark = ","), basename(params$wehi_de)))
+kable(wehi %>% group_by(comparison, n_AML = AML_donors, n_normal = normal_donors, direction) %>%
+        summarise(proteins = n(), cell_surface = sum(cellSurface == "Yes"), in_scored_genes = sum(gene %in% genes$gene), .groups = "drop"),
+      caption = tabcap("prot"))
+```
+
+```{r prot_surface}
+# WEHI's surface annotation against the page's surface rule, for the listed
+# proteins that are scored (each protein counted once).
+LEG$prot_surface <- c("WEHI's cell surface annotation next to Bordeleau SPAT.",
+  sprintf("Proteins in WEHI's significant-only list that are among the %s scored genes, each counted once. WEHI surface = the table's cellSurface column, annotation source not stated in the file. SPAT >= 8 = the page's surface rule; no SPAT counts as below. WEHI's annotation is its own component (WEHI surface, weight 0 by default); it does not change the SPAT surface component. Source: %s; Bordeleau 2024 Table S4.", format(nrow(genes), big.mark = ","), basename(params$wehi_de)))
+kable(prot_annot %>% left_join(genes %>% select(gene, SPAT), by = "gene") %>%
+        count(WEHI_surface = prot_cell_surface, SPAT_at_least_8 = !is.na(SPAT) & SPAT >= 8, name = "proteins"), caption = tabcap("prot_surface"))
+```
+
+```{r prot_donors}
+# Proteomics donors against the RNA cohort, from the hand-checked list.
+LEG$donors <- c("WEHI proteomics donors matched to the RNA cohort.",
+  sprintf("All 11 donors of the two comparisons (7 FLT3, 1 TP53, 3 normal; total samples). Matches are exact sample-sheet IDs or same-patient IDs confirmed by Nenad. RNA contrasts: used in the pseudobulk DE (>= 10 cells). Source: %s.", basename(params$wehi_donors)))
+kable(read.csv(params$wehi_donors, stringsAsFactors = FALSE) %>% filter(proteomics_ID != "") %>%
+        transmute(proteomics_ID, proteomics_comparison, proteomics_sample, match, RNA_Donor_ID, RNA_genotype, RNA_contrasts_used, note) %>%
+        arrange(proteomics_comparison, proteomics_ID), caption = tabcap("donors"))
+```
+
+# 6. The page
+
+The page itself: layout and styles, the Methods text, then the interface code (plots
+with plotly.js, embedded from the R plotly package, so the page needs no network).
+
+```{cat, engine.opts = list(file = file.path(tempdir(), "page.html"))}
+<!doctype html>
+<!-- Page template: header, sidebar, ranking, gene panels; the placeholders are filled in the write chunk. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AML candidate explorer</title>
+<style>
+  :root { --ink: #2C3E50; --accent: #18BC9C; --muted: #7B8A8B; --line: #DCE3E8; --bg: #F4F6F7; }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; font: 14px/1.4 -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif; color: var(--ink); background: var(--bg); }
+  header.top { display: flex; align-items: center; gap: 18px; background: var(--ink); color: white; padding: 10px 18px; flex-wrap: wrap; }
+  header.top b { font-size: 18px; }
+  header.top nav { margin-left: auto; display: flex; gap: 4px; }
+  header.top nav a { color: white; padding: 4px 12px; border-radius: 3px; cursor: pointer; }
+  header.top nav a.on { background: var(--accent); }
+  #loading { padding: 40px; font-size: 16px; }
+  .page { display: flex; gap: 14px; padding: 14px; align-items: flex-start; }
+  aside#side { width: 320px; flex: none; background: white; border: 1px solid var(--line); border-radius: 4px; padding: 12px; position: sticky; top: 8px; max-height: calc(100vh - 16px); overflow-y: auto; }
+  aside h6 { margin: 12px 0 4px; font-size: 13px; text-transform: uppercase; color: var(--muted); }
+  aside label { display: block; font-size: 13px; margin: 6px 0 2px; }
+  aside .sl input { width: 100%; }
+  aside .sl .v { float: right; color: var(--muted); }
+  aside select, aside input[type=text], #gene { width: 100%; padding: 4px; font-size: 13px; }
+  aside .opt { font-size: 13px; margin: 2px 0; display: block; }
+  aside hr { border: 0; border-top: 1px solid var(--line); margin: 12px 0; }
+  button { font-size: 12px; padding: 3px 10px; border: 1px solid var(--muted); background: white; border-radius: 3px; cursor: pointer; }
+  main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 14px; }
+  .row2 { display: flex; gap: 14px; flex-wrap: wrap; }
+  .card { background: white; border: 1px solid var(--line); border-radius: 4px; padding: 10px 12px; min-width: 0; }
+  .c7 { flex: 7 1 520px; } .c5 { flex: 5 1 380px; }
+  .ch { font-weight: 600; margin-bottom: 6px; }
+  .muted { color: var(--muted); font-size: 12px; }
+  .tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--line); margin: 8px 0; flex-wrap: wrap; }
+  .tabs a { padding: 5px 12px; cursor: pointer; border: 1px solid transparent; border-bottom: 0; border-radius: 3px 3px 0 0; }
+  .tabs a.on { border-color: var(--line); background: white; font-weight: 600; margin-bottom: -1px; }
+  table.t { border-collapse: collapse; font-size: 12px; width: 100%; }
+  table.t th, table.t td { padding: 3px 6px; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; }
+  table.t th { cursor: pointer; background: #F8F9F9; position: sticky; top: 0; }
+  table.t td:nth-child(2), table.t th:nth-child(2) { text-align: left; }
+  table.t tr.sel td { background: #FDEDEC; }
+  table.t tbody tr:hover td { background: #EAF2F8; cursor: pointer; }
+  table.vals td { text-align: left; white-space: normal; vertical-align: top; }
+  table.vals td:first-child { font-family: Menlo, monospace; font-size: 11px; white-space: nowrap; }
+  .tbl-wrap { overflow-x: auto; max-height: 470px; }
+  .tbar { display: flex; gap: 8px; margin-bottom: 6px; }
+  .tbar input { flex: 1; padding: 3px 6px; }
+  .pager { display: flex; gap: 6px; align-items: center; margin-top: 6px; font-size: 12px; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .grid2 > div { height: 440px; }
+  .methods { max-width: 980px; }
+  .methods h3 { margin-top: 18px; }
+  .gt-sub { font-weight: 400; color: var(--muted); font-size: 12px; }
+</style>
+<script>__PLOTLY__</script>
+</head>
+<body>
+<header class="top">
+  <b>AML candidate explorer</b>
+  <nav><a data-page="explore" class="on">Explore</a><a data-page="methods">Methods</a></nav>
+</header>
+<div id="loading">Loading the data (a few seconds)&hellip;</div>
+<div id="page-explore" class="page" hidden>
+  <aside id="side"></aside>
+  <main>
+    <div class="row2">
+      <div class="card c7">
+        <div class="ch">Ranked genes (click a point to select)</div>
+        <div id="xr" class="muted"></div>
+        <div id="hockey" style="height:520px"></div>
+      </div>
+      <div class="card c5">
+        <div class="ch">Ranking under the current weights (click a row)</div>
+        <div class="tbar"><input id="tq" placeholder="search genes"><button id="csv">Download ranking (CSV)</button></div>
+        <div class="tbl-wrap" id="tbl"></div>
+        <div class="pager" id="tpager"></div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="ch" id="gene_title"></div>
+      <div class="tabs" id="gtabs">
+        <a data-tab="profile" class="on">Score profile</a><a data-tab="dot">Across patients and cell types</a>
+        <a data-tab="umap">UMAPs</a><a data-tab="iso">Isoforms</a><a data-tab="values">Values</a>
+      </div>
+      <div id="tab-profile" class="tab"><div id="violins" style="height:720px"></div></div>
+      <div id="tab-dot" class="tab" hidden><div id="dot_rna" style="height:560px"></div><div id="cite_dot_ui"></div><div id="dot_cite" style="height:560px"></div></div>
+      <div id="tab-umap" class="tab" hidden>
+        <div id="umap_ctl"></div>
+        <div class="grid2"><div id="u_sp_ref"></div><div id="u_sp"></div><div id="u_p_ref"></div><div id="u_p"></div></div>
+      </div>
+      <div id="tab-iso" class="tab" hidden>
+        <div id="iso_sel_ui"></div>
+        <div id="iso_usage" style="height:420px"></div>
+        <div id="iso_struct"></div>
+        <p class="muted">Structure only: whether an isoform keeps the protein's extracellular part needs ORF / topology prediction (not done here).</p>
+        <div id="iso_dot" style="height:560px"></div>
+        <div class="tbl-wrap" id="iso_table"></div>
+      </div>
+      <div id="tab-values" class="tab" hidden><div id="values"></div></div>
+    </div>
+  </main>
+</div>
+<div id="page-methods" class="page" hidden><div class="card methods">__METHODS__</div></div>
+<script type="application/octet-stream" id="data">__DATA__</script>
+<script>__SCORE_JS__</script>
+<script>__UI_JS__</script>
+</body>
+</html>
+```
+
+```{cat, engine.opts = list(file = file.path(tempdir(), "methods.html"))}
+<!-- Methods tab text (as the Shiny app's Methods tab, plus a note on this file). -->
+<h3>What the score is</h3>
+<p>The score covers every gene tested in the pseudobulk differential expression (__NGENES__ genes). Each component runs 0-1 and the score is their weighted mean:</p>
+<ul>
+<li><b>Target:</b> moderated t of the pseudobulk contrasts (TP53 HSC and FLT3 HSC vs normal HSC; FLT3 GMP and KRAS GMP vs normal GMP), the best of the selected contrasts, as a percentile rank across genes.</li>
+<li><b>Penetrance:</b> % of the AML group's cells with &ge; k counts, median over donors, the best of the selected groups, as a percentile rank.</li>
+<li><b>Absence:</b> 1 - percentile rank of the <b>max % normal mature cells</b>. For each normal mature cell type (myeloid / DC, lymphoid, erythroid; the five normal donors pooled; &ge; 20 cells), the % of cells expressing the gene; the max is the <b>worst cell type</b>, because hitting any one normal population is enough for toxicity. The CPM option uses the highest pseudobulk CPM among the same cell types instead.</li>
+<li><b>Normal breadth</b> (weight 0 by default): 1 - percentile rank of the <b>median</b> % normal mature cells over the mature cell types. Absence uses the worst single type; normal breadth catches genes expressed at a lower level but across many mature populations.</li>
+<li><b>Surface:</b> 1 = Bordeleau 2024 gene-level SPAT score &ge; 8 (Bordeleau's own cut-off), else 0. SPAT is a <i>prediction</i> of surface localisation (Bordeleau Table S4), so it covers genes their mass spectrometry did not detect (e.g. CD274 SPAT 10). Tick <i>also require detection in Bordeleau's AML mass spec</i> to count only proteins they detected on AML cells. Other studies (CSPA, Triana, de Boer) are not used.</li>
+<li><b>Isoform:</b> 1 = the gene has an AML-only novel isoform (present in an AML group, 0 counts in every normal-donor cell).</li>
+<li><b>Proteomics</b> (weight 0 by default): WEHI mass spectrometry of total (unsorted) samples, AML vs healthy (limma). WEHI's table lists only significant proteins (FDR &le; 0.05): __NPROT__ proteins, __NPROTS__ of them among the scored genes. Within a comparison, proteins up in AML score 0.5-1 and proteins down in AML 0-0.5, ordered by |log2FC|. Unlisted proteins score a neutral 0.5, because they may be unchanged or not measured. With both comparisons ticked, a protein takes its best value among those listing it. WEHI's transmembrane annotation is shown for listed proteins but does not enter the score.</li>
+<li><b>WEHI surface</b> (weight 0 by default): WEHI's own cell surface annotation, separate from the Bordeleau surface component. 1 = Yes, 0 = No, 0.5 = protein not in WEHI's significant-only list (no annotation available). It does not depend on the proteomics tick boxes. WEHI's table does not say how the annotation was assigned, and it is much broader than SPAT &ge; 8.</li>
+<li><b>Specificity</b> (weight 0 by default): strongly up in one contrast, not the others. Over the selected contrasts, x<sub>i</sub> = max(t<sub>i</sub>, 0) (untested = 0); <b>tau</b> = &Sigma; (1 &minus; x<sub>i</sub> / max x) / (n &minus; 1) (Yanai et al. 2005). The component is the percentile rank of max x &times; tau, so it needs strength as well as specificity. Needs &ge; 2 selected contrasts.</li>
+<li><b>Breadth</b> (weight 0 by default): up in every selected contrast, even weakly: percentile rank of the minimum t (untested = 0).</li>
+</ul>
+<p><b>Detection thresholds:</b> a cell counts as expressing a gene at &ge; k counts (UMIs); k = 1 is the default. The <b>penetrance</b> threshold applies to AML cells (and the dot sizes of the RNA dot plot), the <b>absence</b> threshold to normal mature cells (absence and normal breadth). A higher k favours deeply sequenced cells and highly expressed genes. Isoform panels stay at &ge; 1 count.</p>
+<p>The four contrasts are not independent: FLT3 HSC and FLT3 GMP share donors, and both HSC contrasts share the normal HSC reference. Percentile ranks are always computed over all genes, so the surface-only filter removes genes from the ranking without changing the other genes' components.</p>
+<p><b>Proteomics cohorts:</b> FLT3 vs normal has 7 AML donors (AH6638828, APOP641, HBDN474, APOP476, AWEI87, APOP586, HBDN621); TP53 vs normal has 1 (HBDN206); both use 3 normals (APOP619 healthy marrow; HBDN607 and HBDN557 CD34+). These are total samples, so they do not correspond to the HSC and GMP populations of the RNA contrasts. Mixed normal sample types may also contribute to differences through cell composition. TP53 rests on one patient. Overlap with the RNA cohort: APOP641, HBDN474 (RNA AWEI474), HBDN206, APOP619 (RNA HBDN619) and HBDN557; TP53's patient and 2 of 3 normals are in the RNA, so that comparison is not independent of it. AH6638828 is a different patient from RNA AH6248338.</p>
+<p><b>Clinical antigens</b> (black points): antigens targeted by therapeutic antibodies that entered AML clinical trials, Bordeleau et al. 2024 (Cell Reports, PMID 38838225) Table S3; filled = active trial.</p>
+<h3>The gene panels</h3>
+<ul>
+<li><b>Score profile:</b> the gene (red, with its top % among the ranked genes) on each component, the score and the raw values, next to all ranked genes (grey) and the ranked clinical antigens (orange, one black point each). For the two normal-mature panels lower is better.</li>
+<li><b>Across patients and cell types:</b> every cohort cell (whole marrow), one dot per donor x broad cell type with &ge; 10 cells; size = % cells with signal, colour = mean log-normalised RNA or mean joint DSB (CITE-seq, where the panel has an antibody; % = DSB &gt; 0).</li>
+<li><b>UMAPs:</b> the stem/progenitor UMAP and the BoneMarrowMap projected UMAP, on a fixed random subsample of __NSP__ stem/progenitor and __NOTHER__ other cells.</li>
+<li><b>Isoforms:</b> long-read isoforms (UTR-only removed). Types: <i>canonical</i> = the gene's reference transcript; <i>other known</i> = other annotated (Ensembl) transcripts; <i>novel</i> = new isoforms from the long reads (Bambu); <i>AML-only novel</i> = novel isoforms present in an AML group with 0 counts in every normal-donor cell. <b>Usage:</b> each isoform's share of the gene's counts per population, the top 6 isoforms by counts (+ the selected one, black outline) stacked in the same order in every bar, the rest pooled in grey; % of cells expressing the gene above each bar. <b>Structure:</b> exons of the same isoforms, in the same colours, from the long-read isoform annotation; introns shrunk to equal width, 5' on the left; exons matching no exon of a known isoform have a black border. <b>Dot plot:</b> the selected isoform per donor x cell type (CPM over the isoform library, % cells with a count).</li>
+</ul>
+<h3>About this file</h3>
+<p>This is the single-file version of the Shiny candidate explorer. The score, ranking, score profile and values are recomputed in the browser for all genes and match the app (checked when the file is written). Full per-gene plots (dot plots, UMAPs, isoforms) are included for __NDETAIL__ genes: the top __NTOP__ under the default weights, the clinical antigens and the genes with a CITE-seq antibody; other genes show their scores and values only.</p>
+<p>Cohort: HBDN498-TP53, AWEI486, MOLM13 and normal-CD34-01 excluded; 19 donors, 5 normal. Data written __MADE__; this file written __PAGEMADE__. <b>For research purposes only; no clinical application.</b></p>
+```
+
+```{cat, engine.opts = list(file = file.path(tempdir(), "ui.js"))}
+// Interface: sidebar, ranking plot and table, and the per-gene panels.
+// Mirrors the Shiny app (app.R); the plots are plotly.js.
+"use strict";
+var D, R, S, CUR = null, ISO_SEL = null, ADT_SEL = null, TAB = "profile", UMAP_MOD = "rna";
+var TQ = "", TSORT = null, TPAGE = 0, TPER = 15, REF_DRAWN = false;
+var TIER = ["surface (SPAT >= 8)", "not surface"];
+var TIER_COL = { "surface (SPAT >= 8)": "#D95F02", "not surface": "#BFBFBF" };
+var GROUP_COLS = { "normal HSC": "#2171B5", "TP53 HSC": "#B2182B", "FLT3 HSC": "#E08214", "FLT3/KRAS GMP": "#7B3294", other: "#D9D9D9" };
+var DEFAULT_W = { target: 1, penetrance: 1, absence: 1, surface: 1, isoform: 0.25, specificity: 0, breadth: 0, normal_breadth: 0, proteomics: 0, wehi_surface: 0 };
+var W_LABELS = [["target", "Target: up in AML vs matching normal"], ["penetrance", "Penetrance in AML group"],
+  ["absence", "Absence in normal mature cells"], ["normal_breadth", "Normal breadth: low level across many mature types (median)"],
+  ["surface", "Surface (Bordeleau 2024 SPAT)"], ["isoform", "AML-only novel isoform"],
+  ["specificity", "Specificity: strong in one contrast only (tau)"], ["breadth", "Breadth: up in all contrasts (min t)"],
+  ["proteomics", "Proteomics: WEHI DE vs normal, total samples"],
+  ["wehi_surface", "WEHI surface annotation (separate from SPAT)"]];
+// Surface = SPAT > SPAT_CUT, i.e. SPAT >= 8 (SPAT scores are whole numbers).
+var SPAT_CUT = 7;
+var NB_PCT = 5, N_ISO = 6, GENO_LEVELS = ["Normal", "TP53", "FLT3", "KRAS/NRAS", "Other"];
+var ISO_TYPES = ["canonical", "other known", "novel", "AML-only novel"];
+var ISO_FAMILY = { canonical: ["#08306B", "#08306B"], "other known": ["#2171B5", "#9ECAE1"], novel: ["#FEC44F", "#FFF7BC"], "AML-only novel": ["#B30000", "#FC8D59"] };
+var RNA_SCALE = [[0, "#E0E0E0"], [1 / 3, "#FEE08B"], [2 / 3, "#F46D43"], [1, "#A50026"]];
+var PCFG = { displaylogo: false, responsive: true };
+function $(id) { return document.getElementById(id); }
+function fmtInt(x) { return Math.round(x).toLocaleString("en-US"); }
+function f(x, d) { return isNaN(x) || x === null ? "NA" : Number(x).toFixed(d); }
+function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]; }); }
+// R's quantile (type 7).
+function quantile(v, p) {
+  var s = v.filter(function (x) { return !isNaN(x); }).sort(function (a, b) { return a - b; });
+  if (!s.length) return NaN;
+  var h = (s.length - 1) * p, lo = Math.floor(h);
+  return lo + 1 < s.length ? s[lo] + (h - lo) * (s[lo + 1] - s[lo]) : s[lo];
+}
+// Plot into a div, or replace it by a message (e.g. no data for this gene).
+// The message waits for any drawing in progress: purging a plot mid-draw
+// makes plotly.js throw.
+function plot(el, tr, lay) {
+  el._msg = false;
+  if (el._shown) { el.innerHTML = ""; el.style.height = el._h; el._shown = false; }
+  el._p = Plotly.react(el, tr, lay, PCFG);
+}
+function msg(el, t) {
+  el._msg = true;
+  Promise.resolve(el._p).catch(function () {}).then(function () {
+    if (!el._msg) return;
+    if (!el._shown) el._h = el.style.height;
+    Plotly.purge(el); el.innerHTML = '<p class="muted">' + t + "</p>"; el.style.height = "auto"; el._shown = true;
+  });
+}
+// Panel titles wrapped to lines of about n characters.
+function wrap(s, n) {
+  var out = [], line = "";
+  s.split(" ").forEach(function (w) { if (line && (line + " " + w).length > n) { out.push(line); line = w; } else line = line ? line + " " + w : w; });
+  return out.concat(line).join("<br>");
+}
+function inDetail(g) { return D.rna[g] !== undefined; }
+var NODETAIL = "";
+
+// ---- Start-up: unpack the data (zlib, base64) and build the interface ----
+async function loadData() {
+  if (typeof DecompressionStream === "undefined")
+    throw new Error("This browser is too old to open the file: it needs Safari 16.4 or later, Chrome or Firefox.");
+  var bin = atob($("data").textContent.trim()), u = new Uint8Array(bin.length);
+  for (var i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+  var txt = await new Response(new Blob([u]).stream().pipeThrough(new DecompressionStream("deflate"))).text();
+  return JSON.parse(txt);
+}
+window.addEventListener("DOMContentLoaded", function () {
+  loadData().then(function (d) {
+    D = d; prepData(D);
+    D.isDetail = {}; D.meta.detail.forEach(function (g) { D.isDetail[g] = true; });
+    NODETAIL = "Full plots are included in this file for " + fmtInt(D.meta.detail.length) + " genes (the top " + fmtInt(D.meta.n_detail_top) + " under the default weights" +
+      ", the clinical antigens and the CITE-seq genes). This gene has scores and values only; the Shiny app has plots for every gene.";
+    buildSidebar(); bindUI();
+    var best = 0; for (var i = 0; i < D.n; i++) if (D.G.rank[i] < D.G.rank[best]) best = i;
+    CUR = D.G.gene[best]; $("gene").value = CUR;
+    $("loading").hidden = true; $("page-explore").hidden = false;
+    update();
+  }).catch(function (e) { $("loading").innerHTML = '<b>Could not open the data.</b> ' + esc(e.message); });
+});
+
+// ---- Sidebar ----
+function opts(name, type, choices, sel) {
+  return choices.map(function (c) {
+    var v = Array.isArray(c) ? c[0] : c, l = Array.isArray(c) ? c[1] : c;
+    var on = Array.isArray(sel) ? sel.indexOf(v) >= 0 : sel === v;
+    return '<label class="opt"><input type="' + type + '" name="' + name + '" value="' + esc(v) + '"' + (on ? " checked" : "") + "> " + esc(l) + "</label>";
+  }).join("");
+}
+function buildSidebar() {
+  var kch = D.meta.k.map(function (k) { return ["k" + k, ">= " + k + " count" + (k === 1 ? "" : "s")]; });
+  var sel = function (id, ch, v) { return '<select id="' + id + '">' + ch.map(function (c) { return '<option value="' + c[0] + '"' + (c[0] === v ? " selected" : "") + ">" + esc(c[1]) + "</option>"; }).join("") + "</select>"; };
+  var h = '<label for="gene">Gene</label><input id="gene" type="text" list="genelist" placeholder="type a gene" autocomplete="off"><datalist id="genelist">' +
+    D.G.gene.slice().sort().map(function (g) { return '<option value="' + esc(g) + '">'; }).join("") + "</datalist>";
+  h += "<h6>Component weights</h6>";
+  W_LABELS.forEach(function (x) {
+    h += '<div class="sl"><label for="w_' + x[0] + '">' + esc(x[1]) + ' <span class="v" id="wv_' + x[0] + '">' + DEFAULT_W[x[0]] + "</span></label>" +
+      '<input type="range" id="w_' + x[0] + '" min="0" max="2" step="0.05" value="' + DEFAULT_W[x[0]] + '"></div>';
+  });
+  h += '<button id="reset">Reset weights</button><hr>';
+  h += '<label for="k">Penetrance: an AML cell expresses a gene at</label>' + sel("k", kch, "k1");
+  h += '<label for="k_abs">Absence: a normal mature cell expresses a gene at</label>' + sel("k_abs", kch, "k1");
+  h += "<h6>Contrasts (target, specificity, breadth)</h6>" + opts("con", "checkbox", D.meta.aml_groups, D.meta.aml_groups);
+  h += "<h6>Proteomics comparisons (WEHI)</h6>" + opts("pcon", "checkbox", D.meta.prot, D.meta.prot.map(function (p) { return p[0]; }));
+  h += "<h6>Groups for penetrance</h6>" + opts("grp", "checkbox", D.meta.aml_groups, D.meta.aml_groups);
+  h += "<h6>Absence measured as</h6>" + opts("absm", "radio", [["pct", "max % normal mature cells (worst mature cell type)"], ["cpm", "max CPM (worst mature cell type)"]], "pct");
+  // Surface is fixed at Bordeleau's cut-off, SPAT >= 8 (SPAT_CUT in readS).
+  h += "<h6>Surface = Bordeleau SPAT score &ge; 8</h6>";
+  h += '<label class="opt"><input type="checkbox" id="need_ms"> also require detection in Bordeleau\'s AML mass spec</label>';
+  h += opts("smode", "radio", [["weight", "surface as a weighted component"], ["only", "rank surface genes only"]], "weight");
+  h += '<hr><label class="opt"><input type="checkbox" id="label_controls" checked> Label clinical antigens</label>';
+  h += '<p class="muted">Single-file version of the Shiny app; full per-gene plots for ' + fmtInt(D.meta.detail.length) + " genes (see Methods). Version 2 adds WEHI proteomics (weight 0 by default).</p>";
+  $("side").innerHTML = h;
+  $("xr").innerHTML = opts("xrange", "radio", [["all", "all genes"], ["1000", "top 1000"], ["200", "top 200"]], "all").replace(/class="opt"/g, 'class="opt" style="display:inline;margin-right:12px"');
+}
+function checked(name) { return Array.prototype.map.call(document.querySelectorAll('input[name="' + name + '"]:checked'), function (e) { return e.value; }); }
+function radio(name) { return checked(name)[0]; }
+function readS() {
+  var w = {}; COMP.forEach(function (c) { w[c] = +$("w_" + c).value; });
+  return { w: w, k: $("k").value, k_abs: $("k_abs").value, contrasts: checked("con"), groups: checked("grp"), absence: radio("absm"),
+           spat_cut: SPAT_CUT, need_ms: $("need_ms").checked, surface_only: radio("smode") === "only", prot: checked("pcon") };
+}
+function bindUI() {
+  COMP.forEach(function (c) {
+    $("w_" + c).addEventListener("input", function () { $("wv_" + c).textContent = this.value; });
+    $("w_" + c).addEventListener("change", update);
+  });
+  document.querySelectorAll("#side select, #side input[type=checkbox], #side input[type=radio]").forEach(function (e) { e.addEventListener("change", update); });
+  document.querySelectorAll('input[name="xrange"]').forEach(function (e) { e.addEventListener("change", drawHockey); });
+  $("reset").addEventListener("click", function () {
+    COMP.forEach(function (c) { $("w_" + c).value = DEFAULT_W[c]; $("wv_" + c).textContent = DEFAULT_W[c]; });
+    document.querySelectorAll('input[name="con"], input[name="grp"], input[name="pcon"]').forEach(function (e) { e.checked = true; });
+    document.querySelector('input[name="absm"][value="pct"]').checked = true;
+    document.querySelector('input[name="smode"][value="weight"]').checked = true;
+    $("need_ms").checked = false; $("k").value = "k1"; $("k_abs").value = "k1";
+    update();
+  });
+  $("gene").addEventListener("change", function () { var g = this.value.trim().toUpperCase(), hit = D.gidx[g] !== undefined ? g : D.G.gene.find(function (x) { return x.toUpperCase() === g; }); if (hit) selectGene(hit); });
+  $("tq").addEventListener("input", function () { TQ = this.value.trim().toUpperCase(); TPAGE = 0; drawTable(); });
+  $("csv").addEventListener("click", downloadCSV);
+  document.querySelectorAll("#gtabs a").forEach(function (a) {
+    a.addEventListener("click", function () {
+      TAB = a.dataset.tab;
+      document.querySelectorAll("#gtabs a").forEach(function (b) { b.classList.toggle("on", b === a); });
+      document.querySelectorAll(".tab").forEach(function (t) { t.hidden = t.id !== "tab-" + TAB; });
+      drawTab();
+    });
+  });
+  document.querySelectorAll("header nav a").forEach(function (a) {
+    a.addEventListener("click", function () {
+      document.querySelectorAll("header nav a").forEach(function (b) { b.classList.toggle("on", b === a); });
+      $("page-explore").hidden = a.dataset.page !== "explore"; $("page-methods").hidden = a.dataset.page !== "methods";
+      if (a.dataset.page === "explore") window.dispatchEvent(new Event("resize"));
+    });
+  });
+}
+
+// ---- Scoring and the ranking ----
+function update() {
+  S = readS();
+  var bad = COMP.reduce(function (a, c) { return a + S.w[c]; }, 0) <= 0 ? "Set at least one weight above 0." :
+    !S.contrasts.length ? "Select at least one contrast." : !S.groups.length ? "Select at least one group." : null;
+  if (bad) { msg($("hockey"), bad); return; }
+  R = scoreAll(D, S);
+  drawHockey(); drawTable(); drawGene();
+}
+function ctrlOf(i) { return D.G.control_status[i]; }
+function hoverText(i) {
+  var cl = D.G.control_label[i];
+  return "<b>" + D.G.gene[i] + "</b>" + (cl === null ? "" : " (" + cl + ", " + ctrlOf(i) + " trial)") +
+    "<br>rank " + fmtInt(R.rank[i]) + ", score " + f(R.score[i], 3) +
+    "<br>target " + f(R.c.target[i], 2) + " | penetrance " + f(R.c.penetrance[i], 2) + " | absence " + f(R.c.absence[i], 2) +
+    " | surface " + f(R.c.surface[i], 1) + " | isoform " + R.c.isoform[i] +
+    "<br>specificity " + f(R.c.specificity[i], 2) + " (tau " + f(R.tau[i], 2) + ", " + (R.spec_c[i] || "-") + ") | breadth " + f(R.c.breadth[i], 2) + " (min t " + f(R.min_t[i], 1) + ")";
+}
+function drawHockey() {
+  var el = $("hockey"), ord = R.order, tr = [];
+  TIER.forEach(function (t, ti) {
+    var ii = ord.filter(function (i) { return (R.surf[i] ? 0 : 1) === ti; });
+    if (ii.length) tr.push({ type: "scattergl", mode: "markers", name: t, x: ii.map(function (i) { return R.rank[i]; }), y: ii.map(function (i) { return R.score[i]; }),
+      customdata: ii.map(function (i) { return D.G.gene[i]; }), text: ii.map(hoverText), hoverinfo: "text", marker: { color: TIER_COL[t], size: 5 } });
+  });
+  var ct = ord.filter(function (i) { return ctrlOf(i) !== null; }), ann = [];
+  if (ct.length) {
+    tr.push({ type: "scatter", mode: "markers", name: "clinical antigen", x: ct.map(function (i) { return R.rank[i]; }), y: ct.map(function (i) { return R.score[i]; }),
+      customdata: ct.map(function (i) { return D.G.gene[i]; }), text: ct.map(hoverText), hoverinfo: "text",
+      marker: { color: ct.map(function (i) { return ctrlOf(i) === "Active" ? "black" : "white"; }), size: 9, line: { color: "black", width: 1.5 } } });
+    if ($("label_controls").checked) ann = ct.map(function (i) { return { x: R.rank[i], y: R.score[i], text: D.G.gene[i], showarrow: true, arrowsize: 0.4, arrowwidth: 0.8, ax: 25, ay: -18, font: { size: 10 } }; });
+  }
+  var xr = radio("xrange"), xrange = null, yrange = null;
+  if (xr !== "all") {
+    xrange = [0, +xr];
+    var s = ord.filter(function (i) { return R.rank[i] <= +xr; }).map(function (i) { return R.score[i]; });
+    yrange = [Math.min.apply(null, s) - 0.01, Math.max.apply(null, s) + 0.02];
+  }
+  var ci = D.gidx[CUR], has = ci !== undefined && !isNaN(R.rank[ci]);
+  tr.push({ type: "scatter", mode: "markers+text", x: has ? [R.rank[ci]] : [], y: has ? [R.score[ci]] : [], text: [CUR], textposition: "top right",
+    marker: { color: "red", size: 13, symbol: "diamond", line: { color: "black", width: 1 } }, name: "selected", hoverinfo: "skip", showlegend: false });
+  // Axis ranges only when zoomed to the top genes: plotly.js fails on a
+  // second redraw if a range is given as null.
+  var xa = { title: { text: "rank" } }, ya = { title: { text: "score" } };
+  if (xrange) { xa.range = xrange; ya.range = yrange; }
+  plot(el, tr, { uirevision: xr, margin: { t: 10, r: 10, l: 55, b: 40 }, xaxis: xa, yaxis: ya,
+    legend: { orientation: "h", y: -0.15 }, annotations: ann, hovermode: "closest" });
+  if (!el._bound) { el.on("plotly_click", function (e) { var g = e.points[0].customdata; if (g) selectGene(g); }); el._bound = true; }
+}
+
+// Ranking table: all ranked genes, searchable, sortable, paged.
+var TCOLS = [["rank", "rank", function (i) { return R.rank[i]; }, 0], ["gene", "gene", function (i) { return D.G.gene[i]; }, -1],
+  ["score", "score", function (i) { return R.score[i]; }, 3], ["control", "control", function (i) { return ctrlOf(i) || ""; }, -1],
+  ["target", "target", function (i) { return R.c.target[i]; }, 2], ["pen", "pen", function (i) { return R.c.penetrance[i]; }, 2],
+  ["absence", "absence", function (i) { return R.c.absence[i]; }, 2], ["surface", "surface", function (i) { return R.c.surface[i]; }, 0],
+  ["SPAT", "SPAT", function (i) { return D.G.SPAT[i]; }, 0], ["MS", "MS", function (i) { return D.G.bordeleau_ms_detected[i] === true ? "yes" : "no"; }, -1],
+  ["iso", "iso", function (i) { return R.c.isoform[i]; }, 0], ["prot", "prot", function (i) { return R.c.proteomics[i]; }, 2], ["WEHI_surface", "WEHI surface", function (i) { return D.G.prot_cell_surface[i] || ""; }, -1], ["spec", "spec", function (i) { return R.c.specificity[i]; }, 2],
+  ["tau", "tau", function (i) { return R.tau[i]; }, 2], ["specific_to", "specific_to", function (i) { return R.spec_c[i] || ""; }, -1],
+  ["breadth", "breadth", function (i) { return R.c.breadth[i]; }, 2], ["plots", "plots", function (i) { return D.isDetail[D.G.gene[i]] ? "yes" : ""; }, -1]];
+function tableRows() {
+  var rows = R.order.filter(function (i) { return !TQ || D.G.gene[i].indexOf(TQ) >= 0; });
+  if (TSORT) {
+    var c = TCOLS[TSORT.col], dir = TSORT.dir;
+    rows = rows.slice().sort(function (a, b) {
+      var x = c[2](a), y = c[2](b);
+      if (typeof x === "number" && isNaN(x)) return 1; if (typeof y === "number" && isNaN(y)) return -1;
+      return (x < y ? -1 : x > y ? 1 : 0) * dir;
+    });
+  }
+  return rows;
+}
+function cell(v, d) { return d < 0 ? esc(v) : (isNaN(v) ? "NA" : d === 0 ? fmtInt(v) : Number(v).toFixed(d)); }
+function drawTable() {
+  var rows = tableRows(), np = Math.max(1, Math.ceil(rows.length / TPER));
+  TPAGE = Math.min(TPAGE, np - 1);
+  var pg = rows.slice(TPAGE * TPER, TPAGE * TPER + TPER);
+  var h = '<table class="t"><thead><tr>' + TCOLS.map(function (c, j) {
+    var arrow = TSORT && TSORT.col === j ? (TSORT.dir > 0 ? " &#9650;" : " &#9660;") : "";
+    return '<th data-c="' + j + '">' + c[1] + arrow + "</th>"; }).join("") + "</tr></thead><tbody>";
+  pg.forEach(function (i) {
+    h += '<tr data-g="' + esc(D.G.gene[i]) + '"' + (D.G.gene[i] === CUR ? ' class="sel"' : "") + ">" + TCOLS.map(function (c) { return "<td>" + cell(c[2](i), c[3]) + "</td>"; }).join("") + "</tr>";
+  });
+  $("tbl").innerHTML = h + "</tbody></table>";
+  $("tpager").innerHTML = '<button id="tp_prev">&lsaquo;</button> page ' + (TPAGE + 1) + " of " + fmtInt(np) + ' <button id="tp_next">&rsaquo;</button> <span class="muted">' + fmtInt(rows.length) + " genes</span>";
+  $("tp_prev").onclick = function () { if (TPAGE > 0) { TPAGE--; drawTable(); } };
+  $("tp_next").onclick = function () { if (TPAGE < np - 1) { TPAGE++; drawTable(); } };
+  $("tbl").querySelectorAll("th").forEach(function (th) {
+    th.onclick = function () { var j = +th.dataset.c; TSORT = TSORT && TSORT.col === j ? (TSORT.dir > 0 ? { col: j, dir: -1 } : null) : { col: j, dir: TCOLS[j][3] < 0 ? 1 : (j === 0 ? 1 : -1) }; TPAGE = 0; drawTable(); };
+  });
+  $("tbl").querySelectorAll("tbody tr").forEach(function (tr) { tr.onclick = function () { selectGene(tr.dataset.g); }; });
+}
+function downloadCSV() {
+  var head = TCOLS.slice(0, -1).map(function (c) { return c[0]; });
+  var lines = [head.join(",")].concat(R.order.map(function (i) { return TCOLS.slice(0, -1).map(function (c) { var v = c[2](i); return typeof v === "number" ? (isNaN(v) ? "NA" : v) : '"' + v + '"'; }).join(","); }));
+  var a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([lines.join("\n")], { type: "text/csv" }));
+  a.download = "candidate_ranking_current_settings.csv"; document.body.appendChild(a); a.click(); a.remove();
+}
+
+// ---- The selected gene ----
+function selectGene(g) {
+  if (D.gidx[g] === undefined) return;
+  CUR = g; ISO_SEL = null; ADT_SEL = null; $("gene").value = g;
+  drawHockey(); drawTable(); drawGene();
+}
+function drawGene() {
+  var i = D.gidx[CUR], ranked = !isNaN(R.rank[i]);
+  var rk = ranked ? "rank " + fmtInt(R.rank[i]) + " of " + fmtInt(R.order.length) + ", score " + f(R.score[i], 3) : "not in the current ranking (surface filter)";
+  var extra = [];
+  if (D.G.control_label[i] !== null) extra.push("clinical antigen (" + ctrlOf(i) + " trial)");
+  if (ranked && !isNaN(R.tau[i]) && R.tau[i] >= 0.8 && R.max_t[i] >= 3) extra.push("specific to " + R.spec_c[i] + " (tau " + f(R.tau[i], 2) + ")");
+  else if (ranked && R.min_t[i] > 0) extra.push("up in all selected contrasts (min t " + f(R.min_t[i], 1) + ")");
+  var nm = D.meta.mature_types.length, M = D.mp[S.k_abs], mx = -Infinity;
+  for (var j = 0; j < nm; j++) mx = Math.max(mx, M[i * nm + j]);
+  extra.push("normal: worst " + R.abs_type[i] + " " + f(mx, 0) + "%, median " + f(R.med[i], 1) + "%, >= " + NB_PCT + "% in " + R.nexp[i] + " of " + nm + " mature types");
+  extra.push(isNaN(D.G.SPAT[i]) ? "no SPAT >= 8 (Bordeleau)" : "SPAT " + D.G.SPAT[i]);
+  extra.push(D.G.bordeleau_ms_detected[i] === true ? "detected in " + f(D.G.bordeleau_pct_AML[i], 0) + "% of Bordeleau AML specimens (MS)" : "not detected in Bordeleau MS");
+  D.meta.prot.forEach(function (p) { var fc = D.G["prot_log2FC_" + p[0]][i]; if (!isNaN(fc)) extra.push("proteomics " + p[0] + ": " + (fc > 0 ? "up" : "down") + " in AML (log2FC " + f(fc, 2) + ", FDR " + Number(D.G["prot_FDR_" + p[0]][i]).toPrecision(2) + ")"); });
+  if (D.G.prot_cell_surface[i]) extra.push("WEHI annotation: cell surface " + D.G.prot_cell_surface[i].toLowerCase() + ", transmembrane " + (D.G.prot_transmembrane[i] ? "yes" : "no"));
+  var abs = D.cite.ab_of[CUR]; if (abs) extra.push("CITE: " + abs.join(", "));
+  if (!D.isDetail[CUR]) extra.push("scores only in this file");
+  $("gene_title").innerHTML = "<b>" + esc(CUR) + "</b> - " + rk + ' <span class="gt-sub">&nbsp;|&nbsp; ' + extra.map(esc).join(" &nbsp;|&nbsp; ") + "</span>";
+  drawTab();
+}
+function drawTab() {
+  if (TAB === "profile") drawViolins();
+  else if (TAB === "dot") drawDots();
+  else if (TAB === "umap") drawUmaps();
+  else if (TAB === "iso") drawIso();
+  else drawValues();
+}
+
+// Score profile: each component, the score and the raw values as violins,
+// all ranked genes vs the ranked clinical antigens; the gene in red with its
+// top % among the ranked genes (flipped for the normal-mature panels).
+function drawViolins() {
+  var el = $("violins"), gi = D.gidx[CUR];
+  if (isNaN(R.rank[gi])) { msg(el, "Gene not in the current ranking (surface filter)."); return; }
+  var lg = function (v) { return Math.log10(Math.max(v, 0) + 0.1) ; };
+  var VARS = [["target (0-1)", R.c.target], ["penetrance (0-1)", R.c.penetrance], ["absence (0-1)", R.c.absence], ["normal breadth (0-1)", R.c.normal_breadth],
+    ["specificity (0-1)", R.c.specificity], ["breadth (0-1)", R.c.breadth], ["proteomics (0-1)", R.c.proteomics], ["score", R.score], ["best t (selected contrasts)", R.max_t],
+    ["penetrance (% cells)", R.pen], ["max % normal mature cells or max CPM (log10 +0.1)", R.absv.map(lg)], ["median % normal mature cells (log10 +0.1)", R.med.map(lg)],
+    ["tau", R.tau], ["min t", R.min_t]];
+  var ord = R.order, ct = ord.filter(function (i) { return ctrlOf(i) !== null; }), tr = [], ann = [], lay = { margin: { t: 60, l: 40, r: 10, b: 10 }, showlegend: true,
+    legend: { orientation: "h", x: 0, y: 1.08 }, title: { text: esc(CUR) + " (red) against all " + fmtInt(ord.length) + " ranked genes (grey) and the " + ct.length + " ranked clinical antigens (orange, black points); for the normal-mature panels lower is better", font: { size: 12 }, x: 0.01, y: 0.99 } };
+  var NC = 7;
+  VARS.forEach(function (vv, j) {
+    var name = vv[0], val = vv[1], ax = j === 0 ? "" : String(j + 1), row = Math.floor(j / NC), col = j % NC;
+    var all = ord.map(function (i) { return val[i]; }).filter(function (x) { return !isNaN(x); });
+    var cv = ct.filter(function (i) { return !isNaN(val[i]); });
+    tr.push({ type: "violin", y: all, x0: 0, width: 0.85, name: "all genes", xaxis: "x" + ax, yaxis: "y" + ax, fillcolor: "#D9D9D9", line: { color: "#7F7F7F", width: 1 },
+      box: { visible: true, fillcolor: "white", width: 0.12 }, points: false, scalemode: "width", spanmode: "hard", hoverinfo: "skip", legendgroup: "all", showlegend: j === 0 });
+    tr.push({ type: "violin", y: cv.map(function (i) { return val[i]; }), x0: 1, width: 0.85, name: "clinical antigens", text: cv.map(function (i) { return D.G.gene[i]; }), hoveron: "points", hoverinfo: "text+y",
+      xaxis: "x" + ax, yaxis: "y" + ax, fillcolor: "#FDD0A2", line: { color: "#7F7F7F", width: 1 }, box: { visible: true, fillcolor: "white", width: 0.12 },
+      points: "all", jitter: 0.4, pointpos: 0, marker: { color: "black", size: 4 }, scalemode: "width", spanmode: "hard", legendgroup: "ctrl", showlegend: j === 0 });
+    var v = val[gi];
+    if (!isNaN(v)) {
+      var pr = pctRank(Float64Array.from(ord, function (i) { return val[i]; }))[ord.indexOf(gi)], top = 100 * (1 - pr);
+      if (name.indexOf("normal mature") >= 0) top = 100 - top;
+      tr.push({ type: "scatter", mode: "markers+text", x: [0], y: [v], text: ["top " + f(top, 1) + "%"], textposition: "middle right",
+        textfont: { color: "red", size: 11 }, marker: { color: "red", size: 10 }, xaxis: "x" + ax, yaxis: "y" + ax, showlegend: false, hoverinfo: "y" });
+    }
+    var x0 = col / NC + 0.008, x1 = (col + 1) / NC - 0.008, y0 = row === 0 ? 0.55 : 0.0, y1 = row === 0 ? 0.90 : 0.38;
+    lay["xaxis" + ax] = { domain: [x0, x1], anchor: "y" + ax, showticklabels: false, showgrid: false, zeroline: false, range: [-0.6, 1.6] };
+    lay["yaxis" + ax] = { domain: [y0, y1], anchor: "x" + ax, tickfont: { size: 9 }, zeroline: false };
+    ann.push({ text: wrap(name, 24), x: (x0 + x1) / 2, y: y1 + 0.005, xref: "paper", yref: "paper", xanchor: "center", yanchor: "bottom", showarrow: false, font: { size: 10 } });
+  });
+  // Numeric positions (0 = all genes, 1 = antigens) with an explicit width:
+  // grouped category violins collapse to width 0 in plotly.js.
+  lay.annotations = ann; lay.violinmode = "overlay";
+  plot(el, tr, lay);
+}
+
+// Donor x cell type dot plot (script 50.1 section 4): rows = donors grouped
+// by genotype, columns = cell types in hierarchy order with the palette strip
+// underneath; size = % cells, colour = mean, capped at the 99th percentile.
+function dotPlot(el, pct, val, title, cbt, kind) {
+  var U = D.units, CT = D.meta.celltype_levels, geno = D.meta.donor_geno;
+  var donors = D.meta.donor_order.slice().sort(function (a, b) {
+    return (GENO_LEVELS.indexOf(geno[a]) - GENO_LEVELS.indexOf(geno[b])) || (D.meta.donor_order.indexOf(a) - D.meta.donor_order.indexOf(b)); });
+  var cap = kind === "iso" ? 20 : 100, hi = Math.max(quantile(val, 0.99), 1e-6), lo = kind === "cite" ? Math.min.apply(null, val.filter(function (x) { return !isNaN(x); })) : 0;
+  var cs = kind === "rna" ? RNA_SCALE : kind === "cite" ? "Viridis" : "Plasma";
+  var tr = [{ type: "scatter", mode: "markers", x: U.celltype, y: U.donor, xaxis: "x", yaxis: "y",
+    text: U.donor.map(function (d, j) { return d + " | " + U.celltype[j] + "<br>" + f(pct[j], 1) + "% cells, mean " + f(val[j], 3); }), hoverinfo: "text",
+    marker: { size: pct.map(function (p) { return Math.min(p, cap); }), sizemode: "area", sizeref: 2 * cap / (15 * 15), sizemin: 0,
+      color: val.map(function (v) { return Math.min(Math.max(v, lo), hi); }), cmin: lo, cmax: hi, colorscale: cs, line: { width: 0 },
+      colorbar: { title: { text: cbt, side: "top" }, len: 0.5, y: 0.75, thickness: 12, x: 1.09 } }, showlegend: false },
+    { type: "scatter", mode: "markers", x: CT, y: CT.map(function () { return 0; }), xaxis: "x", yaxis: "y2", hovertext: CT, hoverinfo: "text",
+      marker: { symbol: "square", size: 12, color: CT.map(function (c) { return D.meta.celltype_cols[c] || "#999999"; }) }, showlegend: false }];
+  var shapes = [], ann = [], start = 0;
+  GENO_LEVELS.forEach(function (gl) {
+    var ds = donors.filter(function (d) { return geno[d] === gl; });
+    if (!ds.length) return;
+    var n = donors.length, a = n - start - ds.length - 0.5, b = n - start - 0.5;
+    if (start > 0) shapes.push({ type: "line", xref: "paper", x0: 0, x1: 1, yref: "y", y0: b, y1: b, line: { color: "#7B8A8B", width: 1 } });
+    ann.push({ xref: "paper", x: 1.005, yref: "y", y: (a + b) / 2, text: gl, showarrow: false, xanchor: "left", font: { size: 10 } });
+    start += ds.length;
+  });
+  var sizeNote = kind === "iso" ? "dot area = % cells (max dot = 20% or more)" : "dot area = % cells (max dot = 100%)";
+  plot(el, tr, { title: { text: esc(title) + '<br><span style="font-size:11px">' + sizeNote + "</span>", font: { size: 13 }, x: 0.01 },
+    margin: { t: 55, l: 120, r: 120, b: 130 }, shapes: shapes, annotations: ann, hovermode: "closest",
+    xaxis: { type: "category", categoryorder: "array", categoryarray: CT, tickangle: -60, tickfont: { size: 10 }, anchor: "y2", range: [-0.5, CT.length - 0.5] },
+    yaxis: { type: "category", categoryorder: "array", categoryarray: donors.slice().reverse(), domain: [0.06, 1], tickfont: { size: 10 }, range: [-0.5, donors.length - 0.5] },
+    yaxis2: { domain: [0, 0.035], showticklabels: false, showgrid: false, zeroline: false, range: [-0.5, 0.5] } });
+}
+function adtFor(g) { var a = D.cite.ab_of[g]; if (!a) return null; if (ADT_SEL && a.indexOf(ADT_SEL) >= 0) return ADT_SEL; return a[0]; }
+function adtSelect(id) {
+  var a = D.cite.ab_of[CUR]; if (!a || a.length < 2) return "";
+  return '<label class="opt">Antibody <select id="' + id + '">' + a.map(function (x) { return "<option" + (x === adtFor(CUR) ? " selected" : "") + ">" + esc(x) + "</option>"; }).join("") + "</select></label>";
+}
+function drawDots() {
+  if (!inDetail(CUR)) { msg($("dot_rna"), NODETAIL); $("cite_dot_ui").innerHTML = ""; msg($("dot_cite"), ""); return; }
+  var r = D.rna[CUR], kk = S.k.replace("k", "");
+  dotPlot($("dot_rna"), r[S.k].map(function (x) { return x / 10; }), r.mean,
+    CUR + " - RNA (dot size: % cells with >= " + kk + " count" + (kk === "1" ? "" : "s") + ", the penetrance threshold)", "mean<br>log-norm", "rna");
+  var a = adtFor(CUR);
+  if (!a) { $("cite_dot_ui").innerHTML = '<p class="muted">No antibody against this gene on the CITE-seq panel.</p>'; msg($("dot_cite"), ""); return; }
+  $("cite_dot_ui").innerHTML = adtSelect("adt_dot");
+  if ($("adt_dot")) $("adt_dot").onchange = function () { ADT_SEL = this.value; drawDots(); };
+  var cd = D.cite.dot[a];
+  dotPlot($("dot_cite"), cd.pct, cd.mean, CUR + " - CITE-seq (" + a + ", joint DSB; % = DSB > 0)", "mean DSB", "cite");
+}
+
+// UMAPs: reference panels (drawn once) plus the selected gene (RNA
+// log-normalised from the counts, or joint DSB), expressing cells on top.
+function umapRef() {
+  var C = D.cells, n = C.ct.length, base = { margin: { t: 30, l: 5, r: 5, b: 5 }, xaxis: { visible: false }, yaxis: { visible: false }, legend: { font: { size: 9 } } };
+  var grp = function (i) { return GROUP_COLS[C.sp[i]] ? C.sp[i] : "other"; }, tr = [];
+  ["other", "normal HSC", "TP53 HSC", "FLT3 HSC", "FLT3/KRAS GMP"].forEach(function (g) {
+    var ii = []; for (var i = 0; i < n; i++) if (C.U1[i] !== null && grp(i) === g) ii.push(i);
+    tr.push({ type: "scattergl", mode: "markers", name: g, x: ii.map(function (i) { return C.U1[i]; }), y: ii.map(function (i) { return C.U2[i]; }), hoverinfo: "name", marker: { size: 3, color: GROUP_COLS[g] } });
+  });
+  plot($("u_sp_ref"), tr, Object.assign({ title: { text: "Stem/progenitor UMAP: AML and normal groups", font: { size: 13 } } }, base));
+  tr = [];
+  D.meta.celltype_levels.forEach(function (c) {
+    var ii = []; for (var i = 0; i < n; i++) if (C.ct[i] === c && C.P1[i] !== null) ii.push(i);
+    if (ii.length) tr.push({ type: "scattergl", mode: "markers", name: c, x: ii.map(function (i) { return C.P1[i]; }), y: ii.map(function (i) { return C.P2[i]; }), hoverinfo: "name", marker: { size: 3, color: D.meta.celltype_cols[c] || "#999999" } });
+  });
+  plot($("u_p_ref"), tr, Object.assign({ title: { text: "BoneMarrowMap projection: cell type", font: { size: 13 } } }, base));
+}
+function umapValue(el, X, Y, v, title, kind) {
+  var ii = []; for (var i = 0; i < v.length; i++) if (X[i] !== null) ii.push(i);
+  ii.sort(function (a, b) { return v[a] - v[b]; });
+  var vals = ii.map(function (i) { return v[i]; }), hi = Math.max(quantile(vals, 0.99), 1e-6), lo = kind === "rna" ? 0 : Math.min.apply(null, vals);
+  plot(el, [{ type: "scattergl", mode: "markers", x: ii.map(function (i) { return X[i]; }), y: ii.map(function (i) { return Y[i]; }), text: vals.map(function (x) { return f(x, 2); }), hoverinfo: "text",
+    marker: { size: 3, color: vals.map(function (x) { return Math.min(x, hi); }), cmin: lo, cmax: hi, colorscale: kind === "rna" ? RNA_SCALE : "Viridis", colorbar: { thickness: 10, len: 0.6 } } }],
+    { title: { text: esc(title), font: { size: 13 } }, margin: { t: 30, l: 5, r: 5, b: 5 }, xaxis: { visible: false }, yaxis: { visible: false } });
+}
+function drawUmaps() {
+  if (!REF_DRAWN) { umapRef(); REF_DRAWN = true; }
+  var hasAb = !!D.cite.ab_of[CUR];
+  $("umap_ctl").innerHTML = opts("umod", "radio", [["rna", "RNA"], ["cite", "CITE-seq protein"]], UMAP_MOD).replace(/class="opt"/g, 'class="opt" style="display:inline;margin-right:12px"') +
+    (UMAP_MOD === "cite" ? adtSelect("adt_umap") : "");
+  document.querySelectorAll('input[name="umod"]').forEach(function (e) { e.onchange = function () { UMAP_MOD = this.value; drawUmaps(); }; });
+  if ($("adt_umap")) $("adt_umap").onchange = function () { ADT_SEL = this.value; drawUmaps(); };
+  var C = D.cells, v, lab, kind;
+  if (UMAP_MOD === "rna") {
+    if (!inDetail(CUR)) { msg($("u_sp"), NODETAIL); msg($("u_p"), ""); return; }
+    var r = D.rna[CUR]; v = new Float64Array(C.lib.length);
+    for (var j = 0; j < r.i.length; j++) v[r.i[j]] = Math.log1p(r.c[j] / C.lib[r.i[j]] * 1e4);
+    lab = "RNA, log-normalised"; kind = "rna";
+  } else {
+    if (!hasAb) { msg($("u_sp"), "No antibody against this gene on the CITE-seq panel."); msg($("u_p"), ""); return; }
+    var a = adtFor(CUR); v = D.cite.cells[a]; lab = "CITE " + a + ", joint DSB"; kind = "cite";
+  }
+  umapValue($("u_sp"), C.U1, C.U2, v, CUR + " - " + lab, kind);
+  umapValue($("u_p"), C.P1, C.P2, v, CUR + " - " + lab + " (projected)", kind);
+}
+
+// Isoforms of the selected gene (as the app): types, usage bars, exon
+// schematic, dot plot of the selected isoform and the isoform table.
+function isoGene() {
+  var I = D.iso.genes[CUR]; if (!I) return null;
+  var np = D.meta.pops.length, a = I.id.map(function (id, j) {
+    var tot = 0; for (var p = 0; p < np; p++) tot += I.popS[j * np + p];
+    var type = I.type[j] === "canonical" ? "canonical" : I.type[j] === "annotated" ? "other known" : I.aml[j] ? "AML-only novel" : "novel";
+    return { j: j, id: id, type: type, ti: ISO_TYPES.indexOf(type), aml: I.aml[j], cat: I.cat[j], nex: I.nex[j], total: tot };
+  });
+  a.sort(function (x, y) { return (y.aml - x.aml) || (y.total - x.total); });
+  return { I: I, a: a };
+}
+function rampCols(fam, m) {
+  var h = function (c) { return [1, 3, 5].map(function (k) { return parseInt(c.substr(k, 2), 16); }); }, A = h(fam[0]), B = h(fam[1]), n = Math.max(m, 2), out = [];
+  for (var i = 0; i < m; i++) { var t = i / (n - 1); out.push("#" + A.map(function (x, k) { return ("0" + Math.round(x + (B[k] - x) * t).toString(16)).slice(-2); }).join("")); }
+  return out;
+}
+function isoShown(g) {
+  var byTot = g.a.slice().sort(function (x, y) { return y.total - x.total; }).slice(0, N_ISO).map(function (x) { return x.id; });
+  var sh = g.a.filter(function (x) { return byTot.indexOf(x.id) >= 0 || x.id === ISO_SEL; });
+  sh.sort(function (x, y) { return (x.ti - y.ti) || (y.total - x.total); });
+  ISO_TYPES.forEach(function (t) {
+    var ids = sh.filter(function (x) { return x.type === t; }), cols = rampCols(ISO_FAMILY[t], ids.length);
+    ids.forEach(function (x, k) { x.col = cols[k]; });
+  });
+  sh.forEach(function (x) { x.label = x.id + " (" + x.type + ")"; });
+  return sh;
+}
+function drawIso() {
+  var ids = ["iso_usage", "iso_dot"];
+  if (!inDetail(CUR)) { $("iso_sel_ui").innerHTML = ""; $("iso_struct").innerHTML = ""; $("iso_table").innerHTML = ""; msg($("iso_usage"), NODETAIL); msg($("iso_dot"), ""); return; }
+  var g = isoGene();
+  if (!g) { $("iso_sel_ui").innerHTML = ""; $("iso_struct").innerHTML = ""; $("iso_table").innerHTML = ""; msg($("iso_usage"), "No long-read isoforms for this gene."); msg($("iso_dot"), ""); return; }
+  if (!ISO_SEL || !g.a.some(function (x) { return x.id === ISO_SEL; })) ISO_SEL = g.a[0].id;
+  $("iso_sel_ui").innerHTML = '<label class="opt">Selected isoform (outlined in the plots; shown in the dot plot) <select id="iso_id">' +
+    g.a.map(function (x) { return '<option value="' + esc(x.id) + '"' + (x.id === ISO_SEL ? " selected" : "") + ">" + esc(x.id + " (" + x.type + ", " + fmtInt(x.total) + " counts)") + "</option>"; }).join("") + "</select></label>";
+  $("iso_id").onchange = function () { ISO_SEL = this.value; drawIso(); };
+  var I = g.I, sh = isoShown(g), pops = D.meta.pops, np = pops.length;
+  // Usage: share of the gene's counts per population; rest pooled in grey.
+  var tot = pops.map(function (p, k) { return g.a.reduce(function (s, x) { return s + I.popS[x.j * np + k]; }, 0); });
+  var share = function (x, k) { return I.popS[x.j * np + k] / Math.max(tot[k], 1e-9); };
+  var tr = sh.map(function (x) { return { type: "bar", name: x.label, x: pops, y: pops.map(function (p, k) { return share(x, k); }), hovertemplate: "%{x}: %{y:.1%}<extra>" + x.label + "</extra>",
+    marker: { color: x.col, line: { color: "black", width: x.id === ISO_SEL ? 2 : 0 } } }; });
+  var rest = g.a.filter(function (x) { return !sh.some(function (y) { return y.id === x.id; }); });
+  tr.push({ type: "bar", name: "other isoforms (" + rest.length + ")", x: pops, y: pops.map(function (p, k) { return rest.reduce(function (s, x) { return s + share(x, k); }, 0); }),
+    marker: { color: "#D9D9D9", line: { width: 0 } }, hovertemplate: "%{x}: %{y:.1%}<extra>other isoforms</extra>" });
+  var ann = pops.map(function (p, k) { return { x: p, y: 1.05, text: I.gP ? f(100 * I.gP[k] / D.iso.pop_n[k], 0) + "%" : "", showarrow: false, font: { size: 11 } }; });
+  plot($("iso_usage"), tr, { barmode: "stack", annotations: ann, margin: { t: 55, b: 90, l: 60, r: 10 },
+    title: { text: esc(CUR) + ' - isoform usage<br><span style="font-size:11px">top ' + N_ISO + " isoforms by counts (+ the selected one, black outline); number above each bar = % of cells expressing the gene (any isoform)</span>", font: { size: 13 }, x: 0.01 },
+    yaxis: { title: { text: "share of the gene's counts" }, tickformat: ".0%", range: [0, 1.1] }, xaxis: { tickangle: -30, categoryorder: "array", categoryarray: pops }, legend: { font: { size: 10 } } });
+  drawIsoStruct(g, sh);
+  // Dot plot of the selected isoform: CPM over the isoform library, % cells.
+  var sel = g.a.find(function (x) { return x.id === ISO_SEL; }), nU = D.units.donor.length, cpm = new Array(nU).fill(0), pct = new Array(nU).fill(0);
+  I.uS[sel.j].i.forEach(function (u, k) { cpm[u] = I.uS[sel.j].x[k] / D.iso.unit_lib[u] * 1e6; });
+  I.uP[sel.j].i.forEach(function (u, k) { pct[u] = I.uP[sel.j].x[k] / D.iso.unit_n[u] * 100; });
+  dotPlot($("iso_dot"), pct, cpm, CUR + " - isoform " + sel.id + " (" + sel.type + ")", "CPM", "iso");
+  // Table: every isoform, % cells per population.
+  var h = '<table class="t"><thead><tr><th>merged_id</th><th>type</th><th>category</th><th>n_exons</th><th>total_counts</th>' + pops.map(function (p) { return "<th>% " + esc(p) + "</th>"; }).join("") + "</tr></thead><tbody>";
+  g.a.forEach(function (x) {
+    h += "<tr><td style='text-align:left'>" + esc(x.id) + "</td><td>" + x.type + "</td><td>" + esc(x.cat) + "</td><td>" + x.nex + "</td><td>" + fmtInt(x.total) + "</td>" +
+      pops.map(function (p, k) { return "<td>" + f(100 * I.popP[x.j * np + k] / D.iso.pop_n[k], 2) + "</td>"; }).join("") + "</tr>";
+  });
+  $("iso_table").innerHTML = h + "</tbody></table>";
+}
+// Exon schematic: introns shrunk to equal width, exon lengths kept; exons
+// matching no exon of a known isoform get a black border; 5' on the left.
+function drawIsoStruct(g, sh) {
+  var I = g.I, E = I.ex, known = {}, el = $("iso_struct");
+  for (var k = 0; k < E.id.length; k++) { var t = g.a.find(function (x) { return x.j === E.id[k]; }).type; if (t === "canonical" || t === "other known") known[E.s[k] + "-" + E.e[k]] = true; }
+  var shown = {}; sh.forEach(function (x, r) { shown[x.j] = r; });
+  var ex = []; for (k = 0; k < E.id.length; k++) if (shown[E.id[k]] !== undefined) ex.push({ r: shown[E.id[k]], s: E.s[k], e: E.e[k], isNew: !known[E.s[k] + "-" + E.e[k]], col: sh[shown[E.id[k]]].col });
+  if (!ex.length) { el.innerHTML = '<p class="muted">No exon structure for these isoforms.</p>'; return; }
+  var srt = ex.slice().sort(function (a, b) { return a.s - b.s; }), blocks = [], end = -Infinity;
+  srt.forEach(function (x) { if (x.s > end) blocks.push({ bs: x.s, be: x.e }); else blocks[blocks.length - 1].be = Math.max(blocks[blocks.length - 1].be, x.e); end = Math.max(end, x.e); });
+  var len = blocks.reduce(function (s, b) { return s + b.be - b.bs + 1; }, 0), gap = Math.max(30, 0.03 * len), off = 0;
+  blocks.forEach(function (b, i) { b.off = off + i * gap; off += b.be - b.bs + 1; });
+  var mapx = function (x) { var i = 0; while (i + 1 < blocks.length && blocks[i + 1].bs <= x) i++; return blocks[i].off + Math.min(x - blocks[i].bs, blocks[i].be - blocks[i].bs); };
+  var n = sh.length, shapes = [], xmin = Infinity, xmax = -Infinity, yv = function (r) { return n - 1 - r; };
+  sh.forEach(function (x, r) {
+    var mine = ex.filter(function (e) { return e.r === r; }); if (!mine.length) return;
+    var a = Math.min.apply(null, mine.map(function (e) { return mapx(e.s); })), b = Math.max.apply(null, mine.map(function (e) { return mapx(e.e) + 1; }));
+    shapes.push({ type: "line", x0: a, x1: b, y0: yv(r), y1: yv(r), line: { color: "#7F7F7F", width: 1 } });
+    xmin = Math.min(xmin, a); xmax = Math.max(xmax, b);
+  });
+  ex.forEach(function (e) { shapes.push({ type: "rect", x0: mapx(e.s), x1: mapx(e.e) + 1, y0: yv(e.r) - 0.32, y1: yv(e.r) + 0.32, fillcolor: e.col, line: { color: "black", width: e.isNew ? 1.5 : 0 } }); });
+  var pad = 0.01 * (xmax - xmin), strand = I.strand;
+  el.style.height = (90 + 32 * n) + "px";
+  plot(el, [{ type: "scatter", mode: "markers", x: [null], y: [null], name: "exon not in any known isoform", marker: { symbol: "square-open", size: 12, color: "black" }, hoverinfo: "skip" }],
+    { shapes: shapes, showlegend: true, legend: { orientation: "h", y: 1.12, x: 1, xanchor: "right" }, margin: { t: 45, l: 230, r: 10, b: 10 },
+      title: { text: esc(CUR) + " - isoform structure (" + I.chr + ", " + strand + " strand; introns shrunk to equal width; 5' left)", font: { size: 13 }, x: 0.01 },
+      xaxis: { range: strand === "-" ? [xmax + pad, xmin - pad] : [xmin - pad, xmax + pad], showticklabels: false, showgrid: false, zeroline: false },
+      yaxis: { range: [-0.6, n - 0.4], tickvals: sh.map(function (x, r) { return yv(r); }), ticktext: sh.map(function (x) { return x.label; }), showgrid: false, zeroline: false, tickfont: { size: 10 } } });
+}
+
+// Values: every field of the gene's row with its meaning (the app's
+// FIELD_DESC), current-settings values first where they replace script 61's.
+function drawValues() {
+  var i = D.gidx[CUR], G = D.G, ranked = !isNaN(R.rank[i]), row = {};
+  Object.keys(G).forEach(function (k) { row[k] = G[k][i]; });
+  if (ranked) {
+    COMP.forEach(function (c) { row["c_" + c] = R.c[c][i]; });
+    row.surface_tier = R.surf[i] ? TIER[0] : TIER[1]; row.score = R.score[i]; row.rank = R.rank[i];
+    row.sel_max_t = R.max_t[i]; row.sel_penetrance = R.pen[i]; row.sel_absence = R.absv[i]; row.sel_tau = R.tau[i];
+    row.sel_spec_contrast = R.spec_c[i]; row.sel_spec_strength = R.spec[i]; row.sel_min_t = R.min_t[i];
+    row.sel_absence_type = R.abs_type[i]; row.sel_mature_median = R.med[i]; row.sel_n_mature_expr = R.nexp[i];
+  }
+  var desc = {}, order = {}; D.meta.field_desc.forEach(function (x, k) { desc[x[0]] = x[1]; order[x[0]] = k; });
+  var keys = Object.keys(row).sort(function (a, b) { var x = order[a] === undefined ? 1e9 : order[a], y = order[b] === undefined ? 1e9 : order[b]; return x - y; });
+  var fmt = function (v) { if (v === null || v === undefined || (typeof v === "number" && isNaN(v))) return "NA"; if (typeof v === "boolean") return v ? "TRUE" : "FALSE";
+    if (typeof v === "number") return Number.isInteger(v) ? String(v) : String(Number(v.toPrecision(4))); return String(v); };
+  $("values").innerHTML = '<table class="t vals"><thead><tr><th>field</th><th>value</th><th>meaning</th></tr></thead><tbody>' +
+    keys.map(function (k) { return "<tr><td>" + esc(k) + "</td><td>" + esc(fmt(row[k])) + "</td><td>" + esc(desc[k] || "-") + "</td></tr>"; }).join("") + "</tbody></table>";
+}
+```
+
+```{r write}
+# Assemble the page: plotly.js, the packed data, the methods text and the
+# two scripts go into the template's placeholders (split / paste, so nothing
+# in them is read as a pattern).
+fill <- function(tpl, key, value) { p <- strsplit(tpl, key, fixed = TRUE)[[1]]; stopifnot(length(p) == 2); paste0(p[1], value, p[2]) }
+rd <- function(f) paste(readLines(file.path(tempdir(), f), warn = FALSE), collapse = "\n")
+plotly_js <- paste(readLines(system.file("htmlwidgets/lib/plotlyjs/plotly-latest.min.js", package = "plotly"), warn = FALSE), collapse = "\n")
+stopifnot(!grepl("</script", plotly_js, fixed = TRUE))
+methods <- rd("methods.html")
+# The Methods tab names no scripts.
+stopifnot(!grepl("\\bscripts?\\b", methods, ignore.case = TRUE))
+for (kv in list(c("__NGENES__", format(nrow(genes), big.mark = ",")), c("__NDETAIL__", format(length(DETAIL), big.mark = ",")),
+                c("__NTOP__", format(params$n_detail, big.mark = ",")), c("__NSP__", format(params$n_sp, big.mark = ",")),
+                c("__NOTHER__", format(params$n_other, big.mark = ",")), c("__NPROT__", as.character(n_distinct(wehi$gene))), c("__NPROTS__", as.character(sum(unique(wehi$gene) %in% genes$gene))),
+                c("__MADE__", meta$made), c("__PAGEMADE__", as.character(Sys.time()))))
+  methods <- gsub(kv[1], kv[2], methods, fixed = TRUE)
+ui_js <- rd("ui.js"); score_js <- rd("score.js")
+# The interface script must at least parse (V8; it needs a browser to run).
+ct$eval(paste0("new Function(", toJSON(unbox(ui_js)), ");"))
+page <- rd("page.html")
+page <- fill(page, "__PLOTLY__", plotly_js)
+page <- fill(page, "__METHODS__", methods)
+page <- fill(page, "__SCORE_JS__", score_js)
+page <- fill(page, "__UI_JS__", ui_js)
+page <- fill(page, "__DATA__", data_b64)
+
+# Written locally, size-checked, then copied to the share safely.
+tmp <- tempfile(fileext = ".html"); writeLines(page, tmp, useBytes = TRUE)
+mb <- file.size(tmp) / 1e6
+if (mb > params$max_mb) stop(sprintf("Page is %.1f MB, above max_mb = %d", mb, params$max_mb))
+copy_checked(tmp, OUT_FILE); unlink(tmp)
+LEG$file <- c("The page.", "Single self-contained HTML file (plotly.js, data and code inside; no network needed). Open with Safari 16.4 or later, Chrome or Firefox.")
+kable(tibble(file = normalizePath(OUT_FILE), MB = round(file.size(OUT_FILE) / 1e6, 1), genes_scored = nrow(genes),
+             genes_with_full_plots = length(DETAIL), umap_cells = nrow(sub_cells)), format.args = list(big.mark = ","), caption = tabcap("file"))
+```
+
+# Limitations
+
+- Per-gene plots only for the detail gene set (Table 1); other genes show scores, the
+  score profile and values. The Shiny app has plots for every gene.
+- Proteomics: WEHI's table lists significant proteins only, so most genes sit at the
+  neutral 0.5 and unchanged cannot be told from unmeasured. TP53 vs normal rests on one
+  patient, and the samples are total, not HSC or GMP. A table of all tested proteins can
+  replace the file, but the render stops on it (it checks FDR <= 0.05) until the
+  component is revised.
+- WEHI surface covers only the proteins in that significant-only list; every other gene
+  sits at 0.5, and a No lowers a gene while an unlisted gene is unaffected.
+- These components exist only in this page, not in the Shiny app or script 61.
+- UMAPs show `r format(params$n_sp + params$n_other, big.mark = ",")` cells, so rare
+  populations are thinner than in the app.
+- The data is a snapshot: after script 61 or 61.1 change, re-render this report to make a
+  new file (the date is in the file name).
+- Needs a browser with built-in decompression (Safari 16.4+, any current Chrome or
+  Firefox).

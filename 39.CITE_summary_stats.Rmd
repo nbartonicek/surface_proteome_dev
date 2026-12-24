@@ -1,0 +1,327 @@
+---
+title: "CITE-seq Summary Statistics"
+subtitle: "Raw counts, per-cell depth, antibody detection, and normalisation comparison across all 6 runs"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  results_nf: "../results_nf"
+  out_dir: "../results/CITE_summary_stats"
+  raw_min_count: 1
+  dsb_min_count: 1
+  min_cells: 100
+  rebuild: TRUE
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE, fig.width = 10)
+
+suppressPackageStartupMessages({
+  library(Seurat)
+  library(SeuratObject)
+  library(Matrix)
+  library(dplyr)
+  library(tidyr)
+  library(tibble)
+  library(ggplot2)
+  library(scales)
+  library(DT)
+  library(matrixStats)
+})
+
+theme_set(theme_bw(base_size = 12))
+
+OUT_DIR   <- params$out_dir
+CACHE_DIR <- file.path(OUT_DIR, "cache")
+for (d in c(OUT_DIR, CACHE_DIR)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+# ---------------------------------------------------------------
+# Fetch one named layer (counts = raw UMI, data = normalised values) from a
+# specific assay, failing loudly rather than silently falling back to a
+# different layer - the three assays (ADT_raw / ADT_CLR / CITE_DSB) store
+# genuinely different quantities in the same slot name, so guessing wrong
+# here would silently corrupt every downstream number.
+# ---------------------------------------------------------------
+get_layer_matrix <- function(object, assay_name, layer_name, run_name) {
+  if (!assay_name %in% Assays(object)) {
+    stop(run_name, ": assay '", assay_name, "' not present.")
+  }
+  x <- GetAssayData(object, assay = assay_name, layer = layer_name)
+  if (is.null(x) || is.null(dim(x)) || nrow(x) == 0 || ncol(x) == 0) {
+    stop(run_name, ": assay '", assay_name, "' has no usable '", layer_name, "' layer.")
+  }
+  x
+}
+
+# Isotype controls (project convention, e.g. 33.summary_metrics_shortread_CITE.Rmd) -
+# flagged for interpretation only, never excluded from the counts below.
+ISOTYPE_RE <- "^(Mouse-IgG|Rat-IgG|Armenian-Hamster-IgG)"
+```
+
+```{r manifest}
+# One final Seurat object per run - confirmed to hold ADT_raw (raw UMI
+# counts), ADT_CLR (CLR-normalised) and CITE_DSB (DSB-normalised) assays,
+# all sharing the same 185-antibody panel.
+manifest <- tribble(
+  ~run,  ~run_folder,                     ~sample_dir, ~file,
+  "LK1", "260522_VH01624_461_222JLJVNX", "LK1-GEX",   "LK1_final.rds",
+  "LK2", "260528_VH01624_464_222K7VKNX", "LK2-GEX",   "LK2_final.rds",
+  "LK3", "260717_VH01624_477_222KG22NX", "LK3-GEX",   "LK3_final.rds",
+  "LK4", "260820_VH01624_484_222KYVGNX", "LK4-GEX",   "LK4_final.rds",
+  "LK5", "260825_VH01624_486_222LJKFNX", "LK5-GEX",   "LK5_final.rds",
+  "LK6", "260903_VH01624_488_222LJHVNX", "LK6-GEX",   "LK6_final.rds"
+) %>%
+  mutate(path = file.path(params$results_nf, run_folder, "rds", "11_final", sample_dir, "rds", file))
+
+missing_files <- manifest %>% filter(!file.exists(path))
+if (nrow(missing_files) > 0) {
+  stop("The following Seurat objects do not exist:\n", paste(missing_files$path, collapse = "\n"))
+}
+
+datatable(manifest %>% select(run, run_folder, file), rownames = FALSE, options = list(dom = "t"),
+          caption = "Source Seurat objects used for this report.")
+```
+
+```{r extract, include=FALSE}
+RUN_SUMMARY_PATH <- file.path(CACHE_DIR, "run_summary.rds")
+ANTIBODY_PATH    <- file.path(CACHE_DIR, "antibody_detection.rds")
+PERCELL_PATH     <- file.path(CACHE_DIR, "per_cell_values.rds")
+DSB_FULL_PATH    <- file.path(CACHE_DIR, "dsb_full_matrix.rds")
+
+if (!all(file.exists(RUN_SUMMARY_PATH, ANTIBODY_PATH, PERCELL_PATH, DSB_FULL_PATH)) || params$rebuild) {
+
+  run_summary_list <- list()
+  antibody_list    <- list()
+  percell_list     <- list()
+  dsb_matrix_list  <- list()
+
+  for (i in seq_len(nrow(manifest))) {
+    r <- manifest$run[i]
+    message("Processing ", r, " ...")
+
+    obj <- readRDS(manifest$path[i])
+
+    raw_counts <- get_layer_matrix(obj, "ADT_raw",  "counts", r)
+    dsb_data   <- get_layer_matrix(obj, "CITE_DSB", "data",   r)
+    clr_data   <- get_layer_matrix(obj, "ADT_CLR",  "data",   r)
+
+    if (!identical(rownames(raw_counts), rownames(dsb_data)) ||
+        !identical(rownames(raw_counts), rownames(clr_data))) {
+      stop(r, ": antibody panel order differs between ADT_raw / CITE_DSB / ADT_CLR.")
+    }
+
+    ncells <- ncol(raw_counts)
+
+    # 1) Raw counts dedicated to CITE, and per-cell depth
+    per_cell_raw <- Matrix::colSums(raw_counts)
+    run_summary_list[[r]] <- tibble(
+      run = r,
+      n_cells = ncells,
+      n_antibodies = nrow(raw_counts),
+      total_raw_adt_counts = sum(per_cell_raw),
+      mean_raw_counts_per_cell = mean(per_cell_raw),
+      median_raw_counts_per_cell = median(per_cell_raw)
+    )
+
+    # 2) Per-antibody detection: raw > threshold OR DSB > threshold in >= min_cells
+    n_cells_raw_gt <- Matrix::rowSums(raw_counts > params$raw_min_count)
+    n_cells_dsb_gt <- Matrix::rowSums(dsb_data > params$dsb_min_count)
+    antibody_list[[r]] <- tibble(
+      run = r,
+      antibody = rownames(raw_counts),
+      is_isotype = grepl(ISOTYPE_RE, rownames(raw_counts)),
+      n_cells_raw_gt1 = as.numeric(n_cells_raw_gt),
+      n_cells_dsb_gt1 = as.numeric(n_cells_dsb_gt)
+    ) %>%
+      mutate(detected = (n_cells_raw_gt1 >= params$min_cells) | (n_cells_dsb_gt1 >= params$min_cells))
+
+    # 3) Per-cell summary values feeding the raw / DSB / CLR boxplots
+    percell_list[[r]] <- tibble(
+      run = r,
+      raw_total_per_cell = per_cell_raw,
+      dsb_mean_per_cell = Matrix::colMeans(dsb_data),
+      clr_mean_per_cell = Matrix::colMeans(clr_data)
+    )
+
+    # 4) Full per-cell DSB matrix, kept (not just summarised) so ADTs can be
+    # ranked by their pooled median DSB across every cell in every run below
+    dsb_matrix_list[[r]] <- as.matrix(dsb_data)
+
+    rm(obj, raw_counts, dsb_data, clr_data)
+    gc(verbose = FALSE)
+  }
+
+  run_summary <- bind_rows(run_summary_list)
+  antibody_detection <- bind_rows(antibody_list)
+  per_cell_values <- bind_rows(percell_list)
+
+  # Antibody row order was already checked identical across runs above, so a
+  # plain cbind pools every run's cells into one antibody x cell matrix
+  dsb_full_matrix <- do.call(cbind, dsb_matrix_list)
+  rm(dsb_matrix_list)
+  gc(verbose = FALSE)
+
+  saveRDS(run_summary, RUN_SUMMARY_PATH)
+  saveRDS(antibody_detection, ANTIBODY_PATH)
+  saveRDS(per_cell_values, PERCELL_PATH)
+  saveRDS(dsb_full_matrix, DSB_FULL_PATH)
+
+} else {
+  run_summary <- readRDS(RUN_SUMMARY_PATH)
+  antibody_detection <- readRDS(ANTIBODY_PATH)
+  per_cell_values <- readRDS(PERCELL_PATH)
+  dsb_full_matrix <- readRDS(DSB_FULL_PATH)
+}
+```
+
+# Aim
+
+Summarise CITE-seq (ADT) performance across all 6 runs: how many raw antibody-capture
+counts were generated per run and per cell, how many antibodies in the 185-marker panel
+were actually detected, and how raw counts compare to CLR- and DSB-normalised values.
+
+All numbers below are read directly from the `ADT_raw`, `ADT_CLR` and `CITE_DSB` assay
+slots of each run's final Seurat object (`11_final/<sample>/rds/<sample>_final.rds`) -
+these are raw UMI counts as stored after CITE-seq-Count + cellranger processing, not the
+pre-UMI-collapse sequencing read totals reported separately in each run's
+`04_cite_seq_count/*/run_report.yaml`.
+
+# Raw CITE counts per run
+
+```{r run-summary-table}
+run_summary %>%
+  mutate(across(c(total_raw_adt_counts, mean_raw_counts_per_cell, median_raw_counts_per_cell),
+                ~ comma(round(.x, 1)))) %>%
+  datatable(rownames = FALSE, options = list(dom = "t"),
+            colnames = c("Run", "Cells", "Antibodies in panel", "Total raw ADT counts",
+                        "Mean raw counts/cell", "Median raw counts/cell"),
+            caption = "Total raw ADT_raw UMI counts per run, and per-cell depth.")
+```
+
+```{r run-summary-plot, fig.height=5}
+p1 <- ggplot(run_summary, aes(x = run, y = total_raw_adt_counts, fill = run)) +
+  geom_col(show.legend = FALSE) +
+  scale_y_continuous(labels = comma) +
+  labs(title = "Total raw ADT counts per run", x = NULL, y = "Total raw counts")
+
+p2 <- ggplot(run_summary, aes(x = run, y = mean_raw_counts_per_cell, fill = run)) +
+  geom_col(show.legend = FALSE) +
+  scale_y_continuous(labels = comma) +
+  labs(title = "Mean raw ADT counts per cell", x = NULL, y = "Mean counts/cell")
+
+if (requireNamespace("patchwork", quietly = TRUE)) {
+  print(p1 + p2)
+} else {
+  print(p1); print(p2)
+}
+```
+
+# Antibody detection per run
+
+An antibody is called **detected** in a run if it has raw counts `> `r params$raw_min_count``
+in at least `r params$min_cells` cells, OR a DSB-normalised value `> `r params$dsb_min_count``
+in at least `r params$min_cells` cells.
+
+```{r detection-summary}
+detection_summary <- antibody_detection %>%
+  group_by(run) %>%
+  summarise(
+    n_panel = n(),
+    n_detected = sum(detected),
+    pct_detected = round(100 * n_detected / n_panel, 1),
+    .groups = "drop"
+  )
+
+datatable(detection_summary, rownames = FALSE, options = list(dom = "t"),
+          colnames = c("Run", "Antibodies in panel", "Antibodies detected", "% detected"),
+          caption = sprintf("Detected = raw > %s OR DSB > %s in at least %s cells.",
+                            params$raw_min_count, params$dsb_min_count, params$min_cells))
+```
+
+```{r detection-plot, fig.height=5}
+ggplot(detection_summary, aes(x = run, y = n_detected, fill = run)) +
+  geom_col(show.legend = FALSE) +
+  geom_text(aes(label = n_detected), vjust = -0.4) +
+  ylim(0, max(detection_summary$n_panel) * 1.1) +
+  labs(title = "Antibodies detected per run", x = NULL, y = "Antibodies detected")
+```
+
+## Full per-antibody detection table
+
+```{r detection-full-table}
+antibody_wide <- antibody_detection %>%
+  select(run, antibody, is_isotype, detected) %>%
+  pivot_wider(names_from = run, values_from = detected)
+
+datatable(antibody_wide, rownames = FALSE, options = list(pageLength = 25, scrollX = TRUE),
+          caption = "Per-antibody detection call, one column per run. is_isotype flags the isotype/negative controls.")
+```
+
+# Raw vs DSB vs CLR values per run
+
+Per-cell summary values: total raw ADT counts (summed across the panel, log10-scaled),
+mean DSB value across the panel, and mean CLR value across the panel.
+
+```{r boxplot-data}
+boxplot_df <- bind_rows(
+  per_cell_values %>% transmute(run, metric = "Raw (log10 total counts + 1)", value = log10(raw_total_per_cell + 1)),
+  per_cell_values %>% transmute(run, metric = "DSB (mean across panel)", value = dsb_mean_per_cell),
+  per_cell_values %>% transmute(run, metric = "CLR (mean across panel)", value = clr_mean_per_cell)
+) %>%
+  mutate(metric = factor(metric, levels = c("Raw (log10 total counts + 1)",
+                                            "DSB (mean across panel)",
+                                            "CLR (mean across panel)")))
+```
+
+```{r boxplot-plot, fig.height=6}
+ggplot(boxplot_df, aes(x = run, y = value, fill = run)) +
+  geom_boxplot(outlier.alpha = 0.15, show.legend = FALSE) +
+  facet_wrap(~metric, scales = "free_y", ncol = 3) +
+  labs(title = "Per-cell raw / DSB / CLR value distributions by run", x = NULL, y = "")
+```
+
+# ADTs ranked by median DSB, pooled across all runs
+
+Every antibody's DSB values are pooled across all cells from all 6 runs, then ranked by
+the resulting median. The 50 antibodies with the highest pooled median DSB are shown below.
+
+```{r dsb-rank}
+antibody_median_dsb <- tibble(
+  antibody = rownames(dsb_full_matrix),
+  median_dsb = matrixStats::rowMedians(dsb_full_matrix)
+) %>%
+  left_join(antibody_detection %>% distinct(antibody, is_isotype), by = "antibody") %>%
+  arrange(desc(median_dsb))
+
+datatable(antibody_median_dsb %>% mutate(median_dsb = round(median_dsb, 2)),
+          rownames = FALSE, options = list(pageLength = 25),
+          colnames = c("Antibody", "Median DSB (pooled, all runs)", "Isotype control"),
+          caption = "Every antibody ranked by pooled median DSB across all 6 runs.")
+```
+
+```{r dsb-rank-top50, fig.height=12}
+top50 <- antibody_median_dsb %>% slice_head(n = 50)
+
+top50_long <- as.data.frame(t(dsb_full_matrix[top50$antibody, , drop = FALSE])) %>%
+  tibble::rownames_to_column("cell") %>%
+  pivot_longer(-cell, names_to = "antibody", values_to = "dsb") %>%
+  mutate(antibody = factor(antibody, levels = rev(top50$antibody)))
+
+ggplot(top50_long, aes(x = dsb, y = antibody, fill = antibody %in% top50$antibody[top50$is_isotype])) +
+  geom_boxplot(outlier.alpha = 0.1, show.legend = FALSE) +
+  scale_fill_manual(values = c(`TRUE` = "#E31A1C", `FALSE` = "steelblue")) +
+  labs(title = "Top 50 ADTs by pooled median DSB (all 6 runs combined)",
+       subtitle = "Red = isotype control",
+       x = "DSB value", y = NULL) +
+  theme(axis.text.y = element_text(size = 8))
+```
+
+# Session info
+
+```{r session}
+sessionInfo()
+```

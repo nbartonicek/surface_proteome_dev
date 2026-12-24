@@ -1,0 +1,13 @@
+# Never commit credentials. The app reads keys from the environment only.
+.Renviron
+.env
+*.key
+*secret*
+
+# Build outputs and data
+app/
+bundle/
+data/
+*.log
+.DS_Store
+._*

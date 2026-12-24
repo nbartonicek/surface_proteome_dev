@@ -1,0 +1,349 @@
+---
+title: "Sequencing read totals per modality"
+subtitle: "GEX, CITE-seq (ADT), HTO and long read; LK1-LK6 totals, reads in annotated cells per sample, and two example patients"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  results_nf: "../results_nf"
+  dsb_cache: "../results/DSB_normalisation/cache"
+  onco_dir: "../results/oncoprint"
+  # Long read per run, transcribed from Hiep's "Long-read QC per batch" figure
+  # (values as printed there: raw reads and total UMIs in millions, rounded).
+  longread_raw_reads_M: !r c(LK1 = 299, LK2 = 140, LK3 = 182, LK4 = 169, LK5 = 123, LK6 = 170)
+  longread_umis_M: !r c(LK1 = 198, LK2 = 87.4, LK3 = 112, LK4 = 99.8, LK5 = 69.4, LK6 = 91.3)
+  longread_cells: !r c(LK1 = 24334, LK2 = 31198, LK3 = 32046, LK4 = 29860, LK5 = 25774, LK6 = 29342)
+  out_dir: "../results/sequencing_read_totals"
+  # Run folders for LK1-LK6 (all current; never the 260423 pilot).
+  runs: !r c(LK1 = "260522_VH01624_461_222JLJVNX", LK2 = "260528_VH01624_464_222K7VKNX",
+             LK3 = "260717_VH01624_477_222KG22NX", LK4 = "260820_VH01624_484_222KYVGNX",
+             LK5 = "260825_VH01624_486_222LJKFNX", LK6 = "260903_VH01624_488_222LJHVNX")
+  # For this report the user asked to drop only the B-ALL sample and the
+  # CD34-depleted normal. AWEI486 and MOLM13 are KEPT here, unlike the
+  # analysis reports (50, 62), which also drop them.
+  exclude_donors: !r c("HBDN498-TP53", "normal-CD34-01")
+  expected_normals: !r c("normal-01", "normal-02", "HBDN557", "HBDN619", "HBDN601")
+  # One AML and one normal sample shown in detail.
+  example_donors: !r c("AH6248338-FLT3", "HBDN557")
+---
+
+```{r setup, include=FALSE}
+# Libraries, output folders and the numbered-legend helpers.
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+suppressPackageStartupMessages({
+  library(dplyr); library(tidyr); library(tibble); library(ggplot2); library(scales)
+  library(readxl); library(knitr); library(Matrix); library(hdf5r); library(data.table)
+})
+
+# Shared bespoke cell type palette (Stromal = grey25) and check_palette().
+source("lab_archives/7.Benchmarking-cell_type_annotation/00.celltype_palette.R")
+
+# Output folder: cache for the per-cell read counts.
+CACHE_DIR <- file.path(params$out_dir, "cache")
+dir.create(CACHE_DIR, recursive = TRUE, showWarnings = FALSE)
+
+RUNS <- names(params$runs)
+MODS <- c("GEX", "ADT", "HTO")
+MODS4 <- c(MODS, "Long read")
+mod_cols <- c(GEX = "#1F78B4", ADT = "#E66101", HTO = "#5E3C99", `Long read` = "#4DAC26")
+EXCL <- paste0("HBDN498-TP53 (B-ALL) and normal-CD34-01 (CD34-depleted normal) excluded;",
+               " AWEI486 and MOLM13 (cell line) kept for this report")
+
+# Numbered legends (scheme of reports 53 / 62.0): each entry is the one-line
+# finding, then the method. figcap()/tabcap() number them in document order
+# and stop if the order drifts from FIG_ORDER / TAB_ORDER. Legends that need
+# numbers computed later are filled in with sprintf() at the chunk.
+FIG_ORDER <- c("overall", "per_run", "per_sample", "share", "ex_cells")
+TAB_ORDER <- c("run_totals")
+.fig_n <- 0; .tab_n <- 0
+figcap <- function(key, finding, method) {
+  .fig_n <<- .fig_n + 1
+  if (!identical(FIG_ORDER[.fig_n], key)) stop("Figure order drifted: expected '", FIG_ORDER[.fig_n], "', got '", key, "'")
+  sprintf("**Figure %d.** %s %s", .fig_n, finding, method)
+}
+tabcap <- function(key, finding, method) {
+  .tab_n <<- .tab_n + 1
+  if (!identical(TAB_ORDER[.tab_n], key)) stop("Table order drifted: expected '", TAB_ORDER[.tab_n], "', got '", key, "'")
+  sprintf("**Table %d.** %s %s", .tab_n, finding, method)
+}
+
+# Short number formatting for text and labels (e.g. 686.4M, 2.36B).
+fmt_n <- function(x) ifelse(x >= 1e9, sprintf("%.2fB", x / 1e9), sprintf("%.1fM", x / 1e6))
+```
+
+```{r run-totals}
+# Run-level totals of ALL reads, every sample in the pool included.
+# GEX: cellranger metrics_summary.csv "Number of Reads" (read pairs).
+# ADT and HTO: CITE-seq-Count run_report.yaml "Reads processed" (read pairs).
+run_dir <- function(r) file.path(params$results_nf, params$runs[[r]])
+to_num <- function(x) as.numeric(gsub(",", "", x))
+run_totals <- bind_rows(lapply(RUNS, function(r) {
+  gex <- read.csv(file.path(run_dir(r), "01_cellranger", paste0(r, "-GEX"), paste0(r, "-GEX"), "outs", "metrics_summary.csv"),
+                  check.names = FALSE, colClasses = "character")
+  cite <- function(kind) {
+    f <- Sys.glob(file.path(run_dir(r), "04_cite_seq_count", paste0(r, "-GEX"), paste0(kind, "_counts_", r, "_*"), "run_report.yaml"))
+    stopifnot(length(f) == 1)
+    to_num(sub(".*Reads processed: *", "", grep("Reads processed", readLines(f), value = TRUE)))
+  }
+  tibble(run = r, GEX = to_num(gex[["Number of Reads"]]), ADT = cite("adt"), HTO = cite("hto"),
+         gex_cells_cellranger = to_num(gex[["Estimated Number of Cells"]]))
+}))
+
+# Long read: raw reads, total UMIs and cells per run from Hiep's long-read QC
+# figure (params; millions, rounded as printed there).
+stopifnot(identical(names(params$longread_raw_reads_M), RUNS), identical(names(params$longread_umis_M), RUNS))
+run_totals <- run_totals %>% mutate(`Long read` = params$longread_raw_reads_M[run] * 1e6,
+                                    lr_umis = params$longread_umis_M[run] * 1e6, lr_cells = params$longread_cells[run])
+```
+
+```{r per-cell}
+# Per-cell reads and UMIs for every cell of the report-36 metadata caches,
+# per modality. Cached to CACHE_DIR because the GEX step scans every
+# molecule in cellranger's molecule_info.h5 (~0.3 billion rows per run).
+#   GEX reads = sum of the read count over the cell's molecules (reads that
+#               cellranger assigned to a UMI + gene, i.e. usable reads);
+#   GEX UMIs  = number of molecules of the cell.
+#   ADT / HTO = CITE-seq-Count read_count / umi_count matrices, summed over
+#               the tags of the panel ("unmapped" row left out).
+gex_per_barcode <- function(r) {
+  h <- H5File$new(file.path(run_dir(r), "01_cellranger", paste0(r, "-GEX"), paste0(r, "-GEX"), "outs", "molecule_info.h5"), "r")
+  on.exit(h$close_all())
+  n <- h[["count"]]$dims; bcs <- h[["barcodes"]][]
+  reads <- numeric(length(bcs)); umis <- numeric(length(bcs))
+  step <- 5e7
+  for (s in seq(1, n, by = step)) {
+    i <- s:min(n, s + step - 1)
+    dt <- data.table(b = as.integer(h[["barcode_idx"]][i]) + 1L, c = as.numeric(h[["count"]][i]))[, .(r = sum(c), u = .N), by = b]
+    reads[dt$b] <- reads[dt$b] + dt$r; umis[dt$b] <- umis[dt$b] + dt$u
+  }
+  tibble(bc = bcs, GEX_reads = reads, GEX_umis = umis) %>% filter(GEX_reads > 0)
+}
+cite_per_barcode <- function(r, kind) {
+  d <- Sys.glob(file.path(run_dir(r), "04_cite_seq_count", paste0(r, "-GEX"), paste0(kind, "_counts_", r, "_*")))
+  one <- function(what) {
+    m <- readMM(file.path(d, what, "matrix.mtx.gz"))
+    rownames(m) <- read.delim(file.path(d, what, "features.tsv.gz"), header = FALSE)$V1
+    colnames(m) <- read.delim(file.path(d, what, "barcodes.tsv.gz"), header = FALSE)$V1
+    colSums(m[rownames(m) != "unmapped", , drop = FALSE])
+  }
+  rd <- one("read_count"); um <- one("umi_count")
+  out <- tibble(bc = names(rd), reads = as.numeric(rd)) %>% left_join(tibble(bc = names(um), umis = as.numeric(um)), by = "bc")
+  setNames(out, c("bc", paste0(toupper(kind), c("_reads", "_umis"))))
+}
+per_cell <- bind_rows(lapply(RUNS, function(r) {
+  f <- file.path(CACHE_DIR, paste0("per_cell_reads_", r, ".rds"))
+  if (!file.exists(f)) {
+    md <- readRDS(file.path(params$dsb_cache, paste0("slim_", r, ".rds")))$md %>%
+      transmute(run = r, cell, bc = sub("-1$", "", sub("^LK[0-9]+_", "", cell)), donor = sample_name,
+                broad = predicted_CellType_Broad, fine = predicted_CellType)
+    x <- md %>% left_join(gex_per_barcode(r), by = "bc") %>%
+      left_join(cite_per_barcode(r, "adt"), by = "bc") %>% left_join(cite_per_barcode(r, "hto"), by = "bc") %>%
+      mutate(across(matches("_(reads|umis)$"), ~ coalesce(.x, 0)))
+    saveRDS(x, f)
+  }
+  readRDS(f)
+}))
+```
+
+```{r cohort}
+# Sample categories from the newest oncoprint table, and the report's cohort:
+# annotated cells (donor label + BoneMarrowMap label) of the retained samples.
+onco_files <- sort(list.files(params$onco_dir, pattern = "^AML_cohort_oncoprint_table_.*\\.xlsx$", full.names = TRUE))
+onco <- as.data.frame(read_excel(tail(onco_files, 1), sheet = 1))
+samples <- onco %>% filter(!Donor_ID %in% params$exclude_donors) %>%
+  transmute(donor = Donor_ID, category = recode(Sample_category, Cancer = "AML / MDS"))
+cells <- per_cell %>% filter(donor %in% samples$donor, !is.na(fine)) %>% left_join(samples, by = "donor")
+
+# Hard checks: exactly the five normals, the excluded samples absent, every
+# retained sample present, and every annotated cell found in all three count tables.
+stopifnot(setequal(unique(cells$donor[cells$category == "Normal"]), params$expected_normals),
+          !any(cells$donor %in% params$exclude_donors),
+          setequal(unique(cells$donor), samples$donor),
+          all(params$example_donors %in% cells$donor))
+n_missing <- cells %>% summarise(GEX = sum(GEX_reads == 0), ADT = sum(ADT_reads == 0), HTO = sum(HTO_reads == 0))
+n_samples <- n_distinct(cells$donor)
+n_cells <- nrow(cells)
+cat_n <- table(samples$category)
+# Per-sample sums (used by Figures 3-4) and the GEX share of each run taken by
+# the excluded samples' annotated cells (both quoted in the conclusions).
+per_sample <- cells %>% group_by(run, donor, category) %>%
+  summarise(cells = n(), across(matches("_(reads|umis)$"), sum), .groups = "drop") %>% arrange(run, donor)
+excl_share <- per_cell %>% filter(donor %in% params$exclude_donors, !is.na(fine)) %>% group_by(run) %>%
+  summarise(GEX_reads = sum(GEX_reads)) %>% left_join(run_totals, by = "run") %>% transmute(run, GEX = GEX_reads / GEX)
+```
+
+# Aim
+
+Report how many sequencing reads the amgen AML CITE-seq project produced per modality
+(gene expression, CITE-seq ADT, HTO and long read), per run (LK1-LK6), and how many of them
+sit in the annotated cells of each sample, with two samples shown in detail.
+
+# Conclusions
+
+<!-- Numbers below are computed; edit the wording as needed. -->
+
+- Across LK1-LK6 the project has **`r fmt_n(sum(run_totals$GEX))` GEX**, **`r fmt_n(sum(run_totals$ADT))` ADT**
+  and **`r fmt_n(sum(run_totals$HTO))` HTO** read pairs, plus **`r fmt_n(sum(run_totals[["Long read"]]))` raw long reads**
+  (`r fmt_n(sum(run_totals$lr_umis))` long-read UMIs) across all six runs.
+- The `r comma(n_cells)` annotated cells of the `r n_samples` retained samples hold
+  `r percent(sum(cells$GEX_reads) / sum(run_totals$GEX), 0.1)` of all GEX read pairs,
+  `r percent(sum(cells$ADT_reads) / sum(run_totals$ADT), 0.1)` of ADT and
+  `r percent(sum(cells$HTO_reads) / sum(run_totals$HTO), 0.1)` of HTO. The rest are unmapped or unusable reads,
+  reads in empty droplets, low-quality cells, doublets or unassigned barcodes, and reads of the two excluded samples.
+- The excluded B-ALL sample HBDN498-TP53 holds `r percent(excl_share$GEX[excl_share$run == "LK2"], 1)` of LK2's GEX read pairs,
+  and the MOLM13 cell line holds `r percent(per_sample$GEX_reads[per_sample$donor == "MOLM13"] / run_totals$GEX[run_totals$run == "LK1"], 1)`
+  of LK1's, far more per cell than any patient sample.
+
+**Samples:** `r n_samples` (`r paste(sprintf("%d %s", as.integer(cat_n), names(cat_n)), collapse = ", ")`); `r EXCL`.
+**Read units:** GEX, ADT and HTO are Illumina read pairs (one cell barcode/UMI read + one cDNA/tag read);
+long reads are single Nanopore reads.
+
+# Sequencing totals: all reads
+
+These are the total reads sequenced per library, regardless of sample or whether the read ends up in a cell.
+
+```{r tab-run-totals}
+# Table of run totals (all reads) per modality, plus long-read UMIs, with a project total row.
+tab1 <- run_totals %>% select(run, all_of(MODS4), `Long-read UMIs` = lr_umis) %>%
+  bind_rows(summarise(., run = "Total LK1-LK6", across(-run, sum)))
+kable(tab1 %>% mutate(across(-run, comma)), align = "lrrrrr",
+      caption = tabcap("run_totals",
+        sprintf("The project sequenced %s GEX, %s ADT and %s HTO read pairs, and %s raw long reads.",
+                fmt_n(sum(run_totals$GEX)), fmt_n(sum(run_totals$ADT)), fmt_n(sum(run_totals$HTO)), fmt_n(sum(run_totals$`Long read`))),
+        paste0("All reads of each library, every sample of the pool included (no exclusions apply here). GEX = 10x Single Cell 3' v4 read pairs,",
+               " cellranger metrics_summary.csv 'Number of Reads'. ADT and HTO = TotalSeq-A tag read pairs, CITE-seq-Count 1.4.5",
+               " run_report.yaml 'Reads processed'. Long read = raw Nanopore reads and total UMIs per run, transcribed from Hiep's",
+               " 'Long-read QC per batch' figure (millions, rounded as printed there, so long-read values end in 00,000 or 0,000).",
+               " Source: results_nf/{run}/01_cellranger and 04_cite_seq_count; Hiep's long-read QC figure.")))
+```
+
+```{r fig-overall, fig.width=7, fig.height=4.5, fig.cap = figcap("overall", "GEX is the largest modality, about twice ADT and over three times long read; HTO is an order of magnitude smaller than ADT.", "Total reads per modality summed over LK1-LK6 (GEX, ADT and HTO read pairs; raw Nanopore long reads). Bar labels give the total. All samples of the pools included. Source: Table 1.")}
+# Bar chart of the project total per modality.
+overall <- tibble(modality = factor(MODS4, levels = MODS4), reads = colSums(run_totals[, MODS4]))
+ggplot(overall, aes(modality, reads / 1e6, fill = modality)) +
+  geom_col(width = 0.7) +
+  geom_text(aes(label = fmt_n(reads)), vjust = -0.4, size = 3.8) +
+  scale_fill_manual(values = mod_cols, guide = "none") +
+  scale_y_continuous(labels = comma, expand = expansion(mult = c(0, 0.1))) +
+  labs(x = NULL, y = "Reads (millions)") + theme_bw(base_size = 12)
+```
+
+```{r fig-per-run, fig.width=13, fig.height=4.5, fig.cap = figcap("per_run", sprintf("Per run, GEX ranges %s-%s read pairs, ADT %s-%s, HTO %s-%s and long read %s-%s reads.", fmt_n(min(run_totals$GEX)), fmt_n(max(run_totals$GEX)), fmt_n(min(run_totals$ADT)), fmt_n(max(run_totals$ADT)), fmt_n(min(run_totals$HTO)), fmt_n(max(run_totals$HTO)), fmt_n(min(run_totals$`Long read`)), fmt_n(max(run_totals$`Long read`))), "Total reads per library and run, one panel per modality (GEX, ADT, HTO read pairs; raw long reads; free y axes). Bar labels give the total. All samples of the pools included. Source: Table 1.")}
+# Bar chart of the run totals, one panel per modality (long read included).
+# run_long (short reads only) is reused by Figure 4.
+run_long4 <- run_totals %>% pivot_longer(all_of(MODS4), names_to = "modality", values_to = "reads") %>%
+  mutate(modality = factor(modality, levels = MODS4))
+run_long <- run_long4 %>% filter(modality %in% MODS) %>% mutate(modality = factor(modality, levels = MODS))
+ggplot(run_long4, aes(run, reads / 1e6, fill = modality)) +
+  geom_col(width = 0.7) +
+  geom_text(aes(label = fmt_n(reads)), vjust = -0.4, size = 3) +
+  facet_wrap(~ modality, scales = "free_y", nrow = 1) +
+  scale_fill_manual(values = mod_cols, guide = "none") +
+  scale_y_continuous(labels = comma, expand = expansion(mult = c(0, 0.12))) +
+  labs(x = NULL, y = "Reads (millions)") + theme_bw(base_size = 12)
+```
+
+# Per sample: reads in annotated cells
+
+Each run is a pool of several samples, so reads can only be attributed to a sample through
+its cells. Each sample's count is the **sum of the reads of its annotated cells** (cells with a final donor
+label and a BoneMarrowMap cell type, from the report-36 metadata caches). It does **not** include reads from
+ambient RNA, empty droplets, filtered or unassigned barcodes, or unmapped reads, so it is smaller than the run totals above.
+Every sample was sequenced in exactly one run.
+
+- **GEX reads** are the reads cellranger assigned to a UMI and a gene (`molecule_info.h5`), and **GEX UMIs**
+  are the number of those molecules.
+- **ADT and HTO reads and UMIs** come from the CITE-seq-Count `read_count` and `umi_count` matrices,
+  summed over the panel's tags (the 'unmapped' row is left out).
+
+```{r share-run}
+# Per-run share of all reads that sits in the retained samples' annotated cells (used in Figure 4's legend).
+share_run <- per_sample %>% group_by(run) %>% summarise(across(all_of(paste0(MODS, "_reads")), sum)) %>%
+  left_join(run_totals, by = "run") %>% transmute(run, GEX = GEX_reads / GEX, ADT = ADT_reads / ADT, HTO = HTO_reads / HTO)
+```
+
+```{r fig-per-sample, fig.width=12, fig.height=8, fig.cap = figcap("per_sample", "Reads per sample largely follow its number of cells; the MOLM13 cell line has far more GEX reads per cell than any patient sample, and AH6248338-FLT3 (most cells) has the most ADT and HTO reads.", sprintf("Reads (top row) and UMIs (bottom row) in the annotated cells of each sample, per modality (columns; free x axes). Samples are grouped by run (top to bottom LK1-LK6) and coloured by category. Annotated cells = cells of the report-36 metadata caches with a final donor label (sample_name) and a BoneMarrowMap fine label (predicted_CellType); %s cells, %d samples, LK1-LK6 (%s). GEX = reads and molecules per cell barcode in cellranger molecule_info.h5; ADT/HTO = CITE-seq-Count read_count and umi_count matrices summed over tags, 'unmapped' left out. Annotated cells with no reads: GEX %d, ADT %d, HTO %d. Source: results_nf/{run}/01_cellranger, 04_cite_seq_count; results/DSB_normalisation/cache/slim_{run}.rds.", comma(n_cells), n_samples, EXCL, n_missing$GEX, n_missing$ADT, n_missing$HTO))}
+# Horizontal bars per sample, reads and UMIs per modality.
+cat_cols <- c(`AML / MDS` = "#B2182B", Normal = "#2166AC", `Cell line` = "grey50")
+ps_long <- per_sample %>% pivot_longer(matches("_(reads|umis)$"), names_to = c("modality", "measure"), names_sep = "_", values_to = "n") %>%
+  mutate(modality = factor(modality, levels = MODS), measure = recode(measure, reads = "Reads", umis = "UMIs"),
+         label = factor(paste0(donor, " (", run, ")"), levels = rev(unique(paste0(per_sample$donor, " (", per_sample$run, ")")))))
+ggplot(ps_long, aes(n / 1e6, label, fill = category)) +
+  geom_col() +
+  facet_grid(measure ~ modality, scales = "free_x") +
+  scale_fill_manual(values = cat_cols, name = NULL) +
+  scale_x_continuous(labels = comma, expand = expansion(mult = c(0, 0.05))) +
+  labs(x = "Millions", y = NULL) + theme_bw(base_size = 11) + theme(legend.position = "top")
+```
+
+```{r fig-share, fig.width=12, fig.height=6.5, fig.cap = figcap("share", sprintf("Annotated cells of the retained samples hold %s-%s of a run's GEX read pairs but only %s-%s of its ADT read pairs; in LK2 the excluded B-ALL sample takes a large share.", percent(min(share_run$GEX), 1), percent(max(share_run$GEX), 1), percent(min(share_run$ADT), 1), percent(max(share_run$ADT), 1)), paste0("Share of each run's total reads (Table 1) in the annotated cells of each retained sample (coloured segments, labelled when >= 4%), in cells of the excluded samples HBDN498-TP53 (LK2) and normal-CD34-01 (LK3) (dark grey), and outside annotated cells (light grey: unmapped or unusable reads, ambient reads, empty droplets, filtered or unassigned barcodes). For GEX the numerator counts only reads cellranger assigned to a UMI and gene, so the light-grey part includes unmapped and non-transcriptomic reads. One bar per modality, one panel per run. Run totals from Table 1; per-cell reads as in Figure 3."))}
+# Stacked bars: each run's total split into samples, excluded samples and the rest.
+excl_reads <- per_cell %>% filter(donor %in% params$exclude_donors, !is.na(fine)) %>%
+  group_by(run) %>% summarise(across(all_of(paste0(MODS, "_reads")), sum)) %>%
+  pivot_longer(-run, names_to = "modality", values_to = "reads") %>%
+  mutate(modality = sub("_reads", "", modality), part = "Excluded samples")
+share <- per_sample %>% select(run, part = donor, all_of(paste0(MODS, "_reads"))) %>%
+  pivot_longer(-c(run, part), names_to = "modality", values_to = "reads") %>%
+  mutate(modality = sub("_reads", "", modality)) %>%
+  bind_rows(excl_reads)
+rest <- run_long %>% mutate(modality = as.character(modality)) %>%
+  left_join(share %>% group_by(run, modality) %>% summarise(used = sum(reads), .groups = "drop"), by = c("run", "modality")) %>%
+  transmute(run, modality, part = "Not in annotated cells", reads = reads - used)
+stopifnot(all(rest$reads >= 0))
+share <- bind_rows(share, rest) %>%
+  left_join(run_long %>% transmute(run, modality = as.character(modality), total = reads), by = c("run", "modality")) %>%
+  mutate(frac = reads / total, modality = factor(modality, levels = MODS))
+sample_levels <- unique(per_sample$donor)
+share$part <- factor(share$part, levels = c("Not in annotated cells", "Excluded samples", rev(sample_levels)))
+part_cols <- c(setNames(hue_pal(l = 60)(length(sample_levels)), sample_levels),
+               `Excluded samples` = "grey35", `Not in annotated cells` = "grey85")
+ggplot(share, aes(modality, frac, fill = part)) +
+  geom_col(width = 0.75) +
+  geom_text(aes(label = ifelse(frac >= 0.04 & !part %in% c("Not in annotated cells", "Excluded samples"),
+                               paste0(part, "\n", percent(frac, 1)), "")),
+            position = position_stack(vjust = 0.5), size = 2.3, lineheight = 0.85) +
+  facet_wrap(~ run, nrow = 1) +
+  scale_fill_manual(values = part_cols, breaks = c("Not in annotated cells", "Excluded samples"), name = NULL) +
+  scale_y_continuous(labels = percent, expand = c(0, 0)) +
+  labs(x = NULL, y = "Share of the run's reads") + theme_bw(base_size = 11) + theme(legend.position = "top")
+```
+
+# Example patients
+
+```{r ex-setup}
+# Cells of the two example samples, with the per-cell values on a log scale.
+ex <- cells %>% filter(donor %in% params$example_donors) %>%
+  mutate(donor = factor(paste0(donor, " (", run, ", ", category, ")"),
+                        levels = unique(paste0(donor, " (", run, ", ", category, ")"))[match(params$example_donors, unique(donor))]))
+ex_cols <- check_palette(ex$broad)
+ex$broad <- factor(ex$broad, levels = intersect(rev(celltype_order), unique(ex$broad)))
+ex_n <- ex %>% count(donor)
+```
+
+The two examples are `r params$example_donors[1]` (the AML sample with the most cells) and
+`r params$example_donors[2]` (a normal bone marrow), with
+`r paste(comma(ex_n$n), "cells", collapse = " and ")` respectively.
+
+```{r fig-ex-cells, fig.width=12, fig.height=7, fig.cap = figcap("ex_cells", "GEX reads per cell vary about fivefold within each sample (10th-90th percentile) and are highest in progenitors; ADT reads per cell are lower and vary less.", paste0("Reads per annotated cell (log10 scale) by BoneMarrowMap broad cell type (bespoke palette), one row per example sample (", paste(sprintf("%s: %s cells", ex_n$donor, comma(ex_n$n)), collapse = "; "), "), one column per modality. Boxes = median and interquartile range; whiskers = 1.5 x IQR; outliers hidden. Cells with zero reads in a modality are left out of that panel. Per-cell reads as in Figure 3."))}
+# Per-cell read distributions by cell type, per modality, for the two example samples.
+ex_long <- ex %>% select(donor, broad, all_of(paste0(MODS, "_reads"))) %>%
+  pivot_longer(-c(donor, broad), names_to = "modality", values_to = "reads") %>%
+  mutate(modality = factor(sub("_reads", "", modality), levels = MODS)) %>% filter(reads > 0)
+ggplot(ex_long, aes(reads, broad, fill = broad)) +
+  geom_boxplot(outlier.shape = NA, linewidth = 0.3) +
+  facet_grid(donor ~ modality, scales = "free") +
+  scale_x_log10(labels = label_number(scale_cut = cut_short_scale())) +
+  scale_fill_manual(values = ex_cols, guide = "none") +
+  labs(x = "Reads per cell (log10)", y = NULL) + theme_bw(base_size = 11)
+```
+
+# Session info
+
+```{r session}
+# R and package versions used for this render.
+sessionInfo()
+```

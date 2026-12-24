@@ -1,0 +1,1210 @@
+---
+title: "DSB normalisation across runs LK1-LK6"
+subtitle: "Residual run batch in per-run DSB, candidate harmonisations, and a donor-level limma framework"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  results_nf: "../results_nf"
+  out_dir: "../results/DSB_normalisation"
+  annot_dir: "../annotation"
+  onco_dir: "../results/oncoprint"
+  # Donors dropped before any analysis - same two as 32.joint_umap_LK1-6.Rmd:
+  # HBDN498-TP53 is B-ALL, normal-CD34-01 is CD34-enriched (not whole marrow).
+  exclude_donors: !r c("HBDN498-TP53", "normal-CD34-01")
+  # Populations assumed biologically stable between AML and normal marrow,
+  # used to look for run offsets that cannot be biology.
+  reference_celltypes: !r c("CD4 Memory T", "CD8 Memory T", "Naive T", "NK", "B", "Late Erythroid")
+  # A donor x cell-type summary is only computed from at least this many cells.
+  min_cells: 20
+  rebuild: FALSE
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 7, dev = "png", dpi = 150)
+
+suppressPackageStartupMessages({
+  library(Seurat); library(SeuratObject)
+  library(dplyr); library(tidyr); library(tibble); library(stringr); library(purrr)
+  library(ggplot2); library(scales); library(readxl); library(DT); library(patchwork)
+  library(Matrix)
+})
+
+set.seed(1234)
+theme_set(theme_bw(base_size = 12))
+
+# Output tree. Paths are relative to scripts/ so the report renders the same
+# on the cluster and on the Mac mount.
+OUT_DIR   <- params$out_dir
+CACHE_DIR <- file.path(OUT_DIR, "cache")
+FIG_DIR   <- file.path(OUT_DIR, "figures")
+TAB_DIR   <- file.path(OUT_DIR, "tables")
+for (d in c(OUT_DIR, CACHE_DIR, FIG_DIR, TAB_DIR)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+# The project's bespoke cell-type palette, with Stromal added in grey as the
+# project convention requires (it is not in the saved palette but does occur).
+PALETTE_PATH <- file.path(params$annot_dir, "celltype_color_palette.rds")
+celltype_palette <- if (file.exists(PALETTE_PATH)) readRDS(PALETTE_PATH) else list()
+celltype_cols  <- c(celltype_palette$celltype_cols, "Stromal" = "grey25")
+# Report-specific override: B is blue in the shared palette and sits next to
+# the three T-cell blues in every figure here, so it is drawn green instead.
+celltype_cols["B"] <- "#33A02C"
+celltype_order <- unique(c(celltype_palette$celltype_order, "Stromal"))
+
+# Fixed run colours so every figure reads the same way.
+run_cols <- setNames(RColorBrewer::brewer.pal(6, "Dark2"), paste0("LK", 1:6))
+cat_cols <- c(Cancer = "#E31A1C", Normal = "#2171B5", `Cell line` = "grey30")
+method_cols <- c(A_naive_no_run = "grey80", A_none = "grey45", B_anchor = "#1B9E77", C_removeBatchEffect = "#7570B3",
+                 D_harmony = "#E7298A", E_CLR = "#E6AB02", F_CLR_harmony = "#A6761D", G_ADTnorm = "#D95F02")
+```
+
+# Aim
+
+DSB normalisation of the CITE-seq ADT counts is run separately for each of the six
+runs, so each run's DSB scale is set by its own empty-droplet background, isotype
+controls, antibody lot and staining. This report asks:
+
+- Is there a residual run effect in the per-run DSB values, i.e. do biologically
+  stable populations (T, NK, B, late erythroid cells) show systematic per-protein
+  offsets between runs?
+- If so, which harmonisation removes it without destroying real AML-vs-normal
+  differences: none (run as covariate), anchoring on reference populations, or
+  ComBat on donor-level summaries?
+- What is the right test for "protein X is up in AML" - a donor x cell-type
+  summary modelled with limma (`~ run + category`) rather than cell-level tests.
+
+# Conclusions
+
+*To be filled in once the analysis is complete.*
+
+# Data
+
+## Runs and objects
+
+```{r manifest}
+# The six runs and their final pipeline objects (step 11_final). Run is not
+# stored in the objects' metadata, so it is taken from the folder name here.
+manifest <- tribble(
+  ~run,  ~run_folder,                     ~sample_dir, ~file,
+  "LK1", "260522_VH01624_461_222JLJVNX", "LK1-GEX",   "LK1_final.rds",
+  "LK2", "260528_VH01624_464_222K7VKNX", "LK2-GEX",   "LK2_final.rds",
+  "LK3", "260717_VH01624_477_222KG22NX", "LK3-GEX",   "LK3_final.rds",
+  "LK4", "260820_VH01624_484_222KYVGNX", "LK4-GEX",   "LK4_final.rds",
+  "LK5", "260825_VH01624_486_222LJKFNX", "LK5-GEX",   "LK5_final.rds",
+  "LK6", "260903_VH01624_488_222LJHVNX", "LK6-GEX",   "LK6_final.rds"
+) %>%
+  mutate(path = file.path(params$results_nf, run_folder, "rds", "11_final", sample_dir, "rds", file))
+
+stopifnot(all(file.exists(manifest$path)))
+knitr::kable(manifest %>% select(run, run_folder, file), caption = "Source objects")
+```
+
+```{r slim-objects}
+# Each final object is ~2-4 GB in memory with RNA scale.data; only the DSB
+# matrix, the raw ADT counts and a few metadata columns are needed here. Each
+# run is reduced to those, cached, and the full object dropped straight away
+# so all six never have to coexist in memory.
+KEEP_MD <- c("sample_name", "vireo_donor", "hto_class",
+             "predicted_CellType_Broad", "predicted_CellType", "predicted_CellType_prob",
+             "mapping_error_score", "nCount_ADT_raw", "nCount_RNA",
+             "copykat_call", "numbat_call")
+
+slim_path <- function(run) file.path(CACHE_DIR, paste0("slim_", run, ".rds"))
+
+for (i in seq_len(nrow(manifest))) {
+  r  <- manifest$run[i]
+  sp <- slim_path(r)
+  if (file.exists(sp) && !params$rebuild) next
+  o   <- readRDS(manifest$path[i])
+  dsb <- LayerData(o, assay = "CITE_DSB", layer = "data")
+  adt <- LayerData(o, assay = "ADT_raw", layer = "counts")
+  md  <- o@meta.data[, intersect(KEEP_MD, colnames(o@meta.data)), drop = FALSE]
+  md$run  <- r
+  md$cell <- paste0(r, "_", rownames(md))
+  colnames(dsb) <- colnames(adt) <- md$cell
+  saveRDS(list(dsb = as.matrix(dsb), adt = adt, md = md), sp)
+  rm(o, dsb, adt, md); gc(verbose = FALSE)
+}
+
+slim <- lapply(manifest$run, function(r) readRDS(slim_path(r)))
+names(slim) <- manifest$run
+
+# All runs must carry the same antibody panel in the same order for the
+# matrices to be joined; stop loudly if a run differs rather than reorder.
+panel <- rownames(slim[[1]]$dsb)
+stopifnot(all(vapply(slim, function(s) identical(rownames(s$dsb), panel), logical(1))))
+```
+
+## Donor annotation
+
+```{r annotation}
+# Donor category (Cancer / Normal / Cell line) comes from the latest oncoprint
+# table, where the three healthy donors that were once listed as Cancer
+# (HBDN557, HBDN619, HBDN601) are already resolved. Donor_ID matches
+# sample_name exactly.
+onco_files <- sort(list.files(params$onco_dir, pattern = "^AML_cohort_oncoprint_table_.*\\.xlsx$", full.names = TRUE))
+ONCO_PATH  <- tail(onco_files, 1)
+donor_meta <- as.data.frame(read_excel(ONCO_PATH, sheet = 1)) %>%
+  transmute(run_onco = Run, donor = Donor_ID, category = Sample_category,
+            disease_state = Disease_state, BM_Blast_pct)
+
+# Cell-level metadata across all six runs, joined to donor category, with the
+# excluded donors and cells lacking a broad annotation removed.
+md_all <- bind_rows(lapply(slim, `[[`, "md")) %>%
+  left_join(donor_meta, by = c("sample_name" = "donor")) %>%
+  filter(!sample_name %in% params$exclude_donors,
+         !is.na(predicted_CellType_Broad)) %>%
+  mutate(donor    = sample_name,
+         run      = factor(run, levels = manifest$run),
+         category = factor(category, levels = c("Cancer", "Normal", "Cell line")),
+         celltype = factor(predicted_CellType_Broad,
+                           levels = intersect(celltype_order, unique(predicted_CellType_Broad))))
+
+# Any donor without a category is a join failure, not a real "unknown".
+stopifnot(!any(is.na(md_all$category)))
+
+# The joined DSB matrix (proteins x cells) restricted to the kept cells.
+dsb_all <- do.call(cbind, lapply(slim, `[[`, "dsb"))[, md_all$cell]
+adt_all <- do.call(cbind, lapply(slim, `[[`, "adt"))[, md_all$cell]
+rm(slim); gc(verbose = FALSE)
+```
+
+## Inventory: donors, runs and categories
+
+```{r inventory-table}
+# Which donors are in which run, and how many cells each contributes. This is
+# the design: normals sit in LK2-LK5 only, so LK1 and LK6 carry no
+# within-run AML-vs-normal contrast and rely on the run covariate.
+inventory <- md_all %>%
+  count(run, donor, category, disease_state, name = "n_cells") %>%
+  arrange(run, category, donor)
+write.csv(inventory, file.path(TAB_DIR, "inventory_run_donor.csv"), row.names = FALSE)
+DT::datatable(inventory, rownames = FALSE, options = list(pageLength = 25))
+```
+
+```{r inventory-crosstab}
+# Run x category donor counts - the confounding structure in one table.
+knitr::kable(inventory %>% count(run, category, name = "n_donors") %>%
+               pivot_wider(names_from = category, values_from = n_donors, values_fill = 0),
+             caption = "Number of donors per run and category")
+```
+
+```{r reference-counts, fig.height=5}
+# Cells per donor in each reference population. A donor x cell-type summary
+# is only trusted from min_cells cells, so this shows where the reference
+# populations are actually available.
+ref_counts <- md_all %>%
+  filter(celltype %in% params$reference_celltypes) %>%
+  count(run, donor, category, celltype, name = "n_cells")
+write.csv(ref_counts, file.path(TAB_DIR, "reference_population_counts.csv"), row.names = FALSE)
+
+ggplot(ref_counts, aes(x = donor, y = n_cells, fill = celltype)) +
+  geom_col() +
+  geom_hline(yintercept = params$min_cells, linetype = 2) +
+  facet_grid(. ~ run, scales = "free_x", space = "free_x") +
+  scale_fill_manual(values = celltype_cols) +
+  scale_y_log10() +
+  labs(x = NULL, y = "cells (log10)", fill = NULL,
+       title = "Reference-population cell numbers per donor",
+       subtitle = sprintf("dashed line = min_cells (%d)", params$min_cells)) +
+  theme(axis.text.x = element_text(angle = 60, hjust = 1))
+```
+
+```{r reference-crosstab}
+# Same information as a table: donor x reference cell type, cells per donor.
+knitr::kable(ref_counts %>%
+               select(run, donor, category, celltype, n_cells) %>%
+               pivot_wider(names_from = celltype, values_from = n_cells, values_fill = 0),
+             caption = "Cells per donor in each reference population")
+```
+
+# Residual run effect in uncorrected DSB
+
+The per-run DSB values are summarised to one number per donor, cell type and
+protein (the median across that donor's cells of that type). In populations that
+should not differ between AML and normal marrow, any systematic difference between
+runs in these medians is technical: background, antibody lot, staining or depth.
+
+## Donor x cell-type summaries
+
+```{r donor-summaries}
+# Median DSB per donor x broad cell type x protein, from at least min_cells
+# cells. This long table is the unit of analysis for everything downstream;
+# the cell line is dropped here so it never enters a model.
+SUMM_PATH <- file.path(CACHE_DIR, "donor_celltype_medians.rds")
+if (!file.exists(SUMM_PATH) || params$rebuild) {
+  grp <- md_all %>%
+    filter(category != "Cell line") %>%
+    mutate(key = paste(donor, celltype, sep = "||")) %>%
+    group_by(key, run, donor, category, celltype) %>%
+    summarise(n_cells = n(), cells = list(cell), .groups = "drop") %>%
+    filter(n_cells >= params$min_cells)
+
+  # One column of medians per donor x cell type, proteins as rows.
+  med_mat <- vapply(grp$cells, function(cs) matrixStats::rowMedians(dsb_all[, cs, drop = FALSE]),
+                    numeric(nrow(dsb_all)))
+  dimnames(med_mat) <- list(rownames(dsb_all), grp$key)
+
+  summ <- list(groups = grp %>% select(-cells), medians = med_mat)
+  saveRDS(summ, SUMM_PATH)
+} else {
+  summ <- readRDS(SUMM_PATH)
+}
+groups  <- summ$groups
+med_mat <- summ$medians
+
+# Isotype controls are named by host species; the other Ig-named tags
+# (IgG-Fc, IgM, IgD, IgE, light chains) are real B-cell surface markers.
+isotypes <- grep("^(Mouse|Rat|Armenian-Hamster)-Ig", rownames(med_mat), value = TRUE)
+proteins <- setdiff(rownames(med_mat), isotypes)
+cat(sprintf("%d donor x cell-type summaries (>= %d cells), %d proteins + %d isotype controls\n",
+            ncol(med_mat), params$min_cells, length(proteins), length(isotypes)))
+```
+
+## Per-protein run effect in reference populations
+
+```{r run-effect-model}
+# For each reference cell type and protein, a donor-level linear model
+# median ~ category + run. Category goes in first so the run term is tested
+# after AML/normal is accounted for. Reported per protein: the run F-test
+# p-value (FDR within cell type), the share of variance explained by run,
+# and the spread of run means in DSB units.
+run_effect_one <- function(d) {
+  # Need at least three runs and a residual df to test anything.
+  if (n_distinct(d$run) < 3 || nrow(d) - n_distinct(d$run) - n_distinct(d$category) < 2) return(NULL)
+  fit <- lm(dsb ~ category + run, data = d)
+  a   <- anova(fit)
+  ss  <- setNames(a[["Sum Sq"]], rownames(a))
+  run_means <- d %>% group_by(run) %>% summarise(m = mean(dsb), .groups = "drop")
+  tibble(n_donors = nrow(d), n_runs = n_distinct(d$run),
+         p_run = a["run", "Pr(>F)"],
+         var_frac_run = ss["run"] / sum(ss),
+         var_frac_category = ss["category"] / sum(ss),
+         run_range = diff(range(run_means$m)),
+         resid_sd = sigma(fit),
+         grand_mean = mean(d$dsb))
+}
+
+# Long form of any proteins x (donor x cell type) matrix, joined to the
+# group table - used for the uncorrected medians here and for each
+# harmonised version later.
+to_long <- function(M) {
+  as.data.frame(M) %>%
+    rownames_to_column("protein") %>%
+    pivot_longer(-protein, names_to = "key", values_to = "dsb") %>%
+    left_join(groups, by = "key")
+}
+
+# The full run-effect table for one summary matrix: every protein in every
+# reference population, FDR within cell type.
+run_effect_table <- function(M) {
+  to_long(M) %>%
+    filter(celltype %in% params$reference_celltypes) %>%
+    mutate(is_isotype = protein %in% isotypes) %>%
+    group_by(celltype, protein, is_isotype) %>%
+    group_modify(~ run_effect_one(.x) %||% tibble()) %>%
+    ungroup() %>%
+    group_by(celltype) %>%
+    mutate(fdr_run = p.adjust(p_run, method = "BH")) %>%
+    ungroup() %>%
+    arrange(celltype, fdr_run)
+}
+
+run_effect <- run_effect_table(med_mat)
+med_long   <- to_long(med_mat)
+write.csv(run_effect, file.path(TAB_DIR, "run_effect_per_protein.csv"), row.names = FALSE)
+```
+
+```{r run-effect-summary}
+# How many proteins carry a detectable run effect in each reference
+# population, and how large it is relative to donor-to-donor scatter.
+run_summary <- run_effect %>%
+  group_by(celltype, is_isotype) %>%
+  summarise(n_donors = max(n_donors), n_tested = n(),
+            n_fdr05 = sum(fdr_run < 0.05),
+            median_var_frac_run = median(var_frac_run),
+            median_run_range = median(run_range),
+            median_resid_sd = median(resid_sd), .groups = "drop") %>%
+  mutate(set = ifelse(is_isotype, "isotype controls", "proteins")) %>%
+  select(-is_isotype)
+write.csv(run_summary, file.path(TAB_DIR, "run_effect_summary.csv"), row.names = FALSE)
+knitr::kable(run_summary, digits = 2,
+             caption = "Run effect per reference population (donor-level lm, median ~ category + run)")
+```
+
+```{r run-effect-varfrac, fig.height=5}
+# Distribution of the run variance fraction per protein, by reference
+# population. Isotype controls are shown as a separate group.
+ggplot(run_effect, aes(x = celltype, y = var_frac_run, fill = ifelse(is_isotype, "isotype", "protein"))) +
+  geom_boxplot(outlier.size = 0.6, position = position_dodge(width = 0.8)) +
+  scale_fill_manual(values = c(protein = "grey60", isotype = "orange"), name = NULL) +
+  labs(x = NULL, y = "fraction of variance explained by run",
+       title = "Share of donor-level variance attributable to run, per protein",
+       subtitle = "median DSB per donor, after accounting for AML/normal") +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+```
+
+```{r run-effect-ranked}
+# Proteins ranked by their run effect averaged across the reference
+# populations - the list that decides which harmonisation is worth doing.
+ranked <- run_effect %>%
+  filter(!is_isotype) %>%
+  group_by(protein) %>%
+  summarise(n_celltypes = n(),
+            mean_var_frac_run = mean(var_frac_run),
+            n_fdr05 = sum(fdr_run < 0.05),
+            mean_run_range = mean(run_range),
+            grand_mean = mean(grand_mean), .groups = "drop") %>%
+  arrange(desc(mean_var_frac_run))
+write.csv(ranked, file.path(TAB_DIR, "run_effect_ranked_proteins.csv"), row.names = FALSE)
+DT::datatable(ranked %>% mutate(across(where(is.numeric), ~ round(.x, 3))),
+              rownames = FALSE, options = list(pageLength = 20),
+              caption = "Proteins ranked by mean run variance fraction across reference populations")
+```
+
+## The worst-affected proteins
+
+```{r worst-offenders, fig.height=9}
+# Donor medians by run for the 12 proteins with the largest run effect.
+# Colour is the reference cell type, shape is AML vs normal: a run offset
+# shows as all colours shifting together between runs, a biological
+# difference as the shapes separating within a run.
+top_prot <- head(ranked$protein, 12)
+ggplot(med_long %>% filter(protein %in% top_prot, celltype %in% params$reference_celltypes) %>%
+         mutate(protein = factor(protein, levels = top_prot)),
+       aes(x = run, y = dsb, colour = celltype, shape = category)) +
+  geom_jitter(width = 0.2, size = 1.8, alpha = 0.8) +
+  facet_wrap(~ protein, scales = "free_y", ncol = 4) +
+  scale_colour_manual(values = celltype_cols) +
+  scale_shape_manual(values = c(Cancer = 16, Normal = 17)) +
+  labs(x = NULL, y = "median DSB per donor",
+       title = "Twelve proteins with the strongest run effect in reference populations")
+```
+
+```{r isotype-by-run, fig.height=6}
+# Isotype controls after DSB should sit near zero in every run. Their donor
+# medians by run show how much purely technical offset survives per-run DSB.
+ggplot(med_long %>% filter(protein %in% isotypes, celltype %in% params$reference_celltypes),
+       aes(x = run, y = dsb, colour = celltype, shape = category)) +
+  geom_hline(yintercept = 0, linetype = 2, colour = "grey50") +
+  geom_jitter(width = 0.2, size = 1.6, alpha = 0.8) +
+  facet_wrap(~ protein, scales = "free_y", ncol = 3) +
+  scale_colour_manual(values = celltype_cols) +
+  scale_shape_manual(values = c(Cancer = 16, Normal = 17)) +
+  labs(x = NULL, y = "median DSB per donor", title = "Isotype controls by run")
+```
+
+## Heatmap of donor medians in T cells
+
+```{r heatmap-T, fig.height=14, fig.width=9}
+# All proteins x donors for CD8 Memory T cells, donors ordered by run and
+# each protein centred on its own mean so run-wise stripes are visible
+# regardless of the protein's absolute level.
+ct <- "CD8 Memory T"
+g  <- groups %>% filter(celltype == ct) %>% arrange(run, category, donor)
+m  <- med_mat[proteins, g$key, drop = FALSE]
+m  <- m - rowMeans(m)
+colnames(m) <- g$donor
+ann_col <- data.frame(run = g$run, category = g$category, row.names = g$donor)
+pheatmap::pheatmap(m, cluster_cols = FALSE, cluster_rows = TRUE,
+                   annotation_col = ann_col,
+                   annotation_colors = list(run = run_cols, category = cat_cols[c("Cancer", "Normal")]),
+                   color = colorRampPalette(c("#2166AC", "white", "#B2182B"))(51),
+                   breaks = seq(-3, 3, length.out = 52),
+                   fontsize_row = 5, fontsize_col = 8,
+                   main = sprintf("%s: donor median DSB, centred per protein", ct))
+```
+
+## Run mixing in protein space
+
+```{r protein-pca, fig.height=8}
+# PCA of single reference cells on the non-isotype DSB values (scaled per
+# protein), coloured by run. Each cell type is plotted alone so the question
+# is "do runs overlap within the same population", not "do populations
+# separate". Cells are subsampled per run x cell type to keep runs balanced.
+ref_cells <- md_all %>%
+  filter(celltype %in% params$reference_celltypes, category != "Cell line") %>%
+  group_by(run, celltype) %>%
+  slice_sample(n = 500) %>%
+  ungroup()
+
+pca_in <- t(dsb_all[proteins, ref_cells$cell])
+pca_in <- scale(pca_in)
+pca_in[!is.finite(pca_in)] <- 0
+pc <- prcomp(pca_in, rank. = 10)
+pc_df <- bind_cols(ref_cells, as.data.frame(pc$x[, 1:2]))
+
+ggplot(pc_df %>% slice_sample(prop = 1), aes(PC1, PC2, colour = run)) +
+  geom_point(size = 0.4, alpha = 0.6) +
+  facet_wrap(~ celltype, ncol = 3) +
+  scale_colour_manual(values = run_cols) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+  labs(title = "Protein PCA of reference cells, coloured by run")
+```
+
+```{r run-silhouette}
+# Silhouette width of run labels within each reference cell type, on the
+# first ten PCs. Values near 0 mean runs overlap (no batch); positive values
+# mean cells sit closer to their own run than to other runs.
+sil_by_run <- pc_df %>%
+  group_by(celltype) %>%
+  group_modify(function(d, k) {
+    if (n_distinct(d$run) < 2) return(tibble(silhouette_run = NA_real_, n_cells = nrow(d)))
+    s <- cluster::silhouette(as.integer(factor(d$run)), dist(pc$x[match(d$cell, ref_cells$cell), 1:10]))
+    tibble(silhouette_run = mean(s[, "sil_width"]), n_cells = nrow(d))
+  }) %>% ungroup()
+write.csv(sil_by_run, file.path(TAB_DIR, "silhouette_by_run_uncorrected.csv"), row.names = FALSE)
+knitr::kable(sil_by_run, digits = 3, caption = "Mean silhouette width by run within reference populations (uncorrected DSB)")
+```
+
+# What kind of run effect is it?
+
+Before choosing a correction it matters whether runs differ by a location shift
+(negative and positive populations move together), by dynamic range (the gap
+between negative and positive changes), or only in the negative population
+(residual background). The cell-level distributions answer that directly.
+
+## Per-run distributions of positive and negative proteins in reference populations
+
+```{r marker-sets}
+# Proteins that every cell of a reference population should carry
+# ("positive") and proteins none of them should ("negative"). A run effect
+# that moves both is a location shift; one that moves only the positives
+# is a gain/staining difference; one that moves only the negatives is
+# background.
+marker_sets <- tribble(
+  ~celltype,        ~protein,  ~expected,
+  "CD8 Memory T",   "CD3",     "positive",
+  "CD8 Memory T",   "CD8",     "positive",
+  "CD8 Memory T",   "CD5",     "positive",
+  "CD8 Memory T",   "CD7",     "positive",
+  "CD8 Memory T",   "CD4",     "negative",
+  "CD8 Memory T",   "CD19",    "negative",
+  "CD8 Memory T",   "CD14",    "negative",
+  "CD8 Memory T",   "CD33",    "negative",
+  "CD4 Memory T",   "CD3",     "positive",
+  "CD4 Memory T",   "CD4",     "positive",
+  "CD4 Memory T",   "CD8",     "negative",
+  "CD4 Memory T",   "CD19",    "negative",
+  "Naive T",        "CD3",     "positive",
+  "Naive T",        "CD45RA",  "positive",
+  "Naive T",        "CCR7",    "positive",
+  "Naive T",        "CD45RO",  "negative",
+  "Naive T",        "CD14",    "negative",
+  "B",              "CD19",    "positive",
+  "B",              "CD20",    "positive",
+  "B",              "HLA-DR",  "positive",
+  "B",              "IgM",     "positive",
+  "B",              "CD3",     "negative",
+  "B",              "CD14",    "negative",
+  "NK",             "CD16",    "positive",
+  "NK",             "NCAM",    "positive",
+  "NK",             "CD7",     "positive",
+  "NK",             "NKG2D",   "positive",
+  "NK",             "CD3",     "negative",
+  "NK",             "CD19",    "negative",
+  "Late Erythroid", "CD235ab", "positive",
+  "Late Erythroid", "CD45",    "negative",
+  "Late Erythroid", "CD3",     "negative"
+)
+stopifnot(all(marker_sets$protein %in% rownames(dsb_all)))
+
+# Cell-level DSB for those protein x cell type pairs, all reference cells.
+dens_df <- map_dfr(seq_len(nrow(marker_sets)), function(i) {
+  cs <- md_all %>% filter(celltype == marker_sets$celltype[i], category != "Cell line")
+  tibble(celltype = marker_sets$celltype[i], protein = marker_sets$protein[i],
+         expected = marker_sets$expected[i], run = cs$run, dsb = dsb_all[marker_sets$protein[i], cs$cell])
+})
+```
+
+```{r density-by-run, fig.height=7, results="asis"}
+# One figure per reference population: density of DSB per run, one panel
+# per protein, positives on the top row and negatives below.
+for (ct in unique(marker_sets$celltype)) {
+  d <- dens_df %>% filter(celltype == ct) %>%
+    mutate(panel = paste0(protein, " (", expected, ")"),
+           panel = factor(panel, levels = unique(panel[order(expected == "negative")])))
+  p <- ggplot(d, aes(x = dsb, colour = run)) +
+    geom_density(linewidth = 0.7) +
+    geom_vline(xintercept = 0, linetype = 3, colour = "grey50") +
+    facet_wrap(~ panel, scales = "free", ncol = 4) +
+    scale_colour_manual(values = run_cols) +
+    labs(x = "DSB", y = "density", title = sprintf("%s: per-run DSB distributions", ct))
+  cat("\n\n### ", ct, "\n\n")
+  print(p)
+}
+```
+
+## Negative and positive landmarks per run
+
+```{r landmarks}
+# For every protein and run, the negative landmark is the 5th percentile
+# and the positive landmark the 95th percentile of DSB over the balanced
+# reference-cell subsample (ref_cells: 500 cells per run x reference type,
+# so every run is represented by the same mix of populations). The span
+# (positive - negative) is the dynamic range. Between-run SD of the
+# negative landmark vs of the span says which kind of effect dominates.
+landmarks <- map_dfr(levels(md_all$run), function(r) {
+  cs <- ref_cells$cell[ref_cells$run == r]
+  M  <- dsb_all[, cs, drop = FALSE]
+  tibble(run = r, protein = rownames(M),
+         neg = matrixStats::rowQuantiles(M, probs = 0.05),
+         pos = matrixStats::rowQuantiles(M, probs = 0.95))
+}) %>% mutate(span = pos - neg)
+write.csv(landmarks, file.path(TAB_DIR, "landmarks_neg_pos_by_run.csv"), row.names = FALSE)
+
+# A protein counts as expressed in the reference cells if its mean span
+# across runs is at least SPAN_MIN DSB units; below that there is no
+# positive population to measure a gain on.
+SPAN_MIN <- 2
+landmark_sd <- landmarks %>%
+  filter(!protein %in% isotypes) %>%
+  group_by(protein) %>%
+  summarise(mean_span = mean(span), sd_neg = sd(neg), sd_span = sd(span),
+            neg_range = diff(range(neg)), span_range = diff(range(span)), .groups = "drop") %>%
+  mutate(expressed = mean_span >= SPAN_MIN,
+         kind = case_when(!expressed ~ "not expressed in reference cells",
+                          sd_span > 1.5 * sd_neg ~ "dynamic range dominates",
+                          sd_neg > 1.5 * sd_span ~ "location dominates",
+                          TRUE ~ "both"))
+write.csv(landmark_sd, file.path(TAB_DIR, "landmark_variation_by_protein.csv"), row.names = FALSE)
+knitr::kable(landmark_sd %>% count(kind), caption = "Proteins by the kind of between-run variation in their landmarks")
+```
+
+```{r landmark-scatter, fig.height=6}
+# Between-run SD of the negative landmark against that of the span. On the
+# diagonal both move equally; below it the dynamic range is what changes.
+ggplot(landmark_sd, aes(x = sd_neg, y = sd_span, colour = kind)) +
+  geom_abline(slope = 1, intercept = 0, linetype = 2, colour = "grey60") +
+  geom_point(alpha = 0.8) +
+  ggrepel::geom_text_repel(data = landmark_sd %>% filter(expressed) %>% slice_max(sd_span, n = 20),
+                           aes(label = protein), size = 3, max.overlaps = 30, show.legend = FALSE) +
+  scale_colour_brewer(palette = "Set1") +
+  labs(x = "SD of negative landmark across runs (DSB)", y = "SD of span (positive - negative) across runs (DSB)",
+       title = "Location shift vs dynamic-range change, per protein")
+```
+
+```{r landmark-markers, fig.height=6}
+# Landmarks by run for the marker proteins: each segment runs from the
+# negative to the positive landmark.
+lm_show <- landmarks %>% filter(protein %in% unique(marker_sets$protein)) %>%
+  mutate(protein = factor(protein, levels = unique(marker_sets$protein)))
+ggplot(lm_show, aes(y = run, colour = run)) +
+  geom_segment(aes(x = neg, xend = pos, yend = run), linewidth = 1.5) +
+  geom_point(aes(x = neg), shape = 21, fill = "white", size = 2) +
+  geom_point(aes(x = pos), size = 2) +
+  geom_vline(xintercept = 0, linetype = 3, colour = "grey50") +
+  facet_wrap(~ protein, scales = "free_x", ncol = 5) +
+  scale_colour_manual(values = run_cols, guide = "none") +
+  labs(x = "DSB (5th to 95th percentile over reference cells)", y = NULL,
+       title = "Negative (open) and positive (filled) landmarks per run")
+```
+
+## Normal donors across runs
+
+```{r normal-vs-normal}
+# The normal donors sit in four different runs (normal-01 LK2, normal-02
+# LK3, HBDN619 LK4, HBDN601 LK5; HBDN557 has too few lymphoid cells to
+# contribute). For each protein x cell type, each normal's median minus
+# the mean of the normals gives that donor's offset; an offset that is the
+# same sign and size across unrelated cell types is technical, not biology.
+normal_ct <- groups %>% filter(category == "Normal") %>% count(celltype) %>% filter(n >= 3) %>% pull(celltype)
+normal_delta <- to_long(med_mat) %>%
+  filter(category == "Normal", celltype %in% normal_ct, !protein %in% isotypes) %>%
+  group_by(protein, celltype) %>%
+  mutate(delta = dsb - mean(dsb)) %>%
+  ungroup()
+write.csv(normal_delta, file.path(TAB_DIR, "normal_donor_offsets.csv"), row.names = FALSE)
+
+# Per donor and protein: mean offset across cell types and how consistent
+# its sign is. Proteins with a large, consistent offset are listed.
+normal_consistency <- normal_delta %>%
+  group_by(donor, run, protein) %>%
+  summarise(n_ct = n(), mean_delta = mean(delta), sd_delta = sd(delta),
+            sign_consistency = max(mean(delta > 0), mean(delta < 0)), .groups = "drop")
+write.csv(normal_consistency, file.path(TAB_DIR, "normal_donor_offset_consistency.csv"), row.names = FALSE)
+knitr::kable(normal_consistency %>% filter(n_ct >= 5, sign_consistency == 1) %>%
+               group_by(donor) %>% slice_max(abs(mean_delta), n = 8) %>%
+               select(donor, run, protein, n_ct, mean_delta, sd_delta) %>% ungroup(),
+             digits = 2, caption = "Per normal donor: proteins offset in the same direction in every cell type (largest eight)")
+```
+
+```{r normal-heatmap, fig.height=16, fig.width=11}
+# Protein x (donor, cell type) heatmap of the normal-donor offsets, columns
+# grouped by donor. Vertical stripes spanning all of a donor's cell types
+# are run offsets.
+nd_wide <- normal_delta %>% mutate(col = paste(donor, celltype, sep = " | ")) %>%
+  select(protein, col, delta) %>% pivot_wider(names_from = col, values_from = delta) %>%
+  column_to_rownames("protein") %>% as.matrix()
+col_meta <- normal_delta %>% distinct(donor, run, celltype) %>% mutate(col = paste(donor, celltype, sep = " | ")) %>%
+  arrange(run, donor, celltype)
+nd_wide <- nd_wide[, col_meta$col]
+# pheatmap requires the annotation levels and the colour names to match
+# exactly, so the factor is reduced to the cell types actually present.
+ann <- data.frame(run = as.character(col_meta$run), celltype = as.character(col_meta$celltype), row.names = col_meta$col)
+pheatmap::pheatmap(nd_wide, cluster_cols = FALSE, cluster_rows = TRUE,
+                   annotation_col = ann,
+                   annotation_colors = list(run = run_cols[unique(ann$run)], celltype = celltype_cols[as.character(normal_ct)]),
+                   color = colorRampPalette(c("#2166AC", "white", "#B2182B"))(51),
+                   breaks = seq(-2, 2, length.out = 52), gaps_col = cumsum(rle(col_meta$donor)$lengths),
+                   fontsize_row = 4, fontsize_col = 6, show_colnames = FALSE,
+                   main = "Normal donors: median DSB minus across-normal mean, per protein and cell type")
+```
+
+```{r normal-pair, fig.height=6}
+# The specific pair asked for: normal-01 (LK2) minus normal-02 (LK3),
+# per protein, mean across shared cell types against SD across them.
+# Top-right = large and consistent = technical offset between LK2 and LK3.
+pair <- to_long(med_mat) %>%
+  filter(donor %in% c("normal-01", "normal-02"), celltype %in% normal_ct, !protein %in% isotypes) %>%
+  select(protein, celltype, donor, dsb) %>%
+  pivot_wider(names_from = donor, values_from = dsb) %>%
+  filter(!is.na(`normal-01`), !is.na(`normal-02`)) %>%
+  mutate(diff = `normal-01` - `normal-02`) %>%
+  group_by(protein) %>% summarise(n_ct = n(), mean_diff = mean(diff), sd_diff = sd(diff), .groups = "drop")
+write.csv(pair, file.path(TAB_DIR, "normal01_minus_normal02_by_protein.csv"), row.names = FALSE)
+ggplot(pair, aes(x = mean_diff, y = sd_diff)) +
+  geom_vline(xintercept = 0, linetype = 3) +
+  geom_point(alpha = 0.7) +
+  ggrepel::geom_text_repel(data = pair %>% slice_max(abs(mean_diff), n = 25), aes(label = protein), size = 3, max.overlaps = 40) +
+  labs(x = "normal-01 (LK2) minus normal-02 (LK3): mean over cell types (DSB)",
+       y = "SD over cell types (DSB)",
+       title = sprintf("Protein offsets between two normal donors in different runs (%d shared cell types)", length(normal_ct)))
+```
+
+# Candidate harmonisations
+
+Three ways of removing the run effect are compared against the uncorrected
+values, all judged with the same metrics as above and re-summarised to donor x
+cell type:
+
+- **A. None** - uncorrected DSB; `run` enters the statistical model as a covariate.
+- **B. Reference-anchored rescale** - per run and protein, a straight line is fitted
+  through the reference populations' mean levels in that run against their
+  across-run mean, and its inverse applied to every cell of the run. This
+  corrects both the baseline shift and the run-specific gain, using only
+  populations assumed to be biologically the same in every run.
+- **C. removeBatchEffect** - `limma::removeBatchEffect` on the donor x cell-type
+  medians, run as batch, category and cell type protected. This is an additive
+  per-run, per-protein shift; it cannot correct a gain.
+- **D. Harmony** - on the protein PCA of single cells, for embeddings only.
+- **E. CLR** of the raw ADT counts, and **F. CLR + Harmony** - the conventional comparators.
+- **G. ADTnorm** on the raw ADT counts - a parallel pipeline to DSB that aligns each antibody's negative/positive peaks across donors.
+
+## B: reference-anchored linear rescale
+
+```{r anchor-fit}
+# For every run x protein: y = mean DSB of each reference cell type in that
+# run (averaged over its donors), x = the same cell type averaged over all
+# runs. A line y = a + b*x through the reference types gives the run's
+# offset a and gain b for that protein; corrected = (DSB - a) / b.
+# If the reference types do not span at least SCALE_MIN_RANGE DSB units for
+# a protein (it is expressed by none of them), the gain is not identifiable
+# and only the offset is corrected (b = 1). Gains are clipped to
+# [GAIN_MIN, GAIN_MAX] so a single noisy protein cannot explode.
+SCALE_MIN_RANGE <- 1.0
+GAIN_MIN <- 0.2; GAIN_MAX <- 5
+
+ref_g <- groups %>% filter(celltype %in% params$reference_celltypes)
+ref_mean <- vapply(split(ref_g$key, paste(ref_g$run, ref_g$celltype, sep = "||")),
+                   function(k) rowMeans(med_mat[, k, drop = FALSE]), numeric(nrow(med_mat)))
+rc <- str_split_fixed(colnames(ref_mean), fixed("||"), 2)
+ref_run <- rc[, 1]; ref_ct <- rc[, 2]
+target <- vapply(split(seq_len(ncol(ref_mean)), ref_ct),
+                 function(idx) rowMeans(ref_mean[, idx, drop = FALSE]), numeric(nrow(med_mat)))
+
+anchor <- map_dfr(levels(groups$run), function(r) {
+  cols <- which(ref_run == r)
+  map_dfr(rownames(med_mat), function(p) {
+    x <- target[p, ref_ct[cols]]; y <- ref_mean[p, cols]
+    if (diff(range(x)) >= SCALE_MIN_RANGE) {
+      cf <- coef(lm(y ~ x))
+      b  <- min(max(cf[2], GAIN_MIN), GAIN_MAX)
+      # Re-derive the offset with the clipped gain so the line still passes
+      # through the centroid of the reference points.
+      a  <- mean(y) - b * mean(x)
+      tibble(run = r, protein = p, a = a, b = b, mode = "offset+gain", ref_range = diff(range(x)))
+    } else {
+      tibble(run = r, protein = p, a = mean(y) - mean(x), b = 1, mode = "offset only", ref_range = diff(range(x)))
+    }
+  })
+})
+write.csv(anchor, file.path(TAB_DIR, "anchor_coefficients_run_protein.csv"), row.names = FALSE)
+
+# Apply the per-run line to any proteins x cells (or x summaries) matrix.
+anchor_correct <- function(M, run_of_col) {
+  out <- M
+  for (r in unique(run_of_col)) {
+    cf <- anchor %>% filter(run == r) %>% arrange(match(protein, rownames(M)))
+    j  <- which(run_of_col == r)
+    out[, j] <- (M[, j, drop = FALSE] - cf$a) / cf$b
+  }
+  out
+}
+med_B <- anchor_correct(med_mat, groups$run)
+
+knitr::kable(anchor %>% count(run, mode) %>% pivot_wider(names_from = mode, values_from = n),
+             caption = "Proteins per run corrected for offset and gain vs offset only")
+```
+
+```{r anchor-gains, fig.height=4.5}
+# The fitted gains by run: how far each run's DSB scale sits from the
+# across-run average, per protein. A gain of 2 means that run reads twice
+# as high as the average run for that protein.
+ggplot(anchor %>% filter(mode == "offset+gain"), aes(x = run, y = b, fill = run)) +
+  geom_hline(yintercept = 1, linetype = 2) +
+  geom_boxplot(outlier.size = 0.6) +
+  scale_fill_manual(values = run_cols, guide = "none") +
+  scale_y_log10() +
+  labs(x = NULL, y = "fitted gain b (log scale)", title = "Per-run gain relative to the across-run mean, proteins with an identifiable gain")
+```
+
+## C: limma::removeBatchEffect on donor x cell-type medians
+
+```{r rbe-fit}
+# Additive run shift per protein, estimated on the summary matrix with
+# category and cell type protected. The shift is a single number per
+# run x protein, so it is read back off the matrix and applied to cells too.
+design_C <- model.matrix(~ category + celltype, groups %>% mutate(category = droplevels(category)))
+med_C <- limma::removeBatchEffect(med_mat, batch = groups$run, design = design_C)
+shift_C <- vapply(levels(groups$run), function(r) {
+  j <- which(groups$run == r)[1]
+  med_mat[, j] - med_C[, j]
+}, numeric(nrow(med_mat)))
+rbe_correct <- function(M, run_of_col) M - shift_C[, as.character(run_of_col), drop = FALSE]
+```
+
+## E: CLR of raw ADT counts, the conventional comparator
+
+```{r clr}
+# Per-cell centred log-ratio of the raw ADT counts (log1p counts minus the
+# cell's mean log1p count, i.e. log ratio to the geometric mean of the
+# panel), the pre-DSB standard. It is summarised to donor x cell-type
+# medians exactly like DSB so it goes through the same run-effect test.
+cells_model <- md_all %>% filter(category != "Cell line")
+clr_cells <- function(A) { L <- log1p(as.matrix(A)); t(t(L) - colMeans(L)) }
+clr_all <- clr_cells(adt_all[, cells_model$cell])
+
+# Donor x cell-type medians of any proteins x cells matrix, columns in the
+# order of `groups` (only cells of kept donors/cell types are used).
+summarise_medians <- function(M) {
+  key_of <- cells_model %>% mutate(key = paste(donor, celltype, sep = "||")) %>% filter(key %in% groups$key)
+  cs <- split(key_of$cell, key_of$key)[groups$key]
+  out <- vapply(cs, function(k) matrixStats::rowMedians(M[, k, drop = FALSE]), numeric(nrow(M)))
+  dimnames(out) <- list(rownames(M), groups$key)
+  out
+}
+med_E <- summarise_medians(clr_all)
+```
+
+
+## G: ADTnorm on raw ADT counts
+
+```{r adtnorm}
+# ADTnorm (Zheng et al. 2022) as a parallel pipeline to DSB, not on top of
+# it: it takes the raw counts, arcsinh-transforms them itself, then for
+# every antibody finds the negative peak, valley and positive peak in
+# each sample and warps each sample's distribution so those landmarks
+# coincide across samples. sample = donor (the unit in which peaks are
+# detected), batch = run; multi_sample_per_batch drops a positive peak
+# seen in only one donor of a run. Isotype controls have no positive
+# population and are left out. Markers are processed one at a time so an
+# antibody whose peaks cannot be called does not abort the rest - the
+# failures are listed and those markers are absent from G. The
+# per-marker landmark plots ADTnorm writes to results/DSB_normalisation/
+# adtnorm/figures/ are the place to check its peak calls by eye.
+ADTNORM_PATH <- file.path(CACHE_DIR, "adtnorm_cells.rds")
+if (!file.exists(ADTNORM_PATH) || params$rebuild) {
+  adt_in <- as.matrix(t(adt_all[proteins, cells_model$cell]))
+  feat   <- data.frame(sample = as.character(cells_model$donor), batch = as.character(cells_model$run),
+                       row.names = cells_model$cell)
+  adtnorm_dir <- file.path(OUT_DIR, "adtnorm")
+  dir.create(adtnorm_dir, recursive = TRUE, showWarnings = FALSE)
+  res <- lapply(proteins, function(m) {
+    tryCatch(ADTnorm::ADTnorm(cell_x_adt = adt_in[, m, drop = FALSE], cell_x_feature = feat,
+                              save_outpath = adtnorm_dir, study_name = "LK1-6", marker_to_process = m,
+                              multi_sample_per_batch = TRUE, save_fig = TRUE, save_landmark = TRUE, verbose = FALSE),
+             error = function(e) conditionMessage(e))
+  })
+  names(res) <- proteins
+  ok <- vapply(res, is.data.frame, logical(1))
+  adtnorm_mat <- t(as.matrix(do.call(cbind, res[ok])))
+  colnames(adtnorm_mat) <- cells_model$cell
+  saveRDS(list(mat = adtnorm_mat, failed = unlist(res[!ok])), ADTNORM_PATH)
+  rm(adt_in, res)
+}
+adtnorm <- readRDS(ADTNORM_PATH)
+adtnorm_cells <- adtnorm$mat
+cat(sprintf("ADTnorm: %d of %d markers normalised", nrow(adtnorm_cells), length(proteins)))
+if (length(adtnorm$failed) > 0)
+  knitr::kable(tibble(marker = names(adtnorm$failed), error = unname(adtnorm$failed)), caption = "Markers ADTnorm could not process")
+
+# Donor x cell-type medians on the ADTnorm (arcsinh) scale. Units differ
+# from DSB, so only scale-free quantities - variance fractions, t-statistics,
+# ranks, mixing - are compared across A-F and G.
+med_G <- summarise_medians(adtnorm_cells)
+```
+
+```{r adtnorm-landmarks}
+# ADTnorm's own peak calls, read back from the landmark files it saved:
+# per marker, how many donors were given a positive peak at all, and for
+# a few key markers which donors were not. A donor with a single peak is
+# treated by ADTnorm as all-negative and that peak is aligned to the other
+# donors' negative peaks - which is wrong when the single peak is a
+# CD34-positive blast population.
+lm_files <- list.files(file.path(OUT_DIR, "adtnorm", "RDS"), pattern = "^peak_valley_locations_.*_LK1-6\\.rds$", full.names = TRUE)
+read_peaks <- function(f) {
+  pk <- readRDS(f)$peak_landmark_list
+  tibble(marker = str_match(basename(f), "^peak_valley_locations_(.*)_LK1-6\\.rds$")[, 2],
+         donor = rownames(pk), neg_peak = pk[, 1],
+         pos_peak = if (ncol(pk) >= 2) pk[, 2] else NA_real_)
+}
+adt_peaks <- map_dfr(lm_files, read_peaks) %>%
+  left_join(inventory %>% select(donor, run, category), by = "donor")
+write.csv(adt_peaks, file.path(TAB_DIR, "adtnorm_peak_calls.csv"), row.names = FALSE)
+
+peak_counts <- adt_peaks %>% group_by(marker) %>%
+  summarise(n_donors = n(), n_with_positive_peak = sum(!is.na(pos_peak)), .groups = "drop")
+knitr::kable(peak_counts %>% count(n_with_positive_peak, name = "n_markers") %>% arrange(n_with_positive_peak),
+             caption = "ADTnorm: number of markers by how many of the 20 donors received a positive peak")
+
+key_markers <- c("CD3", "CD34", "c-Kit", "CD123", "CD19", "CD33")
+knitr::kable(adt_peaks %>% filter(marker %in% key_markers) %>%
+               group_by(marker) %>% summarise(n_without_positive_peak = sum(is.na(pos_peak)), .groups = "drop"),
+             caption = "Key markers: donors in which ADTnorm found no positive peak")
+knitr::kable(adt_peaks %>% filter(marker == "CD34") %>% arrange(run, donor) %>%
+               select(run, donor, category, neg_peak, pos_peak),
+             digits = 2, caption = "CD34 peak calls per donor (arcsinh scale). A 'negative' peak near 4-5 is the CD34+ blast population mis-called as negative.")
+```
+
+## Metrics 1-2: run effect in reference populations after harmonisation
+
+```{r metrics-run-effect}
+# Same donor-level test as before, on each version of the summaries.
+methods_summ <- list(A_none = med_mat, B_anchor = med_B, C_removeBatchEffect = med_C, E_CLR = med_E, G_ADTnorm = med_G)
+run_effect_all <- imap_dfr(methods_summ, ~ run_effect_table(.x) %>% mutate(method = .y)) %>%
+  mutate(method = factor(method, levels = names(methods_summ)))
+write.csv(run_effect_all, file.path(TAB_DIR, "run_effect_per_protein_by_method.csv"), row.names = FALSE)
+
+run_summary_all <- run_effect_all %>%
+  group_by(method, celltype, set = ifelse(is_isotype, "isotype controls", "proteins")) %>%
+  summarise(n_tested = n(), n_fdr05 = sum(fdr_run < 0.05),
+            median_var_frac_run = median(var_frac_run),
+            median_run_range = median(run_range), .groups = "drop")
+write.csv(run_summary_all, file.path(TAB_DIR, "run_effect_summary_by_method.csv"), row.names = FALSE)
+knitr::kable(run_summary_all %>% filter(set == "proteins") %>% select(-set) %>%
+               pivot_wider(names_from = method, values_from = c(n_fdr05, median_var_frac_run, median_run_range)),
+             digits = 2, caption = "Proteins (non-isotype): run effect per reference population, by method")
+knitr::kable(run_summary_all %>% filter(set == "isotype controls") %>% select(-set) %>%
+               pivot_wider(names_from = method, values_from = c(n_fdr05, median_var_frac_run, median_run_range)),
+             digits = 2, caption = "Isotype controls: run effect per reference population, by method")
+```
+
+```{r metrics-varfrac-plot, fig.height=5}
+# Variance fraction attributable to run, per protein, before and after.
+# Note that B is fitted on these same reference populations, so its drop is
+# partly by construction; the honest test of B is what it does to the
+# AML-vs-normal contrasts in non-reference cell types, below.
+ggplot(run_effect_all %>% filter(!is_isotype), aes(x = celltype, y = var_frac_run, fill = method)) +
+  geom_boxplot(outlier.size = 0.5, position = position_dodge(width = 0.8)) +
+  scale_fill_manual(values = method_cols) +
+  labs(x = NULL, y = "fraction of variance explained by run", title = "Run variance fraction per protein, by method") +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+```
+
+```{r worst-offenders-after, fig.height=10}
+# The twelve worst proteins from the uncorrected data, redrawn after each
+# harmonisation. Same axes per protein across methods.
+long_all <- imap_dfr(methods_summ, ~ to_long(.x) %>% mutate(method = .y)) %>%
+  mutate(method = factor(method, levels = names(methods_summ)))
+ggplot(long_all %>% filter(protein %in% top_prot[1:6], celltype %in% params$reference_celltypes) %>%
+         mutate(protein = factor(protein, levels = top_prot)),
+       aes(x = run, y = dsb, colour = celltype, shape = category)) +
+  geom_jitter(width = 0.2, size = 1.5, alpha = 0.8) +
+  facet_grid(protein ~ method, scales = "free") +
+  scale_colour_manual(values = celltype_cols) +
+  scale_shape_manual(values = c(Cancer = 16, Normal = 17)) +
+  labs(x = NULL, y = "median DSB per donor", title = "Six worst-affected proteins in reference populations, by method")
+```
+
+```{r expressed-after, fig.height=8}
+# The same for strongly expressed T-cell proteins, where the gain matters:
+# an additive shift (C) leaves LK1 high, the anchored rescale (B) should not.
+show_prot <- c("CD8", "CD2", "CD7", "CD3", "CD45", "CD5")
+ggplot(long_all %>% filter(protein %in% show_prot, celltype %in% c("CD8 Memory T", "Naive T", "NK")) %>%
+         mutate(protein = factor(protein, levels = show_prot)),
+       aes(x = run, y = dsb, colour = celltype, shape = category)) +
+  geom_jitter(width = 0.2, size = 1.5, alpha = 0.8) +
+  facet_grid(protein ~ method, scales = "free") +
+  scale_colour_manual(values = celltype_cols) +
+  scale_shape_manual(values = c(Cancer = 16, Normal = 17)) +
+  labs(x = NULL, y = "median DSB per donor", title = "Strongly expressed T/NK proteins, by method")
+```
+
+## Metric 3: run mixing of single cells
+
+```{r cell-level-corrections}
+# Cell-level versions of B and C, and Harmony (D) on the protein PCA of all
+# non-cell-line cells. Harmony and the PCA are cached: they are the slow part.
+dsb_B_cells <- anchor_correct(dsb_all[, cells_model$cell], cells_model$run)
+dsb_C_cells <- rbe_correct(dsb_all[, cells_model$cell], cells_model$run)
+
+HARMONY_PATH <- file.path(CACHE_DIR, "protein_pca_harmony_v2.rds")
+if (!file.exists(HARMONY_PATH) || params$rebuild) {
+  pca_of <- function(M) { X <- scale(t(M[proteins, cells_model$cell])); X[!is.finite(X)] <- 0; prcomp(X, rank. = 30)$x }
+  pca_all <- pca_of(dsb_all)
+  harm_all <- harmony::RunHarmony(pca_all, meta_data = as.data.frame(cells_model), vars_use = "run", verbose = FALSE)
+  pca_clr  <- pca_of(clr_all)
+  harm_clr <- harmony::RunHarmony(pca_clr, meta_data = as.data.frame(cells_model), vars_use = "run", verbose = FALSE)
+  rownames(pca_all) <- rownames(harm_all) <- rownames(pca_clr) <- rownames(harm_clr) <- cells_model$cell
+  saveRDS(list(pca = pca_all, harmony = harm_all, pca_clr = pca_clr, harmony_clr = harm_clr), HARMONY_PATH)
+}
+emb <- readRDS(HARMONY_PATH)
+```
+
+```{r metrics-silhouette}
+# Mean silhouette width of run within each reference population, on the
+# same balanced subsample of reference cells as before (ref_cells). A, B and
+# C are each given their own PCA on that subsample; D uses the Harmony
+# embedding computed on all cells.
+sub_pca <- function(M) {
+  X <- scale(t(M[intersect(proteins, rownames(M)), ref_cells$cell])); X[!is.finite(X)] <- 0
+  prcomp(X, rank. = 10)$x
+}
+embeddings <- list(
+  A_none = sub_pca(dsb_all),
+  B_anchor = sub_pca(dsb_B_cells),
+  C_removeBatchEffect = sub_pca(dsb_C_cells),
+  D_harmony = emb$harmony[ref_cells$cell, 1:10],
+  E_CLR = sub_pca(clr_all),
+  F_CLR_harmony = emb$harmony_clr[ref_cells$cell, 1:10],
+  G_ADTnorm = sub_pca(adtnorm_cells)
+)
+sil_run <- function(E, lab, cells) {
+  if (n_distinct(lab) < 2) return(NA_real_)
+  mean(cluster::silhouette(as.integer(factor(lab)), dist(E[cells, , drop = FALSE]))[, "sil_width"])
+}
+sil_all <- imap_dfr(embeddings, function(E, m) {
+  ref_cells %>% mutate(i = row_number()) %>% group_by(celltype) %>%
+    summarise(silhouette_run = sil_run(E, run, i), .groups = "drop") %>% mutate(method = m)
+}) %>% pivot_wider(names_from = method, values_from = silhouette_run)
+write.csv(sil_all, file.path(TAB_DIR, "silhouette_by_run_by_method.csv"), row.names = FALSE)
+knitr::kable(sil_all, digits = 3, caption = "Mean silhouette width by run within reference populations (lower = better mixed)")
+```
+
+```{r metrics-lisi-asw}
+# Two more embedding metrics on the same reference subsample:
+# - iLISI(run): for each cell, the inverse Simpson index of run labels
+#   among its 30 nearest neighbours (a simplified LISI without the
+#   perplexity weighting). 1 = all neighbours from one run; the number of
+#   runs present = perfect mixing. Computed within each reference type.
+# - cell-type ASW: mean silhouette width of the cell-type labels over a
+#   3000-cell subsample of all reference cells, which should stay high if
+#   the correction has not erased biology.
+lisi_run <- function(E, lab, k = 30) {
+  nn <- RANN::nn2(E, k = k + 1)$nn.idx[, -1, drop = FALSE]
+  L  <- matrix(lab[nn], nrow = nrow(nn))
+  apply(L, 1, function(v) { p <- table(v) / k; 1 / sum(p^2) })
+}
+set.seed(1234)
+asw_idx <- sample.int(nrow(ref_cells), 3000)
+emb_metrics <- imap_dfr(embeddings, function(E, m) {
+  il <- ref_cells %>% mutate(i = row_number()) %>% group_by(celltype) %>%
+    summarise(iLISI_run = mean(lisi_run(E[i, , drop = FALSE], as.character(run))), .groups = "drop")
+  tibble(method = m,
+         iLISI_run_mean = mean(il$iLISI_run),
+         ASW_run_mean = mean(sil_all[[m]], na.rm = TRUE),
+         ASW_celltype = mean(cluster::silhouette(as.integer(ref_cells$celltype[asw_idx]),
+                                                 dist(E[asw_idx, , drop = FALSE]))[, "sil_width"]),
+         n_runs_present = n_distinct(ref_cells$run))
+})
+write.csv(emb_metrics, file.path(TAB_DIR, "embedding_metrics_by_method.csv"), row.names = FALSE)
+knitr::kable(emb_metrics, digits = 3,
+             caption = "Run mixing (iLISI up, ASW_run down = better) and cell-type separation (ASW_celltype up = biology kept)")
+```
+
+```{r nested-variance}
+# Cell-level nested variance decomposition per protein and reference cell
+# type: total variance = between run + between donor within run + within
+# donor. Reported as the run fraction of the total and as the run share of
+# the between-donor part (the one the donor-level test sees). Computed for
+# every version of the values.
+nested_var <- function(M, run, donor) {
+  tot_mean <- rowMeans(M)
+  ss_tot   <- rowSums((M - tot_mean)^2)
+  dsum <- rowsum(t(M), donor); nd <- as.numeric(table(donor)[rownames(dsum)])
+  dmean <- dsum / nd
+  ss_donor <- colSums(nd * t(t(dmean) - tot_mean)^2)
+  rsum <- rowsum(t(M), run); nr <- as.numeric(table(run)[rownames(rsum)])
+  rmean <- rsum / nr
+  ss_run <- colSums(nr * t(t(rmean) - tot_mean)^2)
+  tibble(protein = rownames(M), frac_run = ss_run / ss_tot,
+         frac_donor_in_run = (ss_donor - ss_run) / ss_tot, frac_within = 1 - ss_donor / ss_tot,
+         run_share_of_between_donor = ss_run / ss_donor)
+}
+cell_versions <- list(A_none = dsb_all[, cells_model$cell], B_anchor = dsb_B_cells,
+                      C_removeBatchEffect = dsb_C_cells, E_CLR = clr_all, G_ADTnorm = adtnorm_cells)
+nested_all <- imap_dfr(cell_versions, function(M, m) {
+  map_dfr(params$reference_celltypes, function(ct) {
+    cs <- cells_model %>% filter(celltype == ct)
+    nested_var(M[intersect(proteins, rownames(M)), cs$cell], as.character(cs$run), as.character(cs$donor)) %>% mutate(celltype = ct)
+  }) %>% mutate(method = m)
+}) %>% mutate(method = factor(method, levels = names(cell_versions)))
+write.csv(nested_all, file.path(TAB_DIR, "nested_variance_cell_level_by_method.csv"), row.names = FALSE)
+knitr::kable(nested_all %>% group_by(method, celltype) %>%
+               summarise(median_frac_run = median(frac_run), median_frac_within = median(frac_within),
+                         median_run_share_between_donor = median(run_share_of_between_donor), .groups = "drop") %>%
+               pivot_wider(names_from = method, values_from = c(median_frac_run, median_run_share_between_donor), id_cols = celltype),
+             digits = 3, caption = "Cell-level variance: run fraction of total, and run share of between-donor variance (medians over proteins)")
+```
+
+```{r nested-variance-plot, fig.height=5}
+# Run share of the between-donor variance per protein, by method.
+ggplot(nested_all, aes(x = celltype, y = run_share_of_between_donor, fill = method)) +
+  geom_boxplot(outlier.size = 0.5, position = position_dodge(width = 0.8)) +
+  scale_fill_manual(values = method_cols) +
+  labs(x = NULL, y = "run share of between-donor variance", title = "How much of the donor-to-donor variance is run, per protein") +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+```
+
+```{r umaps, fig.height=10, fig.width=17}
+# UMAPs of a 30k-cell subsample under A (uncorrected PCA), B (anchored
+# rescale PCA), D (Harmony), F (CLR + Harmony) and G (ADTnorm PCA),
+# coloured by run and by cell type. Cached.
+UMAP_PATH <- file.path(CACHE_DIR, "umaps_30k_v3.rds")
+if (!file.exists(UMAP_PATH) || params$rebuild) {
+  set.seed(1234)
+  sub <- cells_model %>% slice_sample(n = 30000)
+  XB <- scale(t(dsb_B_cells[proteins, sub$cell])); XB[!is.finite(XB)] <- 0
+  XG <- scale(t(adtnorm_cells[, sub$cell])); XG[!is.finite(XG)] <- 0
+  um <- list(
+    A_none    = uwot::umap(emb$pca[sub$cell, ], n_neighbors = 30, min_dist = 0.3),
+    B_anchor  = uwot::umap(prcomp(XB, rank. = 30)$x, n_neighbors = 30, min_dist = 0.3),
+    D_harmony = uwot::umap(emb$harmony[sub$cell, ], n_neighbors = 30, min_dist = 0.3),
+    F_CLR_harmony = uwot::umap(emb$harmony_clr[sub$cell, ], n_neighbors = 30, min_dist = 0.3),
+    G_ADTnorm = uwot::umap(prcomp(XG, rank. = 30)$x, n_neighbors = 30, min_dist = 0.3)
+  )
+  saveRDS(list(cells = sub, umaps = um), UMAP_PATH)
+}
+um <- readRDS(UMAP_PATH)
+um_df <- imap_dfr(um$umaps, ~ bind_cols(um$cells, UMAP1 = .x[, 1], UMAP2 = .x[, 2]) %>% mutate(method = .y)) %>%
+  mutate(method = factor(method, levels = names(um$umaps)))
+um_df <- um_df[sample.int(nrow(um_df)), ]
+p_run <- ggplot(um_df, aes(UMAP1, UMAP2, colour = run)) +
+  geom_point(size = 0.15, alpha = 0.5) + facet_wrap(~ method, ncol = 5, scales = "free") +
+  scale_colour_manual(values = run_cols) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) + theme_void(base_size = 12) +
+  labs(title = "Protein UMAP, coloured by run")
+p_ct <- ggplot(um_df, aes(UMAP1, UMAP2, colour = celltype)) +
+  geom_point(size = 0.15, alpha = 0.5) + facet_wrap(~ method, ncol = 5, scales = "free") +
+  scale_colour_manual(values = celltype_cols) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1), ncol = 2)) + theme_void(base_size = 12) +
+  labs(title = "Protein UMAP, coloured by cell type")
+p_run / p_ct
+```
+
+## Metric 4: AML vs normal per cell type, by method
+
+```{r limma-fits}
+# limma on the donor x cell-type medians, one fit per cell type and method:
+# design ~ run + category, Cancer vs Normal. A cell type is only tested with
+# at least two donors in each category and a full-rank design with residual
+# df. The naive ~ category fit on uncorrected values is kept as the
+# "what you would have got" comparator.
+fit_limma_ct <- function(M, ct, with_run = TRUE, min_per_group = 2) {
+  g <- groups %>% filter(celltype == ct) %>%
+    mutate(run = droplevels(run), category = factor(as.character(category), levels = c("Normal", "Cancer")))
+  if (sum(g$category == "Normal") < min_per_group || sum(g$category == "Cancer") < min_per_group) return(NULL)
+  design <- if (with_run) model.matrix(~ run + category, g) else model.matrix(~ category, g)
+  if (qr(design)$rank < ncol(design) || nrow(g) - ncol(design) < 2) return(NULL)
+  fit <- limma::eBayes(limma::lmFit(M[, g$key, drop = FALSE], design), robust = TRUE)
+  limma::topTable(fit, coef = "categoryCancer", number = Inf, sort.by = "none") %>%
+    rownames_to_column("protein") %>%
+    transmute(protein, celltype = ct, logFC, t, P.Value, adj.P.Val,
+              n_cancer = sum(g$category == "Cancer"), n_normal = sum(g$category == "Normal"),
+              n_runs = n_distinct(g$run))
+}
+
+de_methods <- list(
+  A_naive_no_run      = list(M = med_mat, with_run = FALSE),
+  A_none              = list(M = med_mat, with_run = TRUE),
+  B_anchor            = list(M = med_B,   with_run = TRUE),
+  C_removeBatchEffect = list(M = med_C,   with_run = TRUE),
+  G_ADTnorm           = list(M = med_G,   with_run = TRUE)
+)
+de_all <- imap_dfr(de_methods, function(m, nm) {
+  map_dfr(levels(groups$celltype), ~ fit_limma_ct(m$M, .x, m$with_run)) %>% mutate(method = nm)
+}) %>% mutate(method = factor(method, levels = names(de_methods)))
+write.csv(de_all, file.path(TAB_DIR, "limma_cancer_vs_normal_by_celltype_method.csv"), row.names = FALSE)
+
+knitr::kable(de_all %>% distinct(celltype, n_cancer, n_normal, n_runs) %>% arrange(celltype),
+             caption = "Cell types tested and donors per category")
+```
+
+```{r de-counts}
+# Number of proteins at FDR < 0.05 per cell type and method. The naive fit
+# is expected to be inflated where cancer and normal donors sit in
+# different runs.
+knitr::kable(de_all %>% filter(!protein %in% isotypes) %>%
+               group_by(celltype, method) %>% summarise(n_sig = sum(adj.P.Val < 0.05), .groups = "drop") %>%
+               pivot_wider(names_from = method, values_from = n_sig),
+             caption = "Proteins with Cancer-vs-Normal FDR < 0.05, per cell type and method")
+```
+
+```{r controls}
+# Positive controls: proteins reported as up on AML blasts relative to
+# normal stem/progenitor cells, tested in the progenitor compartments and
+# monocytes. Negative controls: T-cell lineage proteins in T cells, which
+# should show no AML-vs-normal effect under any method.
+pos_ctrl <- c("CD33", "CD123", "CLEC12A", "Tim-3", "CD47", "c-Kit", "CD34", "CD54")
+neg_ctrl <- c("CD3", "CD8", "CD2", "CD5", "CD7", "CD4", "TCR-ab")
+ctrl_tab <- bind_rows(
+  de_all %>% filter(protein %in% pos_ctrl, celltype %in% c("HSC MPP", "Early GMP", "Monocyte")) %>% mutate(control = "positive"),
+  de_all %>% filter(protein %in% neg_ctrl, celltype %in% c("CD8 Memory T", "Naive T")) %>% mutate(control = "negative")
+)
+write.csv(ctrl_tab, file.path(TAB_DIR, "control_proteins_by_method.csv"), row.names = FALSE)
+
+ggplot(ctrl_tab, aes(x = protein, y = t, fill = method)) +
+  geom_hline(yintercept = 0) +
+  geom_col(position = position_dodge(width = 0.8)) +
+  facet_grid(control ~ celltype, scales = "free", space = "free_x") +
+  scale_fill_manual(values = method_cols) +
+  labs(x = NULL, y = "moderated t (Cancer vs Normal)", title = "Control proteins: Cancer-vs-Normal t-statistics by method") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r concordance}
+# Rank concordance of the Cancer-vs-Normal t-statistics between methods,
+# per cell type (Spearman over all non-isotype proteins). High concordance
+# between A_none, B and C means the choice of harmonisation is not what
+# decides the result once run is in the model.
+# Spearman over the proteins fitted under both methods; NA when a cell type
+# was not fitted under one of them (e.g. a rank-deficient design), rather
+# than an error.
+scor <- function(x, y) { ok <- !is.na(x) & !is.na(y); if (sum(ok) < 3) NA_real_ else cor(x[ok], y[ok], method = "spearman") }
+conc <- de_all %>% filter(!protein %in% isotypes) %>%
+  select(protein, celltype, method, t) %>%
+  pivot_wider(names_from = method, values_from = t) %>%
+  group_by(celltype) %>%
+  summarise(`naive vs A_none` = scor(A_naive_no_run, A_none),
+            `A_none vs B` = scor(A_none, B_anchor),
+            `A_none vs C` = scor(A_none, C_removeBatchEffect),
+            `B vs C` = scor(B_anchor, C_removeBatchEffect),
+            `A_none vs G` = scor(A_none, G_ADTnorm),
+            `B vs G` = scor(B_anchor, G_ADTnorm), .groups = "drop")
+write.csv(conc, file.path(TAB_DIR, "t_statistic_concordance_by_method.csv"), row.names = FALSE)
+knitr::kable(conc, digits = 2, caption = "Spearman correlation of Cancer-vs-Normal t-statistics between methods")
+```
+
+```{r save-harmonised}
+# The three summary matrices and the anchor/shift coefficients, for the
+# differential-abundance section and for any downstream use.
+saveRDS(list(groups = groups, A_none = med_mat, B_anchor = med_B, C_removeBatchEffect = med_C, G_ADTnorm = med_G,
+             anchor = anchor, shift_C = shift_C, isotypes = isotypes, proteins = proteins),
+        file.path(CACHE_DIR, "harmonised_donor_celltype_medians.rds"))
+```

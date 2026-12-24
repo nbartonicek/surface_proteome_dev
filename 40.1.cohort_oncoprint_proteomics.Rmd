@@ -1,0 +1,281 @@
+---
+title: "Cohort oncoprint with proteomics (NHS) status"
+subtitle: "LK1-LK6, 20 donors: the report-40 oncoprint plus which patient samples went into NHS proteomics"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  dsb_cache: "../results/DSB_normalisation/cache"
+  annot_dir: "../annotation"
+  onco_dir: "../results/oncoprint"
+  # Report 40 computes the Zeng differentiation pattern per donor and caches
+  # it; this report reads that cache instead of recomputing it.
+  zeng_cache: "../results/cohort_biotin_tp53/cache/zeng_pattern_per_donor.rds"
+  proteomics_xlsx: "../annotation/patient_sample_proteomics.xlsx"
+  out_dir: "../results/cohort_oncoprint_proteomics"
+  exclude_donors: !r c("HBDN498-TP53", "normal-CD34-01", "MOLM13")
+---
+
+```{r setup, include=FALSE}
+# Same figure set-up as report 40: every figure is written as a PNG for the
+# HTML and a PDF in the shared figure folder, here with a "40.1_" prefix so
+# report 40's PDFs are not overwritten.
+PDF_DIR <- "../results/figures/pdfs"
+dir.create(PDF_DIR, recursive = TRUE, showWarnings = FALSE)
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 7, dev = c("png", "pdf"), dpi = 150,
+                      fig.path = file.path(PDF_DIR, "40.1_"))
+# Only the packages the oncoprint needs.
+suppressPackageStartupMessages({
+  library(dplyr); library(tidyr); library(tibble); library(stringr); library(purrr)
+  library(readxl); library(ComplexHeatmap)
+})
+set.seed(1234)
+OUT_DIR <- params$out_dir; TAB_DIR <- file.path(OUT_DIR, "tables")
+dir.create(TAB_DIR, recursive = TRUE, showWarnings = FALSE)
+
+# Colours copied from report 40 so the two oncoprints look the same.
+run_cols  <- setNames(RColorBrewer::brewer.pal(6, "Dark2"), paste0("LK", 1:6))
+geno_cols <- c(Normal = "#2171B5", TP53 = "#B2182B", FLT3 = "#E08214", `KRAS/NRAS` = "#7B3294", Other = "grey50")
+```
+
+# Aim
+
+The cohort oncoprint from report 40 (normals first, then AML grouped by TP53,
+FLT3 and KRAS/NRAS), with one extra annotation track showing which patient
+samples have had proteomics done with the NHS method (column
+*Used for Proteomics NHS method* in `annotation/patient_sample_proteomics.xlsx`).
+
+# Conclusions
+
+*To be filled in.*
+
+# Inputs
+
+```{r inputs}
+# Per-cell metadata from report 36's caches. Only the metadata is kept: the
+# oncoprint needs each donor's run and cell count, not the ADT/DSB matrices.
+RUNS <- paste0("LK", 1:6)
+md <- bind_rows(lapply(RUNS, function(r) readRDS(file.path(params$dsb_cache, paste0("slim_", r, ".rds")))$md))
+invisible(gc(verbose = FALSE))
+
+# Donor genotype and clinical annotation from the latest oncoprint table,
+# built exactly as in report 40.
+onco_files <- sort(list.files(params$onco_dir, pattern = "^AML_cohort_oncoprint_table_.*\\.xlsx$", full.names = TRUE))
+onco <- as.data.frame(read_excel(tail(onco_files, 1), sheet = 1))
+MUT_COLS <- c("TP53", "KRAS_NRAS", "FLT3", "NPM1", "DNMT3A", "Spliceosome", "KMT2A_translocation", "Complex_karyotype")
+donor_meta <- onco %>%
+  transmute(donor = Donor_ID, run_onco = Run, category = Sample_category, disease_state = Disease_state, BM_Blast_pct,
+            cell_state_tier = Cell_state_tier, LSC17_score, FAB, ELN,
+            pct_stem = pct_lineage_Stem_progenitor, pct_myeloid = pct_lineage_Myeloid_DC,
+            pct_lymphoid = pct_lineage_Lymphoid, pct_erythroid = pct_lineage_Erythroid, pct_other = pct_lineage_Other,
+            across(all_of(MUT_COLS), ~ !is.na(.x) & .x %in% c("Mutant", "Yes")), Other_mutations) %>%
+  filter(!donor %in% params$exclude_donors) %>%
+  mutate(genotype_group = case_when(category == "Normal" ~ "Normal", TP53 ~ "TP53", FLT3 ~ "FLT3", KRAS_NRAS ~ "KRAS/NRAS", TRUE ~ "Other"),
+         genotype_group = factor(genotype_group, levels = names(geno_cols)))
+
+# Cells of the 20 donors only, as in report 40.
+md <- md %>% filter(!sample_name %in% params$exclude_donors, !is.na(predicted_CellType_Broad)) %>%
+  mutate(donor = sample_name, run = factor(run, levels = RUNS))
+
+# Donor order used everywhere: normals, then TP53, FLT3, KRAS/NRAS, other;
+# within a group by run then name (identical to report 40).
+donor_order <- donor_meta %>% left_join(md %>% distinct(donor, run), by = "donor") %>%
+  arrange(genotype_group, run, donor) %>% pull(donor)
+donor_meta <- donor_meta %>% mutate(donor = factor(donor, levels = donor_order)) %>% arrange(donor)
+
+# Zeng differentiation pattern per donor from report 40's cache. Stop here if
+# it is missing: render report 40 first rather than silently dropping tracks.
+if (!file.exists(params$zeng_cache)) stop("Zeng cache not found: ", params$zeng_cache, " - render report 40 first.")
+zeng <- readRDS(params$zeng_cache)
+donor_meta <- donor_meta %>% left_join(zeng %>% select(donor, zeng_pattern, zeng_r, pct_GMP), by = "donor")
+cat(sprintf("%d donors (%d normal, %d AML), %s cells\n", length(donor_order),
+            sum(donor_meta$category == "Normal"), sum(donor_meta$category == "Cancer"), format(nrow(md), big.mark = ",")))
+```
+
+## Proteomics (NHS) status per donor
+
+The proteomics sheet and the oncoprint table name the same patients differently.
+The prefix often differs (oncoprint `AWEI474` is sheet `HBDN474`), suffixes are
+added (`APOP641-FLT3`), and the same number can belong to two different samples
+(`APOP619` and `HBDN-619`; `HBDN501-KMT2A` in LK1 and `AWEI501` in LK5). So the
+match works like this:
+
+1. Both sides are reduced to their **patient number**: the first run of two or
+   more digits (`AWEI474` → `474`, `WEI21_26-17_NK` → `21`, `AH 6248338` → `6248338`).
+2. When the sheet row's *Used for Single cell methods* batch (`B1`-`B6`) is filled
+   in, it has to equal the donor's run (`LK1`-`LK6`). This is what separates
+   `HBDN-619` (B4 = LK4) from `APOP619`, and `HBDN501` (B1 = LK1) from `AWEI501` (LK5).
+3. A sheet row with no single-cell batch is accepted only when it is the only
+   row with that number. It is reported as *number only* so it can be checked.
+
+The track shows the *Used for Proteomics NHS method* value as it is in the sheet
+(e.g. `B1`, `Opti`), and **Not done** otherwise - both when the matched row
+is empty and when the donor has no matching row at all (the table's *match*
+column says which).
+
+```{r proteomics-match}
+# Read the proteomics sheet. The column names carry spaces, so they are
+# renamed once here and the rest of the code uses the short names.
+prot <- read_excel(params$proteomics_xlsx, sheet = 1) %>%
+  transmute(sheet_name = `Sample name (de-identified)`, sample_type = `Sample type`,
+            sc_batch = `Used for Single cell methods`, nhs = `Used for Proteomics NHS method`) %>%
+  filter(!is.na(sheet_name))
+
+# The patient number: the first run of >= 2 digits. "21" for WEI21/26-17 is
+# deliberate - the sheet writes it with "/" and the oncoprint with "_", so
+# the first number is the part both share.
+patient_number <- function(x) str_extract(x, "[0-9]{2,}")
+prot <- prot %>% mutate(key = patient_number(sheet_name), sc_run = str_replace(sc_batch, "^B", "LK"))
+
+# Match every oncoprint donor to at most one sheet row (rules 2 and 3 above):
+# a row whose single-cell batch equals the donor's run wins; otherwise a
+# lone row with no batch; otherwise no match.
+match_row <- function(k, r) {
+  cand   <- prot[!is.na(prot$key) & prot$key == k, ]
+  by_run <- cand[!is.na(cand$sc_run) & cand$sc_run == r, ]
+  if (nrow(by_run) == 1) return(mutate(by_run, match = "number + batch"))
+  if (nrow(cand) == 1 && is.na(cand$sc_run)) return(mutate(cand, match = "number only"))
+  tibble(sheet_name = NA_character_, sample_type = NA_character_, sc_batch = NA_character_, nhs = NA_character_,
+         match = if (nrow(cand)) "number matches, batch does not" else "not in sheet")
+}
+donor_runs <- md %>% distinct(donor, run) %>% mutate(run = as.character(run))
+prot_match <- donor_meta %>% transmute(donor = as.character(donor)) %>%
+  left_join(donor_runs, by = "donor") %>% mutate(key = patient_number(donor))
+prot_match <- bind_cols(prot_match,
+                        map2_dfr(prot_match$key, prot_match$run, match_row) %>% select(sheet_name, sample_type, sc_batch, nhs, match))
+
+# Two donors must never take the same sheet row; that would mean the
+# matching rule is wrong for this cohort.
+dup <- prot_match %>% filter(!is.na(sheet_name)) %>% count(sheet_name) %>% filter(n > 1)
+if (nrow(dup)) stop("Sheet rows matched to more than one donor: ", paste(dup$sheet_name, collapse = ", "))
+
+# The value drawn on the track: the sheet's own label, otherwise "Not done".
+# A donor with no matching row has no NHS proteomics either, so it is
+# "Not done" too; the match column of the table still says "not in sheet".
+prot_match <- prot_match %>%
+  mutate(proteomics_nhs = coalesce(nhs, "Not done"))
+donor_meta <- donor_meta %>% left_join(prot_match %>% select(donor, proteomics_nhs), by = "donor")
+write.csv(prot_match, file.path(TAB_DIR, "proteomics_nhs_donor_match.csv"), row.names = FALSE)
+
+knitr::kable(prot_match %>% mutate(donor = factor(donor, levels = donor_order)) %>% arrange(donor) %>%
+               select(donor, run, sheet_name, sample_type, sc_batch, match, `NHS proteomics` = proteomics_nhs),
+             caption = "Oncoprint donors matched to patient_sample_proteomics.xlsx")
+```
+
+```{r proteomics-unmatched}
+# Samples with NHS proteomics that are not among the 20 oncoprint donors, so
+# it is visible which proteomics samples have no single-cell data here.
+knitr::kable(prot %>% filter(!is.na(nhs), !sheet_name %in% prot_match$sheet_name) %>%
+               select(sheet_name, sample_type, sc_batch, `NHS proteomics` = nhs),
+             caption = "NHS-proteomics samples not in the oncoprint cohort")
+```
+
+# Oncoprint
+
+```{r oncoprint, fig.height=15, fig.width=14}
+# Rows: the curated driver columns of the oncoprint table plus every gene
+# named in Other_mutations. Normals are confirmed healthy and shown as WT
+# on every row; an AML donor with no call on a row is blank (not tested /
+# not called), never upgraded to WT. Columns in the fixed donor order,
+# split by genotype group. Unchanged from report 40.
+other_genes <- donor_meta %>% filter(!is.na(Other_mutations)) %>% pull(Other_mutations) %>% str_split(",\\s*") %>% unlist() %>% unique() %>% sort()
+ROW_ORDER <- c("TP53", "FLT3", "KRAS_NRAS", "NPM1", "DNMT3A", "Spliceosome", "KMT2A_translocation", "Complex_karyotype")
+row_names <- c(ROW_ORDER, other_genes)
+onco_mat <- sapply(donor_order, function(d) {
+  r <- donor_meta[donor_meta$donor == d, ]
+  others <- if (is.na(r$Other_mutations)) character(0) else str_split(r$Other_mutations, ",\\s*")[[1]]
+  vapply(row_names, function(g) {
+    hit <- if (g %in% MUT_COLS) isTRUE(r[[g]]) else g %in% others
+    if (hit) "Mutant" else if (r$category == "Normal") "WT" else ""
+  }, character(1))
+})
+rownames(onco_mat) <- str_replace_all(row_names, "_", "/")
+write.csv(onco_mat, file.path(TAB_DIR, "oncoprint_matrix.csv"))
+
+# Cell colours and drawing functions for Mutant / WT / blank.
+col_fun <- c(Mutant = "firebrick3", WT = "grey75")
+alter_fun <- c(background = function(x, y, w, h) grid::grid.rect(x, y, w, h, gp = grid::gpar(fill = "grey95", col = "white")),
+               Mutant = function(x, y, w, h) grid::grid.rect(x, y, w, h, gp = grid::gpar(fill = col_fun["Mutant"], col = "white")),
+               WT = function(x, y, w, h) grid::grid.rect(x, y, w, h, gp = grid::gpar(fill = col_fun["WT"], col = "white")))
+n_cells_donor <- md %>% count(donor) %>% { setNames(.$n, .$donor) }
+
+# Annotation colour scales, as in report 40.
+tier_levels <- c("Primitive/Intermediate", "GMP", "Mature", "Normal")
+tier_cols <- setNames(c("purple4", "goldenrod2", "seagreen", "grey60"), tier_levels)
+disease_levels <- sort(unique(na.omit(donor_meta$disease_state)))
+lineage_mat <- donor_meta %>% select(pct_stem, pct_myeloid, pct_lymphoid, pct_erythroid, pct_other) %>% as.matrix()
+lineage_mat[is.na(lineage_mat)] <- 0
+colnames(lineage_mat) <- c("Stem/progenitor", "Myeloid/DC", "Lymphoid", "Erythroid", "Other")
+lineage_cols <- c(`Stem/progenitor` = "#1B9E77", `Myeloid/DC` = "#E31A1C", Lymphoid = "#2171B5", Erythroid = "#C51B8A", Other = "grey70")
+zeng_levels <- sort(unique(na.omit(donor_meta$zeng_pattern)))
+zeng_cols <- setNames(grDevices::hcl.colors(length(zeng_levels), "Dark 3"), zeng_levels)
+
+# New in 40.1: the NHS proteomics track. "B1" in solid black so a done
+# sample stands out, any other label in the sheet (e.g. "Opti") from a
+# small fixed set, and "Not done" in white. Levels are ordered done-first
+# so the legend reads the same way.
+nhs_other  <- setdiff(sort(unique(donor_meta$proteomics_nhs)), c("B1", "Not done"))
+nhs_levels <- intersect(c("B1", nhs_other, "Not done"), donor_meta$proteomics_nhs)
+nhs_cols   <- c(B1 = "black", setNames(c("#6A3D9A", "#B15928", "#FF7F00", "#1F78B4")[seq_along(nhs_other)], nhs_other),
+                `Not done` = "white")[nhs_levels]
+
+# Proteomics sits at the top so it is the first track read; the rest are
+# the report-40 tracks in their original order. Every track is matched to
+# donor_order, so nothing can drift out of the column order.
+top_ann <- HeatmapAnnotation(
+  Proteomics_NHS  = factor(donor_meta$proteomics_nhs, levels = nhs_levels),
+  Sample_type     = as.character(donor_meta$category),
+  Genotype_group  = as.character(donor_meta$genotype_group),
+  Disease_state   = donor_meta$disease_state,
+  Batch           = md %>% distinct(donor, run) %>% { setNames(as.character(.$run), .$donor) } %>% .[donor_order],
+  BM_Blast_pct    = as.numeric(donor_meta$BM_Blast_pct),
+  Cell_state_tier = factor(donor_meta$cell_state_tier, levels = tier_levels),
+  Zeng_pattern    = donor_meta$zeng_pattern,
+  pct_GMP         = as.numeric(donor_meta$pct_GMP),
+  LSC17           = as.numeric(donor_meta$LSC17_score),
+  Lineage         = anno_barplot(lineage_mat, gp = grid::gpar(fill = lineage_cols, col = NA), height = unit(1.6, "cm"), bar_width = 0.85),
+  Cells           = anno_barplot(n_cells_donor[donor_order], height = unit(1.2, "cm")),
+  col = list(
+    Proteomics_NHS  = nhs_cols,
+    Sample_type     = c(Cancer = "firebrick3", Normal = "steelblue4", `Cell line` = "grey40"),
+    Genotype_group  = geno_cols,
+    Disease_state   = setNames(grDevices::rainbow(length(disease_levels), s = 0.5, v = 0.85), disease_levels),
+    Batch           = run_cols,
+    BM_Blast_pct    = circlize::colorRamp2(c(0, 100), c("white", "darkgreen")),
+    Cell_state_tier = tier_cols,
+    Zeng_pattern    = zeng_cols,
+    pct_GMP         = circlize::colorRamp2(c(0, 40), c("white", "#33A02C")),
+    LSC17           = circlize::colorRamp2(range(donor_meta$LSC17_score, na.rm = TRUE), c("white", "darkorange"))),
+  # A thin border on the simple tracks so the white "Not done" cells show.
+  gp = grid::gpar(col = "grey80"),
+  # border = outline on the legend swatches, otherwise "Not done" (white) is invisible.
+  annotation_legend_param = list(Proteomics_NHS = list(title = "Proteomics (NHS)", border = "grey50")),
+  na_col = "grey90", annotation_name_side = "left", annotation_name_gp = grid::gpar(fontsize = 9),
+  gap = unit(1, "mm"))
+
+# The stacked lineage bar needs its own legend; anno_barplot does not make one.
+lineage_lgd <- Legend(labels = colnames(lineage_mat), legend_gp = grid::gpar(fill = lineage_cols), title = "Lineage (% of cells)")
+
+# show_column_names puts the donor IDs under the columns; right_annotation
+# = NULL drops oncoPrint's default per-row mutation-proportion barplot,
+# which duplicated the percentages already printed on the left.
+ht <- oncoPrint(onco_mat, alter_fun = alter_fun, col = col_fun, row_order = seq_len(nrow(onco_mat)),
+                column_order = seq_along(donor_order), column_split = donor_meta$genotype_group,
+                top_annotation = top_ann, right_annotation = NULL, show_pct = TRUE,
+                show_column_names = TRUE, column_names_gp = grid::gpar(fontsize = 9), column_names_rot = 60,
+                column_title = "AML cohort LK1-LK6 with NHS proteomics status",
+                heatmap_legend_param = list(title = "Call"))
+draw(ht, annotation_legend_list = list(lineage_lgd), merge_legends = TRUE)
+```
+
+```{r donor-table}
+# The donors in oncoprint order with their proteomics status, for reference.
+knitr::kable(donor_meta %>% left_join(md %>% count(donor, run, name = "n_cells") %>% mutate(donor = factor(donor, levels = donor_order)), by = "donor") %>%
+               select(donor, run, category, genotype_group, disease_state, BM_Blast_pct, proteomics_nhs, n_cells, Other_mutations),
+             caption = "Donors in oncoprint order")
+```

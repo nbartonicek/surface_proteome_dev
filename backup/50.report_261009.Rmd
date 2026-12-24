@@ -1,0 +1,805 @@
+---
+title: "Stem/progenitor UMAP: cell types and clusters (resolution 0.8)"
+subtitle: "LK1-LK6, 19 donors (5 normals, 14 AML); slim version of script 44 for fast rendering"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  dsb_cache: "../results/DSB_normalisation/cache"
+  cache40: "../results/cohort_biotin_tp53/cache"
+  # Script 44's cache: the Harmony/UMAP object is read from here, never
+  # rebuilt or overwritten by this script.
+  sp_cache: "../results/stem_progenitor_umap/cache"
+  out_dir: "../results/report_261009"
+  annot_dir: "../annotation"
+  onco_dir: "../results/oncoprint"
+  # HBDN498-TP53 = B-ALL; AWEI486 = removed from cohort (55 mapped cells);
+  # MOLM13 = cell line; normal-CD34-01 = CD34-enriched, not whole marrow
+  # (already excluded in script 40).
+  exclude_donors: !r c("HBDN498-TP53", "AWEI486", "MOLM13", "normal-CD34-01")
+  expected_normals: !r c("normal-01", "normal-02", "HBDN557", "HBDN619", "HBDN601")
+  n_dims: 30
+  # 0.8 chosen in 44.resolution_benchmark (0.3, 0.5, 0.8, 1.2, 1.6 compared):
+  # it is the lowest resolution at which the normal cells separate from the
+  # AML clumps (28 clusters; 0.3 gave 17).
+  cluster_resolution: 0.8
+  # Named groups of resolution-0.8 clusters (section 3). Cluster numbers are
+  # only valid for this resolution and this cached object.
+  # FLT3 HSC extended from cluster 1 to 1, 0, 8, 25 (2026-10-10): 0 = 100%,
+  # 8 = 94%, 25 = 73% FLT3 cells; adds AH6248338 (cluster 0) as a major donor.
+  named_groups: !r list("normal HSC" = "3", "TP53 HSC" = c("4", "5", "12"), "FLT3 HSC" = c("1", "0", "8", "25"), "FLT3/KRAS GMP" = "2")
+  # Genotype group each named group should be dominated by (> 50% of cells);
+  # the render stops if not, e.g. after a re-clustering renumbers clusters.
+  expected_majority: !r c("normal HSC" = "Normal", "TP53 HSC" = "TP53", "FLT3 HSC" = "FLT3", "FLT3/KRAS GMP" = NA)
+  # Section 4 (markers): FindAllMarkers settings, and genes / cells shown in
+  # the heatmap.
+  marker_logfc: 0.25
+  marker_min_pct: 0.1
+  n_top_markers: 10
+  heatmap_cells_per_group: 300
+  n_umap_markers: 3
+  rebuild_markers: FALSE
+  # Section 5 (pseudobulk DE vs normal HSC): a donor x group pseudobulk is
+  # used from this many cells (same floor as script 47's per-cell-type
+  # pseudobulks; small ones are down-weighted by voom quality weights).
+  pb_min_cells: 10
+  fdr_cutoff: 0.05
+  logfc_cutoff: 1
+  # fgsea gene-set size limits and the number of pathways shown per contrast
+  # and direction in the dot plots.
+  gsea_min_size: 15
+  gsea_max_size: 500
+  n_pathways_plot: 8
+  # Section 6 (CITE-seq controls): antibodies plotted (names as in the ADT
+  # matrices; c-Kit = CD117), and the DSB cap: DSB values above it are set to
+  # it so a few very bright cells do not compress the colour scale.
+  cite_markers: !r c("CD34", "CD123", "c-Kit", "biotin")
+  dsb_cap: 2
+  # DSB below this is set to it: negative DSB = at or below the empty-droplet
+  # background, i.e. no signal, so the colour scale runs from "none" (0) to
+  # the cap instead of spending half its range on background noise.
+  dsb_floor: 0
+---
+
+```{r setup, include=FALSE}
+# Same conventions as script 44: every figure is written as a PNG embedded in
+# the HTML and as a PDF in the shared figure folder (prefix "50_") for reuse
+# in slides.
+PDF_DIR <- "../results/figures/pdfs"
+dir.create(PDF_DIR, recursive = TRUE, showWarnings = FALSE)
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 7, dev = c("png", "pdf"), dpi = 150,
+                      fig.path = file.path(PDF_DIR, "50_"))
+
+# Packages: Seurat to read the cached object (and re-call clusters if
+# needed), tidyverse pieces for everything else. harmony and ComplexHeatmap
+# from script 44 are not needed: nothing is re-embedded and there is no
+# oncoprint.
+suppressPackageStartupMessages({
+  library(Seurat); library(SeuratObject)
+  library(dplyr); library(tidyr); library(tibble); library(stringr); library(purrr)
+  library(ggplot2); library(scales); library(readxl); library(patchwork)
+  # Sections 4-5: marker heatmap (ComplexHeatmap), tables (DT), pseudobulk
+  # DE (edgeR + limma-voom, as in script 47) and pathway enrichment (fgsea on
+  # MSigDB Hallmark / Reactome via msigdbr; fgsea is new in this project).
+  library(ComplexHeatmap); library(DT); library(ggrepel); library(edgeR); library(limma); library(fgsea)
+})
+set.seed(1234)
+theme_set(theme_bw(base_size = 12))
+
+# Output folders: this report's own, so script 44's cache is never touched.
+OUT_DIR <- params$out_dir; CACHE_DIR <- file.path(OUT_DIR, "cache"); TAB_DIR <- file.path(OUT_DIR, "tables")
+for (d in c(OUT_DIR, CACHE_DIR, TAB_DIR)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+# Shared bespoke cell type palette (Stromal = grey25) and the lineage
+# grouping lineage_of(); sourced rather than re-declared so every script uses
+# one copy. The file only draws its reference UMAPs when run directly.
+source("lab_archives/7.Benchmarking-cell_type_annotation/00.celltype_palette.R")
+
+# Group colours carried over from script 40 so figures stay comparable.
+run_cols  <- setNames(RColorBrewer::brewer.pal(6, "Dark2"), paste0("LK", 1:6))
+cat_cols  <- c(Cancer = "#E31A1C", Normal = "#2171B5")
+geno_cols <- c(Normal = "#2171B5", TP53 = "#B2182B", FLT3 = "#E08214", `KRAS/NRAS` = "#7B3294", Other = "grey50")
+
+# Zeng pattern names (script 44's palette); only used here to check that the
+# donor-level Zeng labels are valid, as in script 44.
+zeng_cols <- c(`c01 - HSC/MPP` = "#1B7837", `c02 - LMPP` = "#35B7E5", `c03 - Early Lymphoid` = "#2166AC",
+               `c04 - HSC/MEP` = "#A6D854", `c05 - MEP/MkP` = "#BC80BD", `c06 - Erythroid` = "#C51B8A",
+               `c07 - Early Myeloid` = "#E6AB02", `c08 - Intermediate` = "#F16913",
+               `c09 - Intermediate / pDC` = "#8C510A", `c10 - GMP` = "#6A3D9A",
+               `c11 - ProMono` = "#FB9A99", `c12 - Mono` = "#B2182B")
+
+# Draws points in random order so no group is systematically painted on top.
+shuffle_rows <- function(d) d[sample.int(nrow(d)), , drop = FALSE]
+```
+
+# Aim
+
+Today's report. It uses the same cleaned cohort and stem/progenitor UMAP as script 44,
+cut down to the figures needed so it renders quickly:
+
+1. remove HBDN498-TP53, AWEI486 and MOLM13 (and the CD34-enriched normal, as in
+   script 40), leaving exactly five normals: normal-01, normal-02, HBDN557,
+   HBDN619 and HBDN601;
+2. show broad cell type on script 44's stem/progenitor UMAP;
+3. show the clusters at resolution `r params$cluster_resolution` (chosen in
+   `44.resolution_benchmark`), with what each cluster is made of.
+
+# Conclusions
+
+*To be filled in once the figures have been reviewed.*
+
+# 1. Cohort after filtering
+
+```{r cohort}
+# Per-cell metadata for all six runs from report 36's caches - the same
+# source as script 40 (only the metadata table is kept; the ADT matrices are
+# not needed here). Donor annotation from the newest oncoprint table.
+RUNS <- paste0("LK", 1:6)
+md_raw <- bind_rows(lapply(RUNS, function(r) readRDS(file.path(params$dsb_cache, paste0("slim_", r, ".rds")))$md))
+
+onco_files <- sort(list.files(params$onco_dir, pattern = "^AML_cohort_oncoprint_table_.*\\.xlsx$", full.names = TRUE))
+onco <- as.data.frame(read_excel(tail(onco_files, 1), sheet = 1))
+
+# Table of what is removed and why, so the exclusions are visible in the report.
+knitr::kable(onco %>% filter(Donor_ID %in% params$exclude_donors) %>%
+               transmute(donor = Donor_ID, run = Run, category = Sample_category,
+                         reason = recode(Donor_ID, `HBDN498-TP53` = "B-ALL, not AML", AWEI486 = "removed on request (55 mapped cells)",
+                                         MOLM13 = "cell line", `normal-CD34-01` = "CD34-enriched, not whole marrow")),
+             caption = sprintf("Removed before anything is computed (oncoprint table: %s)", basename(tail(onco_files, 1))))
+```
+
+```{r donor-meta}
+# Donor table as in script 40: mutation flags, genotype group with priority
+# TP53 > FLT3 > KRAS/NRAS, clinical fields. Normals get disease state
+# "Healthy" (normal-01 is blank in the oncoprint table); an AML donor with no
+# recorded state is "Unknown" rather than dropped.
+MUT_COLS <- c("TP53", "KRAS_NRAS", "FLT3", "NPM1", "DNMT3A", "Spliceosome", "KMT2A_translocation", "Complex_karyotype")
+donor_meta <- onco %>%
+  filter(!Donor_ID %in% params$exclude_donors) %>%
+  transmute(donor = Donor_ID, category = Sample_category, disease_state = Disease_state, BM_Blast_pct,
+            cell_state_tier = Cell_state_tier, LSC17_score, FAB, ELN,
+            across(all_of(MUT_COLS), ~ !is.na(.x) & .x %in% c("Mutant", "Yes")), Other_mutations) %>%
+  mutate(genotype_group = case_when(category == "Normal" ~ "Normal", TP53 ~ "TP53", FLT3 ~ "FLT3", KRAS_NRAS ~ "KRAS/NRAS", TRUE ~ "Other"),
+         genotype_group = factor(genotype_group, levels = names(geno_cols)),
+         disease_state = case_when(category == "Normal" ~ "Healthy", is.na(disease_state) ~ "Unknown", TRUE ~ disease_state))
+
+# Hard checks: exactly the five requested normals, and no cell line left.
+# These stop the render rather than letting a wrong cohort flow downstream.
+normals <- sort(donor_meta$donor[donor_meta$category == "Normal"])
+if (!setequal(normals, params$expected_normals))
+  stop("Normals in cohort (", paste(normals, collapse = ", "), ") differ from expected (",
+       paste(params$expected_normals, collapse = ", "), ")")
+stopifnot(!any(donor_meta$category == "Cell line"), !"MOLM13" %in% donor_meta$donor)
+
+# Cells: same filters as script 40 (annotated cells of retained donors), plus
+# donor-level annotation and the lineage of each broad cell type.
+md <- md_raw %>% filter(sample_name %in% donor_meta$donor, !is.na(predicted_CellType_Broad)) %>%
+  mutate(donor = sample_name, run = factor(run, levels = RUNS),
+         celltype = factor(predicted_CellType_Broad, levels = intersect(celltype_order, unique(predicted_CellType_Broad))),
+         lineage = lineage_of(predicted_CellType_Broad)) %>%
+  left_join(donor_meta %>% select(donor, category, genotype_group, disease_state), by = "donor")
+stopifnot(!any(is.na(md$category)), setequal(unique(md$donor), donor_meta$donor))
+celltype_cols <- check_palette(md$predicted_CellType_Broad)
+
+# Donor order used everywhere: normals, then TP53, FLT3, KRAS/NRAS, other;
+# within a group by run then name (same rule as script 40).
+donor_order <- donor_meta %>% left_join(md %>% distinct(donor, run), by = "donor") %>%
+  arrange(genotype_group, run, donor) %>% pull(donor)
+
+# % stem/progenitor = stem/progenitor cells / all annotated cells of the
+# donor (Stromal included in the denominator). Computed from the cells
+# actually in this cohort rather than read from the oncoprint table, which
+# used a slightly different QC filter.
+pct_stem_tbl <- md %>% group_by(donor) %>% summarise(n_cells = n(), pct_stem = 100 * mean(lineage == "Stem / progenitor"), .groups = "drop")
+
+# Zeng differentiation pattern per donor from script 40's cache. It is a
+# per-donor classification (each donor's own composition against fixed
+# reference centroids), so removing other donors does not change it.
+zeng <- readRDS(file.path(params$cache40, "zeng_pattern_per_donor.rds"))
+stopifnot(all(zeng$zeng_pattern %in% names(zeng_cols)))
+donor_meta <- donor_meta %>% left_join(pct_stem_tbl, by = "donor") %>%
+  left_join(zeng %>% select(donor, zeng_pattern, zeng_r, pct_GMP), by = "donor") %>%
+  mutate(donor = factor(donor, levels = donor_order)) %>% arrange(donor)
+md <- md %>% left_join(donor_meta %>% transmute(donor = as.character(donor), zeng_pattern), by = "donor")
+
+# Saved to this report's own folder (script 44 writes the shared copies
+# that scripts 45+ read).
+saveRDS(md, file.path(CACHE_DIR, "cohort_cells_md.rds"))
+saveRDS(list(donor_meta = donor_meta, donor_order = donor_order), file.path(CACHE_DIR, "cohort_donor_meta.rds"))
+write.csv(donor_meta, file.path(TAB_DIR, "cohort_donor_meta.csv"), row.names = FALSE)
+
+cat(sprintf("%s cells, %d donors (%d normal, %d AML)\n", comma(nrow(md)), length(donor_order),
+            sum(donor_meta$category == "Normal"), sum(donor_meta$category == "Cancer")))
+```
+
+```{r donor-table}
+# The retained cohort in oncoprint order.
+knitr::kable(donor_meta %>% left_join(md %>% distinct(donor, run) %>% mutate(donor = factor(donor, levels = donor_order)), by = "donor") %>%
+               transmute(donor, run, category, genotype_group, disease_state, BM_Blast_pct, zeng_pattern,
+                         `% stem/progenitor` = round(pct_stem, 1), n_cells),
+             caption = "Retained donors in oncoprint order")
+```
+
+```{r load-umap}
+# Script 44's stem/progenitor object (Harmony + UMAP), read rather than
+# rebuilt - building it is what makes script 44 slow. Deviation from script
+# 44: if the cached clusters were not called at cluster_resolution (script
+# 44 not yet re-run at 0.8), they are re-called here in memory only; the
+# cache is left as it is.
+SUB_PATH <- file.path(params$sp_cache, "stem_progenitor_harmony.rds")
+if (!file.exists(SUB_PATH)) stop("Script 44's object is missing (", SUB_PATH, "): render script 44 first.")
+obj <- readRDS(SUB_PATH)
+if (!identical(obj@misc$sp_cluster_resolution, params$cluster_resolution)) {
+  obj <- FindNeighbors(obj, reduction = "harmony", dims = 1:params$n_dims, verbose = FALSE)
+  obj <- FindClusters(obj, resolution = params$cluster_resolution, cluster.name = "sp_cluster", verbose = FALSE)
+}
+stopifnot(all(colnames(obj) %in% md$cell))
+
+# Per-cell plotting table: UMAP coordinates, cluster and the cohort
+# metadata used by the figures below. Written to this report's folder.
+um <- as.data.frame(Embeddings(obj, "umap")) %>% setNames(c("UMAP1", "UMAP2")) %>% rownames_to_column("cell") %>%
+  mutate(sp_cluster = factor(obj$sp_cluster[cell])) %>%
+  left_join(md %>% select(cell, donor, run, category, genotype_group, celltype), by = "cell") %>%
+  mutate(donor = factor(donor, levels = donor_order), celltype = droplevels(celltype))
+# obj is kept (not removed as before): section 4's FindAllMarkers needs its
+# log-normalised RNA.
+write.csv(um, file.path(TAB_DIR, "stem_progenitor_umap_cells.csv"), row.names = FALSE)
+cat(sprintf("Stem/progenitor compartment: %s cells, %d donors, %d clusters (resolution %g)\n",
+            comma(nrow(um)), n_distinct(um$donor), n_distinct(um$sp_cluster), params$cluster_resolution))
+```
+
+# 2. Stem/progenitor UMAP
+
+```{r umap-helpers}
+# Two plotting helpers (identical to script 44).
+# umap_joint(): all cells coloured by `var`, drawn in random order; optional
+# labels at each level's median position.
+umap_joint <- function(d, var, cols = NULL, title = var, label = FALSE, legend_ncol = 1) {
+  p <- ggplot(shuffle_rows(d), aes(UMAP1, UMAP2, colour = .data[[var]])) + geom_point(size = 0.15, alpha = 0.6) +
+    guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1), ncol = legend_ncol)) +
+    theme_void(base_size = 12) + labs(title = title, colour = NULL)
+  p <- if (is.null(cols)) p + scale_colour_hue() else p + scale_colour_manual(values = cols)
+  if (label) {
+    lab <- d %>% group_by(.data[[var]]) %>% summarise(UMAP1 = median(UMAP1), UMAP2 = median(UMAP2), n = n(), .groups = "drop") %>% filter(n >= 100)
+    p <- p + geom_text(data = lab, aes(UMAP1, UMAP2, label = .data[[var]]), colour = "black", size = 3.2, fontface = "bold", inherit.aes = FALSE)
+  }
+  p
+}
+# umap_facet(): one panel per level of `var`, that level coloured on a grey
+# background of the whole compartment; panel titles carry the cell count.
+umap_facet <- function(d, var, cols = NULL, ncol = 4, title = var) {
+  d <- d %>% add_count(.data[[var]], name = "n_lvl") %>% mutate(panel = sprintf("%s (n=%s)", .data[[var]], comma(n_lvl)))
+  d$panel <- factor(d$panel, levels = unique(d$panel[order(d[[var]])]))
+  p <- ggplot(d, aes(UMAP1, UMAP2)) + geom_point(data = d %>% select(UMAP1, UMAP2), colour = "grey88", size = 0.1) +
+    geom_point(aes(colour = .data[[var]]), size = 0.2, alpha = 0.7, show.legend = FALSE) +
+    facet_wrap(~ panel, ncol = ncol) + theme_void(base_size = 11) +
+    theme(strip.text = element_text(size = 10, face = "bold", margin = margin(b = 3))) + labs(title = title)
+  if (is.null(cols)) p + scale_colour_hue() else p + scale_colour_manual(values = cols)
+}
+```
+
+## Broad cell type
+
+```{r umap-celltype, fig.height=7, fig.width=10}
+# Broad cell type (bespoke palette), labelled at each population's median.
+umap_joint(um, "celltype", celltype_cols, "Broad cell type", label = TRUE)
+```
+
+```{r umap-celltype-facet, fig.height=8, fig.width=13}
+umap_facet(um, "celltype", celltype_cols, ncol = 4, title = "Broad cell type, one panel each")
+```
+
+## Clusters
+
+```{r umap-cluster, fig.height=7, fig.width=9}
+# Louvain clusters on the Harmony embedding (resolution in params).
+umap_joint(um, "sp_cluster", NULL, sprintf("Clusters (resolution %g)", params$cluster_resolution), label = TRUE)
+```
+
+```{r cluster-composition, fig.height=9, fig.width=12}
+# What each cluster is made of: broad cell type, sample type, genotype
+# group and batch, as % of the cluster's cells.
+comp_bar <- function(var, cols, title) um %>% count(sp_cluster, .data[[var]]) %>% group_by(sp_cluster) %>% mutate(pct = 100 * n / sum(n)) %>%
+  ggplot(aes(sp_cluster, pct, fill = .data[[var]])) + geom_col() + scale_fill_manual(values = cols) +
+  labs(x = "cluster", y = "% of cluster", fill = NULL, title = title)
+(comp_bar("celltype", celltype_cols, "Cell type") + comp_bar("category", cat_cols, "Sample type")) /
+  (comp_bar("genotype_group", geno_cols, "Genotype group") + comp_bar("run", run_cols, "Batch"))
+```
+
+# 3. Named cluster groups
+
+Selected resolution-`r params$cluster_resolution` clusters are grouped and named
+by the genotype and cell state that dominate them. All other cells are "other".
+
+| Group | Clusters |
+|---|---|
+`r paste(sprintf("| %s | %s |", names(params$named_groups), sapply(params$named_groups, paste, collapse = ", ")), collapse = "\n")`
+
+```{r named-groups}
+# Cluster -> group lookup; every cluster not listed becomes "other". A
+# cluster listed in two groups would be ambiguous, so that stops the render.
+grp_map <- stack(params$named_groups) %>% transmute(sp_cluster = as.character(values), group = as.character(ind))
+stopifnot(!anyDuplicated(grp_map$sp_cluster), all(grp_map$sp_cluster %in% levels(um$sp_cluster)))
+# Joined on the cluster as character (sp_cluster is a factor in um).
+um <- um %>% mutate(cl_chr = as.character(sp_cluster)) %>% left_join(grp_map, by = c("cl_chr" = "sp_cluster")) %>%
+  mutate(group = factor(replace_na(group, "other"), levels = c(names(params$named_groups), "other"))) %>% select(-cl_chr)
+
+# Group colours: each group takes its genotype colour from geno_cols
+# (normal blue, TP53 red, FLT3 orange, KRAS purple), so the groups read the
+# same as the genotype panels above; "other" is light grey so the named
+# groups stand out.
+group_cols <- c(`normal HSC` = "#2171B5", `TP53 HSC` = "#B2182B", `FLT3 HSC` = "#E08214",
+                `FLT3/KRAS GMP` = "#7B3294", other = "grey85")
+stopifnot(setequal(names(group_cols), levels(um$group)))
+
+# Check that each group is dominated by the genotype its name implies (> 50%
+# of its cells); stops otherwise. FLT3/KRAS GMP is mixed by design (no
+# single expected genotype) and is only reported.
+grp_comp <- um %>% filter(group != "other") %>% count(group, genotype_group) %>%
+  group_by(group) %>% mutate(pct = 100 * n / sum(n)) %>% ungroup()
+for (g in names(params$expected_majority)[!is.na(params$expected_majority)]) {
+  p <- grp_comp %>% filter(group == g, genotype_group == params$expected_majority[[g]]) %>% pull(pct)
+  if (length(p) == 0 || p <= 50) stop(sprintf("'%s' is not majority %s (%.0f%%): cluster numbers may have changed", g, params$expected_majority[[g]], sum(p)))
+}
+knitr::kable(grp_comp %>% mutate(pct = round(pct, 1)) %>% select(-n) %>%
+               pivot_wider(names_from = genotype_group, values_from = pct, values_fill = 0) %>%
+               left_join(um %>% count(group, name = "cells"), by = "group") %>% relocate(cells, .after = group),
+             caption = "Named groups: cells and % of cells per genotype group")
+```
+
+```{r umap-named-groups, fig.height=7, fig.width=10}
+# Named groups on the stem/progenitor UMAP. "other" cells are drawn first
+# (underneath) so the named groups sit on top; each group is labelled at
+# its median position.
+lab <- um %>% filter(group != "other") %>% group_by(group) %>% summarise(UMAP1 = median(UMAP1), UMAP2 = median(UMAP2), .groups = "drop")
+ggplot(bind_rows(um %>% filter(group == "other"), shuffle_rows(um %>% filter(group != "other"))), aes(UMAP1, UMAP2, colour = group)) +
+  geom_point(size = 0.15, alpha = 0.6) +
+  ggrepel::geom_label_repel(data = lab, mapping = aes(UMAP1, UMAP2, label = group), inherit.aes = FALSE,
+                            colour = "black", fill = alpha("white", 0.8), size = 3.5, fontface = "bold",
+                            label.size = 0, min.segment.length = 0, seed = 1) +
+  scale_colour_manual(values = group_cols) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+  theme_void(base_size = 12) + labs(title = sprintf("Named cluster groups (resolution %g)", params$cluster_resolution), colour = NULL)
+```
+
+# 4. Markers of the named groups
+
+FLT3/KRAS GMP is split by donor genotype for the marker test. That gives five marker
+groups: **normal HSC, TP53 HSC, FLT3 HSC, FLT3 GMP** (cluster 2 cells from FLT3
+donors) and **KRAS GMP** (cluster 2 cells from KRAS/NRAS donors). Cluster 2 cells from
+"Other" donors belong to neither half and are left out. Each group is tested against
+the other four together: Seurat `FindAllMarkers`, Wilcoxon test, positive markers
+only, log2FC >= `r params$marker_logfc`, detected in >= `r params$marker_min_pct * 100`%
+of the group's cells.
+
+These are cell-level tests. Each group comes from a few donors, so a marker can
+reflect a donor rather than the cell state, and the p-values are over-confident. Read
+them as descriptive markers, not as tested AML vs normal differences.
+
+```{r marker-groups}
+# Marker group per cell: the named group, with FLT3/KRAS GMP split by donor
+# genotype. Cluster 2 cells of any other genotype (Other, Normal, TP53) and
+# all "other" cells get NA and are not tested.
+marker_levels <- c("normal HSC", "TP53 HSC", "FLT3 HSC", "FLT3 GMP", "KRAS GMP")
+um <- um %>% mutate(marker_group = case_when(
+  group == "FLT3/KRAS GMP" & genotype_group == "FLT3" ~ "FLT3 GMP",
+  group == "FLT3/KRAS GMP" & genotype_group == "KRAS/NRAS" ~ "KRAS GMP",
+  group %in% c("normal HSC", "TP53 HSC", "FLT3 HSC") ~ as.character(group),
+  TRUE ~ NA_character_), marker_group = factor(marker_group, levels = marker_levels))
+
+# Genotype-matched version of the marker group (used by the pseudobulk in
+# section 5 and by script 51): only cells from donors of the group's
+# genotype - normal HSC -> Normal donors, TP53 HSC -> TP53, FLT3 HSC / FLT3
+# GMP -> FLT3, KRAS GMP -> KRAS/NRAS.
+pb_geno <- c(`normal HSC` = "Normal", `TP53 HSC` = "TP53", `FLT3 HSC` = "FLT3", `FLT3 GMP` = "FLT3", `KRAS GMP` = "KRAS/NRAS")
+um <- um %>% mutate(pb_group = factor(ifelse(!is.na(marker_group) & as.character(genotype_group) == pb_geno[as.character(marker_group)],
+                                             as.character(marker_group), NA_character_), levels = marker_levels))
+
+# Per-cell group table exported for later scripts (51 reads it instead of
+# re-deriving the groups), with the group definition it was made from.
+saveRDS(list(cells = um %>% select(cell, donor, run, category, genotype_group, celltype, sp_cluster, group, marker_group, pb_group),
+             named_groups = params$named_groups, cluster_resolution = params$cluster_resolution),
+        file.path(CACHE_DIR, "named_group_cells.rds"))
+write.csv(um %>% select(cell, donor, category, genotype_group, celltype, sp_cluster, group, marker_group, pb_group),
+          file.path(TAB_DIR, "named_group_cells.csv"), row.names = FALSE)
+
+# Colours: the group colours above, with the GMP half of FLT3 a darker
+# orange than FLT3 HSC so the two FLT3 groups can be told apart.
+marker_cols <- c(`normal HSC` = "#2171B5", `TP53 HSC` = "#B2182B", `FLT3 HSC` = "#E08214",
+                 `FLT3 GMP` = "#8C510A", `KRAS GMP` = "#7B3294")
+
+knitr::kable(um %>% filter(group == "FLT3/KRAS GMP") %>% count(genotype_group, name = "cells") %>%
+               mutate(marker_group = case_when(genotype_group == "FLT3" ~ "FLT3 GMP", genotype_group == "KRAS/NRAS" ~ "KRAS GMP", TRUE ~ "left out")),
+             caption = "Cluster 2 (FLT3/KRAS GMP) split by donor genotype")
+knitr::kable(um %>% filter(!is.na(marker_group)) %>% count(marker_group, name = "cells") %>%
+               left_join(um %>% filter(!is.na(marker_group)) %>% group_by(marker_group) %>%
+                           summarise(donors = n_distinct(donor), .groups = "drop"), by = "marker_group"),
+             caption = "Marker groups: cells and contributing donors")
+```
+
+```{r find-markers}
+# FindAllMarkers on the marker-group cells only (identities = marker group),
+# on the log-normalised RNA data layer. Seurat uses presto's fast Wilcoxon
+# when installed. Cached in this report's folder together with the group
+# definition and settings it was computed from; recomputed automatically
+# when any of them change (or with rebuild_markers: TRUE).
+MARK_PATH <- file.path(CACHE_DIR, "named_group_markers.rds")
+mark_key <- list(groups = params$named_groups, logfc = params$marker_logfc, min_pct = params$marker_min_pct)
+mark_stale <- !file.exists(MARK_PATH) || params$rebuild_markers || !identical(attr(readRDS(MARK_PATH), "key"), mark_key)
+if (mark_stale) {
+  mk_cells <- um$cell[!is.na(um$marker_group)]
+  sub <- subset(obj, cells = mk_cells)
+  Idents(sub) <- factor(um$marker_group[match(colnames(sub), um$cell)], levels = marker_levels)
+  markers <- FindAllMarkers(sub, assay = "RNA", only.pos = TRUE, logfc.threshold = params$marker_logfc,
+                            min.pct = params$marker_min_pct, verbose = FALSE)
+  rm(sub); invisible(gc(verbose = FALSE))
+  attr(markers, "key") <- mark_key
+  saveRDS(markers, MARK_PATH)
+}
+markers <- readRDS(MARK_PATH) %>% mutate(cluster = factor(cluster, levels = marker_levels))
+write.csv(markers, file.path(TAB_DIR, "named_group_markers.csv"), row.names = FALSE)
+
+# Top n per group: significant (adjusted p < 0.05), ranked by log2FC. A gene
+# can be a top marker of more than one group; it is kept once, under the
+# group where its log2FC is highest, so the heatmap rows are unique.
+top <- markers %>% filter(p_val_adj < 0.05) %>% group_by(cluster) %>%
+  slice_max(avg_log2FC, n = params$n_top_markers, with_ties = FALSE) %>% ungroup() %>%
+  group_by(gene) %>% slice_max(avg_log2FC, n = 1, with_ties = FALSE) %>% ungroup() %>% arrange(cluster, desc(avg_log2FC))
+knitr::kable(markers %>% filter(p_val_adj < 0.05) %>% count(cluster, name = "significant_markers") %>%
+               left_join(top %>% count(cluster, name = "in_heatmap"), by = "cluster"),
+             caption = sprintf("Positive markers per group (adjusted p < 0.05) and the top %d shown in the heatmap", params$n_top_markers))
+DT::datatable(markers %>% filter(p_val_adj < 0.05) %>% arrange(cluster, desc(avg_log2FC)) %>%
+                transmute(group = cluster, gene, avg_log2FC = round(avg_log2FC, 2), pct_in_group = pct.1, pct_in_rest = pct.2, p_val_adj = signif(p_val_adj, 3)),
+              rownames = FALSE, filter = "top", options = list(pageLength = 15), caption = "All significant positive markers")
+```
+
+```{r marker-heatmap, fig.height=11, fig.width=12}
+# Heatmap of the joint top markers: up to heatmap_cells_per_group random
+# cells per group (so the large groups do not dominate), log-normalised
+# expression scaled per gene (z-score across the shown cells, clipped at
+# +/-2.5). Rows grouped by the group they mark, columns by marker group.
+set.seed(1234)
+hm_cells <- um %>% filter(!is.na(marker_group)) %>% group_by(marker_group) %>%
+  slice_sample(n = params$heatmap_cells_per_group) %>% ungroup()
+expr <- as.matrix(LayerData(obj, assay = "RNA", layer = "data")[top$gene, hm_cells$cell])
+z <- t(scale(t(expr))); z[is.na(z)] <- 0; z <- pmin(pmax(z, -2.5), 2.5)
+ha <- HeatmapAnnotation(group = hm_cells$marker_group, col = list(group = marker_cols), show_annotation_name = FALSE)
+ra <- rowAnnotation(marks = top$cluster, col = list(marks = marker_cols), show_legend = FALSE, show_annotation_name = FALSE)
+draw(Heatmap(z, name = "z-score", cluster_rows = FALSE, cluster_columns = FALSE, show_column_names = FALSE,
+             column_split = hm_cells$marker_group, row_split = top$cluster, top_annotation = ha, left_annotation = ra,
+             row_names_gp = grid::gpar(fontsize = 8), row_title_gp = grid::gpar(fontsize = 9), column_title_gp = grid::gpar(fontsize = 10),
+             col = circlize::colorRamp2(c(-2.5, 0, 2.5), c("#2166AC", "white", "#B2182B")),
+             # use_raster = FALSE: ComplexHeatmap's rasteriser goes through
+             # magick, which crashed when knitting to png + pdf; at ~1,500
+             # columns the vector heatmap is small enough.
+             column_title = NULL, use_raster = FALSE))
+```
+
+## Top markers on the UMAP
+
+```{r marker-umaps, fig.height=22, fig.width=13}
+# Top n_umap_markers genes per marker group (from the heatmap list, so each
+# gene appears once), one UMAP per gene over the whole compartment:
+# log-normalised expression, cells drawn in order of expression so the
+# expressing cells sit on top. Panel title = gene and the group it marks.
+umap_genes <- top %>% group_by(cluster) %>% slice_head(n = params$n_umap_markers) %>% ungroup()
+gexpr <- LayerData(obj, assay = "RNA", layer = "data")[umap_genes$gene, um$cell, drop = FALSE]
+plots <- map(seq_len(nrow(umap_genes)), function(i) {
+  d <- um %>% select(UMAP1, UMAP2) %>% mutate(expr = as.numeric(gexpr[umap_genes$gene[i], ])) %>% arrange(expr)
+  ggplot(d, aes(UMAP1, UMAP2, colour = expr)) + geom_point(size = 0.1) +
+    scale_colour_gradientn(colours = c("grey88", "#FEE08B", "#F46D43", "#A50026"), name = NULL) +
+    theme_void(base_size = 10) +
+    labs(title = umap_genes$gene[i], subtitle = sprintf("marks %s", umap_genes$cluster[i])) +
+    theme(plot.title = element_text(face = "bold", colour = marker_cols[[as.character(umap_genes$cluster[i])]]),
+          legend.key.width = unit(0.25, "cm"))
+})
+wrap_plots(plots, ncol = 3)
+```
+
+# 5. Pseudobulk DE of each group vs normal HSC
+
+Each AML marker group is compared with normal HSC on **donor pseudobulks**: one
+library per donor and group, summed from raw RNA counts. Donors, not cells, are the
+replicates. To keep each side clean, only cells from donors of the matching genotype
+are used: normal-donor cells for normal HSC, TP53 donors for TP53 HSC, FLT3 donors for
+FLT3 HSC and FLT3 GMP, KRAS/NRAS donors for KRAS GMP. A pseudobulk needs at least
+`r params$pb_min_cells` cells.
+
+Each contrast is fitted on its own, normal HSC plus that group only, so no donor
+appears twice in a fit. FLT3 donors contribute to both FLT3 HSC and FLT3 GMP. The fit
+uses limma-voom with sample quality weights, the same as script 47, so pseudobulks
+built from few cells are down-weighted. Significant = FDR < `r params$fdr_cutoff`
+and |log2FC| >= `r params$logfc_cutoff`.
+
+**Caveats:**
+- Very few donors per side. Normal HSC is dominated by HBDN557, and the GMP groups
+  rest mostly on one donor each.
+- The GMP groups are compared with normal **HSC**, so their differences include the
+  HSC to GMP differentiation programme as well as the leukaemia.
+
+```{r pb-build}
+# Pseudobulk group per cell: marker group restricted to donors of the
+# matching genotype (normal HSC -> Normal donors, etc.).
+pb_geno <- c(`normal HSC` = "Normal", `TP53 HSC` = "TP53", `FLT3 HSC` = "FLT3", `FLT3 GMP` = "FLT3", `KRAS GMP` = "KRAS/NRAS")
+pbc <- um %>% filter(!is.na(marker_group), as.character(genotype_group) == pb_geno[as.character(marker_group)]) %>%
+  mutate(sample = paste(marker_group, donor, sep = "||"))
+
+# Same unannotated-gene regex as scripts 40, 45 and 47.
+UNANNOTATED <- "^(ENSG|AC[0-9]+[.]|AL[0-9]+[.]|AP[0-9]+[.]|LINC[0-9]|RP[0-9]+-|MIR[0-9]|SNOR[AD]|Z[0-9]{5}[.]|[A-Z]+[0-9]+[.][0-9]+$)"
+counts <- LayerData(obj, assay = "RNA", layer = "counts")[, pbc$cell]
+counts <- counts[!grepl(UNANNOTATED, rownames(counts)), ]
+S <- Matrix::sparse.model.matrix(~ 0 + s, data.frame(s = factor(pbc$sample)))
+pb <- as.matrix(counts %*% S); colnames(pb) <- sub("^s", "", colnames(pb))
+pb_meta <- pbc %>% count(sample, marker_group, donor, name = "n_cells") %>% slice(match(colnames(pb), sample)) %>%
+  mutate(used = n_cells >= params$pb_min_cells)
+stopifnot(identical(pb_meta$sample, colnames(pb)))
+rm(counts); invisible(gc(verbose = FALSE))
+
+knitr::kable(pb_meta %>% arrange(marker_group, desc(n_cells)) %>% select(marker_group, donor, n_cells, used),
+             caption = sprintf("Donor pseudobulks per group; used = at least %d cells", params$pb_min_cells))
+```
+
+```{r pb-de}
+# One limma-voom fit per AML group: normal HSC + that group, ~ group.
+# Two-step voomWithQualityWeights as in script 47 (without donor blocking -
+# no donor appears twice within a fit). A contrast needs >= 2 usable donors
+# on each side, otherwise it is skipped and said so.
+aml_groups <- setdiff(marker_levels, "normal HSC")
+de <- list(); de_sum <- list()
+for (g in aml_groups) {
+  m <- pb_meta %>% filter(used, marker_group %in% c("normal HSC", g)) %>%
+    mutate(grp = factor(ifelse(marker_group == g, "AML", "normal"), levels = c("normal", "AML")))
+  n_aml <- sum(m$grp == "AML"); n_norm <- sum(m$grp == "normal")
+  if (n_aml < 2 || n_norm < 2) { de_sum[[g]] <- tibble(contrast = g, AML_donors = n_aml, normal_donors = n_norm, genes_tested = NA, up = NA, down = NA, note = "skipped: < 2 donors on a side"); next }
+  design <- model.matrix(~ grp, m)
+  y <- DGEList(pb[, m$sample, drop = FALSE]); y <- y[filterByExpr(y, group = m$grp), , keep.lib.sizes = FALSE]; y <- calcNormFactors(y)
+  v <- voomWithQualityWeights(y, design)
+  fit <- eBayes(lmFit(v, design), robust = TRUE)
+  de[[g]] <- topTable(fit, coef = "grpAML", number = Inf) %>% rownames_to_column("gene") %>% rename(FDR = adj.P.Val) %>% mutate(contrast = g)
+  d <- de[[g]]
+  de_sum[[g]] <- tibble(contrast = g, AML_donors = n_aml, normal_donors = n_norm, genes_tested = nrow(d),
+                        up = sum(d$FDR < params$fdr_cutoff & d$logFC >= params$logfc_cutoff),
+                        down = sum(d$FDR < params$fdr_cutoff & d$logFC <= -params$logfc_cutoff),
+                        note = ifelse(n_aml == 2 && min(m$n_cells[m$grp == "AML"]) < 50, "second AML donor has < 50 cells", ""))
+  write.csv(d, file.path(TAB_DIR, sprintf("pseudobulk_DE_%s_vs_normal_HSC.csv", str_replace_all(g, "[^A-Za-z0-9]+", "_"))), row.names = FALSE)
+}
+saveRDS(de, file.path(CACHE_DIR, "pseudobulk_DE_vs_normal_HSC.rds"))
+knitr::kable(bind_rows(de_sum), format.args = list(big.mark = ","),
+             caption = sprintf("Pseudobulk DE vs normal HSC: FDR < %g and |log2FC| >= %g (up = higher in the AML group)", params$fdr_cutoff, params$logfc_cutoff))
+```
+
+## Volcano plots
+
+```{r pb-volcano, fig.height=12, fig.width=13}
+# One volcano per contrast (script 45 style): significant genes coloured,
+# the 12 strongest each way labelled.
+vol <- function(d, title) {
+  d <- d %>% mutate(sig = case_when(FDR < params$fdr_cutoff & logFC >= params$logfc_cutoff ~ "up in AML",
+                                    FDR < params$fdr_cutoff & logFC <= -params$logfc_cutoff ~ "down in AML", TRUE ~ "ns"))
+  ggplot(d, aes(logFC, -log10(FDR), colour = sig)) + geom_point(size = 0.6, alpha = 0.7) +
+    geom_text_repel(data = d %>% filter(sig != "ns") %>% group_by(sig) %>% slice_min(FDR, n = 12, with_ties = FALSE) %>% ungroup(),
+                    aes(label = gene), size = 2.8, max.overlaps = 60, colour = "black") +
+    scale_colour_manual(values = c(`up in AML` = "firebrick3", `down in AML` = "steelblue4", ns = "grey70")) +
+    geom_vline(xintercept = c(-1, 1) * params$logfc_cutoff, linetype = 3) + geom_hline(yintercept = -log10(params$fdr_cutoff), linetype = 3) +
+    labs(title = title, x = "log2 fold change (AML group / normal HSC)", y = "-log10 FDR", colour = NULL)
+}
+wrap_plots(imap(de, ~ vol(.x, sprintf("%s vs normal HSC", .y))), ncol = 2) + plot_layout(guides = "collect")
+```
+
+```{r pb-tables}
+# Significant genes of every contrast in one searchable table.
+DT::datatable(bind_rows(de) %>% filter(FDR < params$fdr_cutoff, abs(logFC) >= params$logfc_cutoff) %>% arrange(contrast, FDR) %>%
+                transmute(contrast, gene, logFC = round(logFC, 2), AveExpr = round(AveExpr, 2), FDR = signif(FDR, 3)),
+              rownames = FALSE, filter = "top", options = list(pageLength = 15), caption = "Significant genes, all contrasts")
+```
+
+## Pathway analysis (GSEA)
+
+Pre-ranked GSEA (fgsea) on every tested gene, ranked by the limma moderated t
+statistic, against MSigDB **Hallmark** and **Reactome**. Positive NES = the pathway is
+higher in the AML group than in normal HSC. Because GSEA uses all genes, it gives
+pathways even for contrasts with few significant genes. Pathways with adjusted
+p < `r params$fdr_cutoff` are reported.
+
+```{r gsea}
+# Gene sets from msigdbr (offline copy shipped with the package), as named
+# lists of gene symbols.
+gs_list <- function(...) msigdbr::msigdbr(species = "Homo sapiens", ...) %>% distinct(gs_name, gene_symbol) %>%
+  { split(.$gene_symbol, .$gs_name) }
+gene_sets <- list(Hallmark = gs_list(collection = "H"), Reactome = gs_list(collection = "C2", subcollection = "CP:REACTOME"))
+
+# fgsea per contrast and collection; seeded, as fgsea's p values come from
+# permutations. leadingEdge is collapsed to a string for the tables.
+set.seed(1234)
+gsea <- imap_dfr(de, function(d, g) {
+  ranks <- d %>% filter(!is.na(t)) %>% distinct(gene, .keep_all = TRUE) %>% { setNames(.$t, .$gene) } %>% sort(decreasing = TRUE)
+  imap_dfr(gene_sets, ~ fgsea(pathways = .x, stats = ranks, minSize = params$gsea_min_size, maxSize = params$gsea_max_size) %>%
+             as_tibble() %>% mutate(collection = .y, contrast = g))
+}) %>% mutate(leadingEdge = map_chr(leadingEdge, paste, collapse = ","),
+              pathway_label = str_remove(pathway, "^(HALLMARK|REACTOME)_") %>% str_replace_all("_", " ") %>% str_to_sentence() %>% str_trunc(60))
+write.csv(gsea, file.path(TAB_DIR, "pseudobulk_GSEA_vs_normal_HSC.csv"), row.names = FALSE)
+knitr::kable(gsea %>% filter(padj < params$fdr_cutoff) %>% count(contrast, collection, direction = ifelse(NES > 0, "up in AML", "down in AML")) %>%
+               pivot_wider(names_from = direction, values_from = n, values_fill = 0),
+             caption = sprintf("Significant pathways (padj < %g) per contrast", params$fdr_cutoff))
+```
+
+```{r gsea-dotplot, fig.height=12, fig.width=12, results="asis"}
+# Dot plot per collection: for each contrast the n_pathways_plot strongest
+# significant pathways up and down (by NES), shown across all contrasts so
+# shared and group-specific pathways can be compared. Colour = NES, size =
+# -log10 padj; empty = not significant in that contrast.
+for (cl in names(gene_sets)) {
+  sig <- gsea %>% filter(collection == cl, padj < params$fdr_cutoff)
+  if (nrow(sig) == 0) { cat(sprintf("\n\nNo significant %s pathways.\n\n", cl)); next }
+  keep <- sig %>% group_by(contrast, up = NES > 0) %>% slice_max(abs(NES), n = params$n_pathways_plot, with_ties = FALSE) %>% ungroup() %>% pull(pathway) %>% unique()
+  pd <- sig %>% filter(pathway %in% keep) %>% mutate(contrast = factor(contrast, levels = aml_groups))
+  ord <- pd %>% group_by(pathway_label) %>% summarise(m = mean(NES), .groups = "drop") %>% arrange(m) %>% pull(pathway_label)
+  cat(sprintf("\n\n### %s\n\n", cl))
+  print(ggplot(pd, aes(contrast, factor(pathway_label, levels = ord), colour = NES, size = -log10(padj))) + geom_point() +
+          scale_colour_gradient2(low = "#2166AC", mid = "grey90", high = "#B2182B", midpoint = 0) +
+          scale_size_continuous(range = c(1.5, 6), name = "-log10 padj") + scale_x_discrete(drop = FALSE) +
+          labs(x = NULL, y = NULL, title = sprintf("%s pathways vs normal HSC (padj < %g)", cl, params$fdr_cutoff)) +
+          theme(axis.text.x = element_text(angle = 30, hjust = 1), axis.text.y = element_text(size = 8)))
+  cat("\n\n")
+}
+```
+
+```{r gsea-table}
+DT::datatable(gsea %>% filter(padj < params$fdr_cutoff) %>% arrange(contrast, collection, desc(abs(NES))) %>%
+                transmute(contrast, collection, pathway = pathway_label, NES = round(NES, 2), padj = signif(padj, 3), size, leadingEdge = str_trunc(leadingEdge, 80)),
+              rownames = FALSE, filter = "top", options = list(pageLength = 15, scrollX = TRUE), caption = "Significant pathways, all contrasts")
+```
+
+# 6. CITE-seq controls on the UMAP
+
+The stem/progenitor surface markers CD34, CD123 (IL3RA) and c-Kit (CD117), plus the
+biotin tag, are shown on the same UMAP as a check that the RNA-based compartment
+and clusters agree with surface protein. Two normalisations are shown:
+
+- **CLR:** per cell, log(1 + count) centred on the cell's mean over all 185
+  antibodies (the same definition as script 36). It has no background
+  correction, so the values are relative.
+- **DSB:** the per-run DSB values from script 36, background-corrected using
+  empty droplets. Values above `r params$dsb_cap` are set to `r params$dsb_cap`,
+  and values below `r params$dsb_floor` (background) to `r params$dsb_floor`.
+
+```{r cite-load}
+# Per-run caches from script 36 (raw ADT counts + per-run DSB, cells named
+# LK<n>_<barcode>-1 like the UMAP table). Only the compartment cells and the
+# chosen antibodies are kept. CLR uses every antibody of the cell, so it is
+# computed on the full per-run matrix before subsetting the rows.
+cite <- map(paste0("LK", 1:6), function(r) {
+  x <- readRDS(file.path(params$dsb_cache, paste0("slim_", r, ".rds")))
+  keep <- intersect(colnames(x$adt), um$cell)
+  stopifnot(all(params$cite_markers %in% rownames(x$adt)), all(params$cite_markers %in% rownames(x$dsb)))
+  L <- log1p(as.matrix(x$adt[, keep, drop = FALSE]))
+  clr <- t(t(L) - colMeans(L))[params$cite_markers, , drop = FALSE]
+  # All antibodies' DSB is kept for the CITE-seq marker test further down.
+  list(clr = clr, dsb = x$dsb[, keep, drop = FALSE])
+})
+stopifnot(length(unique(map(cite, ~ rownames(.x$dsb)))) == 1)
+clr_mat <- do.call(cbind, map(cite, "clr")); dsb_all <- do.call(cbind, map(cite, "dsb")); rm(cite); invisible(gc(verbose = FALSE))
+dsb_mat <- dsb_all[params$cite_markers, , drop = FALSE]
+cat(sprintf("%s of %s compartment cells have ADT values\n", comma(ncol(clr_mat)), comma(nrow(um))))
+```
+
+```{r cite-helper}
+# One UMAP per antibody: cells without ADT values in light grey underneath,
+# the rest drawn in order of value so the brightest cells sit on top.
+cite_umap <- function(mat, marker, title_suffix, limits = NULL) {
+  d <- um %>% select(cell, UMAP1, UMAP2) %>% mutate(value = mat[marker, ][cell])
+  ggplot(d %>% filter(!is.na(value)) %>% arrange(value), aes(UMAP1, UMAP2, colour = value)) +
+    geom_point(data = d %>% filter(is.na(value)), colour = "grey92", size = 0.1) + geom_point(size = 0.1) +
+    # viridis (perceptually even): with most progenitors positive for these
+    # antibodies, a grey->red ramp saturated; viridis keeps the mid-levels
+    # distinguishable.
+    scale_colour_viridis_c(option = "D", limits = limits, name = NULL) +
+    theme_void(base_size = 11) + labs(title = marker, subtitle = title_suffix) +
+    theme(plot.title = element_text(face = "bold"), legend.key.width = unit(0.25, "cm"))
+}
+```
+
+## CLR
+
+```{r cite-clr, fig.height=10, fig.width=11}
+wrap_plots(map(params$cite_markers, ~ cite_umap(clr_mat, .x, "CLR")), ncol = 2)
+```
+
+## DSB (`r params$dsb_floor` to `r params$dsb_cap`)
+
+```{r cite-dsb, fig.height=10, fig.width=11}
+# Floor and cap applied to the plotted values only; the cached DSB is
+# unchanged. Same fixed 0-2 scale on every panel, so markers are comparable.
+dsb_capped <- pmax(pmin(dsb_mat, params$dsb_cap), params$dsb_floor)
+wrap_plots(map(params$cite_markers, ~ cite_umap(dsb_capped, .x, sprintf("DSB, set to %g-%g", params$dsb_floor, params$dsb_cap),
+                                                limits = c(params$dsb_floor, params$dsb_cap))), ncol = 2)
+```
+
+## CITE-seq markers of the named groups
+
+This is the same analysis as the RNA markers in section 4, run on surface protein.
+It uses the same five marker groups, each tested against the other four
+together (Wilcoxon), with positive markers only. The values are per-run
+**DSB, uncapped**. The cap above is for display only.
+
+The effect size is the **difference in mean DSB** (group minus the rest), not a log2
+fold change, because DSB is already on a log-like, background-corrected scale.
+Isotype controls are left out, and biotin is kept. The same caveat applies as for the
+RNA markers: these are cell-level tests on a few donors per group, so they describe
+the groups rather than test them.
+
+```{r cite-markers}
+# Antibodies tested: everything except the isotype controls (Mouse/Rat/
+# Armenian hamster Ig isotypes and IgG-Fc). Antibodies against real
+# immunoglobulin targets (IgM, IgD, IgE, light chains) are kept. The DSB
+# matrices write names with "-" (IgG-Fc, Mouse-IgG1) where the antibody
+# table uses "_", so the regex accepts either.
+ISOTYPE <- "^((Mouse|Rat|Armenian)[-_].*Ig.*|IgG[-_]Fc)$"
+adt_keep <- rownames(dsb_all)[!grepl(ISOTYPE, rownames(dsb_all))]
+cat("Isotype controls left out:", paste(setdiff(rownames(dsb_all), adt_keep), collapse = ", "), "\n")
+
+# One-vs-rest Wilcoxon rank-sum per marker group, written out in base R (the
+# same test FindAllMarkers runs; FindAllMarkers itself is not used because
+# its log2FC assumes log-normalised counts, which DSB is not, and presto is
+# not installed everywhere this report is rendered). Per antibody the cells
+# are ranked once; for each group U = rank sum in group - n1(n1+1)/2,
+# AUC = U / (n1 n2), and the two-sided p value uses the normal approximation
+# with tie correction (as wilcox.test(exact = FALSE, correct = FALSE)).
+# delta_dsb = mean in group - mean in the rest. padj is BH within each group.
+wilcox_ovr <- function(X, grp) {
+  grp <- as.character(grp); N <- ncol(X)
+  map_dfr(rownames(X), function(a) {
+    x <- X[a, ]; r <- rank(x); ties <- table(x)
+    tie_corr <- sum(ties^3 - ties) / (N * (N - 1))
+    map_dfr(sort(unique(grp)), function(g) {
+      i <- grp == g; n1 <- sum(i); n2 <- N - n1
+      U <- sum(r[i]) - n1 * (n1 + 1) / 2
+      sd_u <- sqrt(n1 * n2 / 12 * ((N + 1) - tie_corr))
+      tibble(adt = a, group = g, delta_dsb = mean(x[i]) - mean(x[!i]), mean_dsb_group = mean(x[i]),
+             auc = U / (n1 * n2), pval = 2 * pnorm(-abs((U - n1 * n2 / 2) / sd_u)))
+    })
+  })
+}
+mk_cells <- um %>% filter(!is.na(marker_group), cell %in% colnames(dsb_all))
+adt_markers <- wilcox_ovr(dsb_all[adt_keep, mk_cells$cell], mk_cells$marker_group) %>%
+  group_by(group) %>% mutate(padj = p.adjust(pval, "BH")) %>% ungroup() %>%
+  mutate(group = factor(group, levels = marker_levels))
+write.csv(adt_markers, file.path(TAB_DIR, "named_group_cite_markers.csv"), row.names = FALSE)
+
+# Top n per group, as for the genes: positive and significant, ranked by
+# delta DSB; an antibody in several groups' top lists is kept once, under
+# the group where its delta is largest.
+top_adt <- adt_markers %>% filter(padj < 0.05, delta_dsb > 0) %>% group_by(group) %>%
+  slice_max(delta_dsb, n = params$n_top_markers, with_ties = FALSE) %>% ungroup() %>%
+  group_by(adt) %>% slice_max(delta_dsb, n = 1, with_ties = FALSE) %>% ungroup() %>% arrange(group, desc(delta_dsb))
+knitr::kable(adt_markers %>% filter(padj < 0.05, delta_dsb > 0) %>% count(group, name = "significant_positive") %>%
+               left_join(top_adt %>% count(group, name = "in_heatmap"), by = "group"),
+             caption = sprintf("CITE-seq: positive markers per group (padj < 0.05, delta DSB > 0) and the top %d shown in the heatmap", params$n_top_markers))
+DT::datatable(adt_markers %>% filter(padj < 0.05, delta_dsb > 0) %>% arrange(group, desc(delta_dsb)) %>%
+                mutate(across(c(delta_dsb, mean_dsb_group, auc), ~ round(.x, 2)), padj = signif(padj, 3)) %>% select(-pval),
+              rownames = FALSE, filter = "top", options = list(pageLength = 15), caption = "All significant positive CITE-seq markers")
+```
+
+```{r cite-marker-heatmap, fig.height=10, fig.width=12}
+# Same layout and the same sampled cells as the RNA marker heatmap
+# (hm_cells, section 4), so the two can be read side by side: DSB scaled per
+# antibody across the shown cells (z-score, clipped at +/-2.5).
+adt_expr <- dsb_all[top_adt$adt, hm_cells$cell, drop = FALSE]
+z_adt <- t(scale(t(adt_expr))); z_adt[is.na(z_adt)] <- 0; z_adt <- pmin(pmax(z_adt, -2.5), 2.5)
+ha <- HeatmapAnnotation(group = hm_cells$marker_group, col = list(group = marker_cols), show_annotation_name = FALSE)
+ra <- rowAnnotation(marks = top_adt$group, col = list(marks = marker_cols), show_legend = FALSE, show_annotation_name = FALSE)
+draw(Heatmap(z_adt, name = "z-score\n(DSB)", cluster_rows = FALSE, cluster_columns = FALSE, show_column_names = FALSE,
+             column_split = hm_cells$marker_group, row_split = top_adt$group, top_annotation = ha, left_annotation = ra,
+             row_names_gp = grid::gpar(fontsize = 9), row_title_gp = grid::gpar(fontsize = 9), column_title_gp = grid::gpar(fontsize = 10),
+             col = circlize::colorRamp2(c(-2.5, 0, 2.5), c("#2166AC", "white", "#B2182B")),
+             column_title = NULL, use_raster = FALSE))  # same magick issue as the RNA heatmap
+```
+
+```{r session}
+sessionInfo()
+```

@@ -1,0 +1,749 @@
+---
+title: "ADTnorm parameter trial on LK1-LK6"
+subtitle: "Can ADTnorm's peak detection be made to work on this ADT depth? A/B grid, annotation-based triage, full-panel run and report-36 metrics"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  dsb_cache: "../results/DSB_normalisation/cache"
+  dsb_tables: "../results/DSB_normalisation/tables"
+  out_dir: "../results/ADTnorm_parameter_trial"
+  annot_dir: "../annotation"
+  onco_dir: "../results/oncoprint"
+  exclude_donors: !r c("HBDN498-TP53", "normal-CD34-01", "MOLM13")
+  reference_celltypes: !r c("CD4 Memory T", "CD8 Memory T", "Naive T", "NK", "B", "Late Erythroid")
+  min_cells: 20
+  # Lineage markers with a known positive population, used for the grid
+  # and the triage.
+  key_markers: !r c("CD3", "CD4", "CD8", "CD19", "CD14", "CD16", "CD33", "CD34", "CD38", "CD45", "NCAM", "CD123", "c-Kit", "HLA-DR")
+  # Triage thresholds: a population counts as present from this share of
+  # the donor's cells, as separable in raw counts from this AUROC, and as
+  # dominant from this share.
+  triage_min_frac: 0.01
+  triage_min_auroc: 0.7
+  triage_dominant_frac: 0.5
+  rebuild: FALSE
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 7, dev = "png", dpi = 150)
+
+suppressPackageStartupMessages({
+  library(dplyr); library(tidyr); library(tibble); library(stringr); library(purrr)
+  library(ggplot2); library(scales); library(readxl); library(DT); library(patchwork)
+  library(Matrix)
+})
+
+set.seed(1234)
+theme_set(theme_bw(base_size = 12))
+
+OUT_DIR   <- params$out_dir
+CACHE_DIR <- file.path(OUT_DIR, "cache")
+FIG_DIR   <- file.path(OUT_DIR, "figures")
+TAB_DIR   <- file.path(OUT_DIR, "tables")
+for (d in c(OUT_DIR, CACHE_DIR, FIG_DIR, TAB_DIR)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+PALETTE_PATH <- file.path(params$annot_dir, "celltype_color_palette.rds")
+celltype_palette <- if (file.exists(PALETTE_PATH)) readRDS(PALETTE_PATH) else list()
+celltype_cols  <- c(celltype_palette$celltype_cols, "Stromal" = "grey25")
+celltype_cols["B"] <- "#33A02C"
+celltype_order <- unique(c(celltype_palette$celltype_order, "Stromal"))
+run_cols <- setNames(RColorBrewer::brewer.pal(6, "Dark2"), paste0("LK", 1:6))
+cat_cols <- c(Cancer = "#E31A1C", Normal = "#2171B5")
+```
+
+# Aim
+
+Reports 36 and 37 found that ADTnorm with default settings finds no positive
+peak for most lineage markers in most donors of this cohort, and attributed
+that to ADT depth. Before that conclusion stands, the parameters ADTnorm
+provides for exactly this situation are tried systematically:
+
+- an A/B grid over `multi_sample_per_batch`, `peak_type`, `lower_peak_thres`,
+  bandwidth and `exclude_zeroes` on 14 lineage markers, one change at a time;
+- a triage of every marker x donor still without a positive peak, using the
+  RNA/CITE cell annotation as ground truth: is the expected-positive
+  population absent, a weak minority that peak detection misses, or a
+  dominant single positive mode that needs `positive_peak`;
+- a full-panel run with the best configuration and the `positive_peak` list
+  the triage produces;
+- the report-36 metrics on that output: run effect in reference populations,
+  run mixing, and whether AML-vs-normal contrasts survive.
+
+# Conclusions
+
+*To be filled in once the analysis is complete.*
+
+# Inputs
+
+```{r inputs}
+# Raw ADT counts and annotation from report 36's caches; excluded donors
+# and the cell line are removed, unannotated cells dropped.
+RUNS <- paste0("LK", 1:6)
+slim <- lapply(RUNS, function(r) readRDS(file.path(params$dsb_cache, paste0("slim_", r, ".rds"))))
+md  <- bind_rows(lapply(slim, `[[`, "md"))
+adt <- do.call(cbind, lapply(slim, `[[`, "adt"))
+rm(slim); gc(verbose = FALSE)
+colnames(adt) <- md$cell
+
+onco_files <- sort(list.files(params$onco_dir, pattern = "^AML_cohort_oncoprint_table_.*\\.xlsx$", full.names = TRUE))
+donor_meta <- as.data.frame(read_excel(tail(onco_files, 1), sheet = 1)) %>%
+  transmute(donor = Donor_ID, category = Sample_category)
+md <- md %>% left_join(donor_meta, by = c("sample_name" = "donor")) %>%
+  filter(!sample_name %in% params$exclude_donors, !is.na(predicted_CellType_Broad)) %>%
+  mutate(donor = sample_name, run = factor(run, levels = RUNS),
+         celltype = factor(predicted_CellType_Broad, levels = intersect(celltype_order, unique(predicted_CellType_Broad))))
+adt <- adt[, md$cell]
+isotypes <- grep("^(Mouse|Rat|Armenian-Hamster)-Ig", rownames(adt), value = TRUE)
+markers_all <- setdiff(rownames(adt), c(isotypes, "biotin"))
+feat <- data.frame(sample = as.character(md$donor), batch = as.character(md$run), row.names = md$cell)
+DONORS <- sort(unique(md$donor))
+cat(sprintf("%d cells, %d donors, %d markers (isotypes and biotin excluded)\n", ncol(adt), length(DONORS), length(markers_all)))
+```
+
+```{r adtnorm-helpers}
+# One ADTnorm call per marker with a named list of parameter overrides.
+# Returns the landmark table for the marker (one row per donor) or the
+# error message. save_fig is off in the grid for speed.
+run_marker <- function(m, cfg, out_dir, tag, positive_peak = NULL, save_fig = FALSE) {
+  X <- as.matrix(t(adt[m, , drop = FALSE]))
+  args <- c(list(cell_x_adt = X, cell_x_feature = feat, save_outpath = out_dir, study_name = tag,
+                 marker_to_process = m, save_fig = save_fig, save_landmark = TRUE, verbose = FALSE), cfg)
+  # A bandwidth override has to be repeated in bw_smallest_adjustments,
+  # which otherwise pins CD3/CD4/CD8 to the package default of 0.8.
+  if (!is.null(cfg$bw_smallest_bi)) args$bw_smallest_adjustments <- setNames(list(cfg$bw_smallest_bi), m)
+  if (!is.null(positive_peak) && m %in% positive_peak$ADT) {
+    i <- positive_peak$ADT == m
+    args$positive_peak <- list(ADT = positive_peak$ADT[i], sample = positive_peak$sample[i])
+  }
+  res <- tryCatch({ invisible(capture.output(out <- do.call(ADTnorm::ADTnorm, args))); out },
+                  error = function(e) conditionMessage(e))
+  if (is.character(res)) return(list(landmarks = tibble(marker = m, donor = DONORS, neg_peak = NA_real_, pos_peak = NA_real_, error = res), norm = NULL))
+  pk <- readRDS(file.path(out_dir, "RDS", sprintf("peak_valley_locations_%s_%s.rds", m, tag)))$peak_landmark_list
+  list(landmarks = tibble(marker = m, donor = rownames(pk), neg_peak = pk[, 1],
+                          pos_peak = if (ncol(pk) >= 2) pk[, ncol(pk)] else NA_real_, error = NA_character_),
+       norm = as.numeric(res[[1]]))
+}
+```
+
+# A/B grid on the lineage markers
+
+```{r grid}
+# The configurations, each one change from C1 (ChatGPT's first experiment:
+# no per-batch peak discarding, midpoint peaks). C0 is the package default
+# used in reports 36 and 37.
+configs <- list(
+  C0_default            = list(multi_sample_per_batch = TRUE),
+  C1_noMSB_midpoint     = list(multi_sample_per_batch = FALSE, peak_type = "midpoint"),
+  C2_C1_lowerPeakThres  = list(multi_sample_per_batch = FALSE, peak_type = "midpoint", lower_peak_thres = 1e-4),
+  C3_C1_bw0.5           = list(multi_sample_per_batch = FALSE, peak_type = "midpoint", bw_smallest_bi = 0.5),
+  C4_C1_bw0.3           = list(multi_sample_per_batch = FALSE, peak_type = "midpoint", bw_smallest_bi = 0.3),
+  C5_C1_excludeZeroes   = list(multi_sample_per_batch = FALSE, peak_type = "midpoint", exclude_zeroes = TRUE),
+  C6_C5_bw0.5           = list(multi_sample_per_batch = FALSE, peak_type = "midpoint", exclude_zeroes = TRUE, bw_smallest_bi = 0.5)
+)
+knitr::kable(tibble(config = names(configs),
+                    settings = vapply(configs, function(c) paste(names(c), unlist(c), sep = " = ", collapse = "; "), character(1))),
+             caption = "Configurations tried (everything else at package default)")
+
+GRID_PATH <- file.path(CACHE_DIR, "grid_landmarks.rds")
+if (!file.exists(GRID_PATH) || params$rebuild) {
+  grid <- imap_dfr(configs, function(cfg, nm) {
+    out_dir <- file.path(OUT_DIR, "grid", nm)
+    dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+    map_dfr(params$key_markers, ~ run_marker(.x, cfg, out_dir, nm)$landmarks) %>% mutate(config = nm)
+  })
+  saveRDS(grid, GRID_PATH)
+}
+grid <- readRDS(GRID_PATH) %>% left_join(md %>% distinct(donor, run, category), by = "donor") %>%
+  mutate(config = factor(config, levels = names(configs)), marker = factor(marker, levels = params$key_markers))
+write.csv(grid, file.path(TAB_DIR, "grid_landmarks.csv"), row.names = FALSE)
+```
+
+```{r grid-table}
+# Donors (of 20) with a positive peak, per marker and configuration.
+# "error" = ADTnorm failed on that marker under that configuration.
+grid_counts <- grid %>% group_by(config, marker) %>%
+  summarise(n_pos = if (any(!is.na(error))) NA_integer_ else sum(!is.na(pos_peak)),
+            errored = any(!is.na(error)), .groups = "drop")
+write.csv(grid_counts, file.path(TAB_DIR, "grid_positive_peak_counts.csv"), row.names = FALSE)
+knitr::kable(grid_counts %>% mutate(v = ifelse(errored, "error", as.character(n_pos))) %>%
+               select(marker, config, v) %>% pivot_wider(names_from = config, values_from = v),
+             caption = "Donors with a positive peak (of 20), per marker and configuration")
+```
+
+```{r grid-plot, fig.height=5}
+# Same numbers as a plot.
+ggplot(grid_counts %>% filter(!errored), aes(x = marker, y = n_pos, colour = config, group = config)) +
+  geom_line(alpha = 0.6) + geom_point(size = 2) +
+  scale_colour_brewer(palette = "Dark2") +
+  labs(x = NULL, y = "donors with a positive peak (of 20)", title = "ADTnorm positive-peak detection by configuration") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+# Triage with the cell annotation
+
+For every lineage marker and donor, the annotation says which cells should be
+positive. Their share of the donor, their raw counts relative to the rest, and
+the AUROC of raw counts (expected-positive vs rest) classify each case without
+ADTnorm's involvement; the classes are then crossed with ADTnorm's calls.
+
+```{r triage}
+# Expected-positive populations per marker. CD45 is positive on every
+# leukocyte, so its expected population is everything but erythroid and
+# megakaryocytic cells; CD38 is taken on the populations where it is
+# strongly expressed.
+expected <- tribble(
+  ~marker,  ~populations,
+  "CD3",    c("CD4 Memory T", "CD8 Memory T", "Naive T"),
+  "CD4",    c("CD4 Memory T"),
+  "CD8",    c("CD8 Memory T"),
+  "CD19",   c("B", "Pre-B", "Pro-B"),
+  "CD14",   c("Monocyte"),
+  "CD16",   c("NK"),
+  "CD33",   c("Monocyte", "Pro-Monocyte", "Early GMP", "Late GMP"),
+  "CD34",   c("HSC MPP", "LMPP", "MEP", "Early GMP", "Cycling Progenitor"),
+  "CD38",   c("Plasma Cell", "Pro-B", "Pre-B", "Early GMP", "MEP"),
+  "CD45",   setdiff(levels(md$celltype), c("Early Erythroid", "Late Erythroid", "Megakaryocyte Precursor")),
+  "NCAM",   c("NK"),
+  "CD123",  c("pDC", "EoBasoMast Precursor"),
+  "c-Kit",  c("HSC MPP", "MEP", "Early GMP", "EoBasoMast Precursor"),
+  "HLA-DR", c("B", "cDC", "pDC", "Monocyte", "HSC MPP", "LMPP")
+)
+auroc <- function(x, pos) { r <- rank(x); n1 <- sum(pos); n0 <- sum(!pos); (sum(r[pos]) - n1 * (n1 + 1) / 2) / (n1 * n0) }
+# Simplified iLISI: inverse Simpson index of run labels among the 30
+# nearest neighbours of each cell (1 = one run, 6 = perfect mixing).
+lisi_run <- function(E, lab, k = 30) {
+  nn <- RANN::nn2(E, k = k + 1)$nn.idx[, -1, drop = FALSE]
+  apply(matrix(lab[nn], nrow = nrow(nn)), 1, function(v) { p <- table(v) / k; 1 / sum(p^2) })
+}
+
+triage <- map_dfr(seq_len(nrow(expected)), function(i) {
+  m <- expected$marker[i]; pops <- expected$populations[[i]]
+  map_dfr(DONORS, function(d) {
+    cs <- md %>% filter(donor == d); pos <- cs$celltype %in% pops
+    x <- as.numeric(adt[m, cs$cell])
+    tibble(marker = m, donor = d, n_cells = nrow(cs), n_pos = sum(pos), frac_pos = mean(pos),
+           median_umi_pos = if (sum(pos) > 0) median(x[pos]) else NA_real_, median_umi_rest = if (sum(!pos) > 0) median(x[!pos]) else NA_real_,
+           auroc = if (sum(pos) >= 1 && sum(!pos) >= 1) auroc(x, pos) else NA_real_)
+  })
+}) %>%
+  mutate(population_class = case_when(
+    n_pos < params$min_cells | frac_pos < params$triage_min_frac ~ "population absent",
+    is.na(auroc) | auroc < params$triage_min_auroc               ~ "no separation in raw counts",
+    frac_pos >= params$triage_dominant_frac                       ~ "dominant positive mode",
+    TRUE                                                          ~ "detectable minority population")) %>%
+  left_join(md %>% distinct(donor, run, category), by = "donor")
+write.csv(triage, file.path(TAB_DIR, "triage_marker_donor.csv"), row.names = FALSE)
+knitr::kable(triage %>% count(population_class), caption = "Marker x donor cases by what the annotation says about the positive population")
+```
+
+```{r triage-vs-calls}
+# ADTnorm's call crossed with the triage class, per configuration. A
+# positive peak on a detectable or dominant population is a hit; on an
+# absent population it is a false peak; no peak on a detectable population
+# is a miss. The score (hits - false peaks) ranks the configurations.
+cross <- grid %>% filter(is.na(error)) %>%
+  left_join(triage %>% select(marker, donor, population_class, frac_pos, auroc), by = c("marker", "donor")) %>%
+  mutate(marker = as.character(marker),
+         call = ifelse(!is.na(pos_peak), "positive peak found", "no positive peak"),
+         outcome = case_when(
+           call == "positive peak found" & population_class %in% c("detectable minority population", "dominant positive mode") ~ "hit",
+           call == "positive peak found" & population_class == "population absent" ~ "false peak",
+           call == "no positive peak" & population_class == "detectable minority population" ~ "missed minority",
+           call == "no positive peak" & population_class == "dominant positive mode" ~ "missed dominant (needs positive_peak)",
+           TRUE ~ "consistent (nothing to find)"))
+write.csv(cross, file.path(TAB_DIR, "grid_calls_vs_triage.csv"), row.names = FALSE)
+score <- cross %>% group_by(config) %>%
+  summarise(n_cases = n(), hits = sum(outcome == "hit"), false_peaks = sum(outcome == "false peak"),
+            missed_minority = sum(outcome == "missed minority"), missed_dominant = sum(outcome == "missed dominant (needs positive_peak)"),
+            score = hits - false_peaks, .groups = "drop") %>% arrange(desc(score))
+write.csv(score, file.path(TAB_DIR, "grid_config_scores.csv"), row.names = FALSE)
+knitr::kable(score, caption = "Configurations scored against the annotation (14 markers x 20 donors)")
+best_config <- as.character(score$config[1])
+cat(sprintf("Best configuration: %s\n", best_config))
+```
+
+```{r triage-heatmap, fig.height=7, fig.width=12}
+# Marker x donor: the outcome under the best configuration.
+oc_cols <- c(hit = "#1B9E77", `false peak` = "#D95F02", `missed minority` = "#E7298A",
+             `missed dominant (needs positive_peak)` = "#7570B3", `consistent (nothing to find)` = "grey85")
+ggplot(cross %>% filter(config == best_config) %>%
+         mutate(donor = factor(donor, levels = md %>% distinct(donor, run) %>% arrange(run, donor) %>% pull(donor))),
+       aes(x = donor, y = marker, fill = outcome)) +
+  geom_tile(colour = "white") + scale_fill_manual(values = oc_cols) +
+  labs(x = NULL, y = NULL, title = sprintf("ADTnorm call vs annotation, %s", best_config)) +
+  theme(axis.text.x = element_text(angle = 60, hjust = 1))
+```
+
+```{r triage-densities, fig.height=8, fig.width=12, results="asis"}
+# Density of arcsinh(count/5 + 1) for the missed cases under the best
+# configuration: expected-positive cells (colour) against the rest (grey),
+# per donor, one figure per marker. This is what ADTnorm did not find.
+missed <- cross %>% filter(config == best_config, outcome %in% c("missed minority", "missed dominant (needs positive_peak)"))
+for (m in unique(missed$marker)) {
+  ds <- missed %>% filter(marker == m) %>% pull(donor)
+  pops <- expected$populations[[which(expected$marker == m)]]
+  d <- md %>% filter(donor %in% ds) %>%
+    mutate(x = asinh(as.numeric(adt[m, cell]) / 5 + 1), group = ifelse(celltype %in% pops, "expected positive", "rest"))
+  lm_m <- grid %>% filter(config == best_config, marker == m, donor %in% ds)
+  p <- ggplot(d, aes(x = x, colour = group, fill = group)) +
+    geom_density(alpha = 0.25, adjust = 1) +
+    geom_vline(data = lm_m, aes(xintercept = neg_peak), colour = "steelblue", linetype = 2) +
+    scale_colour_manual(values = c(`expected positive` = "#D95F02", rest = "grey40")) +
+    scale_fill_manual(values = c(`expected positive` = "#D95F02", rest = "grey70")) +
+    facet_wrap(~ donor, scales = "free_y", ncol = 5) +
+    labs(x = sprintf("%s, arcsinh(count/5 + 1)", m), y = "density",
+         title = sprintf("%s: donors where ADTnorm found no positive peak (%s); dashed = its negative peak", m, best_config))
+  cat("\n\n### ", m, "\n\n"); print(p)
+}
+```
+
+# Full panel with the best configuration
+
+```{r full-run}
+# All markers under the best configuration, with positive_peak set for the
+# marker x donor pairs the triage classed as a dominant positive mode.
+# ADTnorm's own landmark plots are saved for this run.
+pos_only <- cross %>% filter(config == best_config, outcome == "missed dominant (needs positive_peak)") %>% select(marker, donor)
+positive_peak <- if (nrow(pos_only) > 0) list(ADT = pos_only$marker, sample = pos_only$donor) else NULL
+FULL_PATH <- file.path(CACHE_DIR, "full_panel_best_config.rds")
+if (!file.exists(FULL_PATH) || params$rebuild) {
+  out_dir <- file.path(OUT_DIR, "full_panel"); dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+  res <- lapply(markers_all, function(m) run_marker(m, configs[[best_config]], out_dir, "full", positive_peak, save_fig = TRUE))
+  names(res) <- markers_all
+  ok <- vapply(res, function(r) !is.null(r$norm), logical(1))
+  mat <- do.call(rbind, lapply(res[ok], `[[`, "norm")); dimnames(mat) <- list(names(res)[ok], md$cell)
+  saveRDS(list(mat = mat, landmarks = bind_rows(lapply(res, `[[`, "landmarks")), config = best_config, positive_peak = positive_peak), FULL_PATH)
+}
+full <- readRDS(FULL_PATH)
+
+# With exclude_zeroes = TRUE ADTnorm treats zero counts as missing and
+# returns NA for those cells - for many markers that is most cells. Zero
+# counts are by definition the most negative cells, so each NA is floored
+# at the lowest normalised value of that marker in that donor (the global
+# marker minimum if a donor has no non-zero cell). Without this the
+# donor x cell-type medians are NA wherever more than half the cells are
+# zero.
+if (any(is.na(full$mat))) {
+  donor_of <- md$donor[match(colnames(full$mat), md$cell)]
+  n_na <- sum(is.na(full$mat))
+  for (d in DONORS) {
+    j <- which(donor_of == d)
+    mins <- matrixStats::rowMins(full$mat[, j, drop = FALSE], na.rm = TRUE)
+    mins[!is.finite(mins)] <- matrixStats::rowMins(full$mat, na.rm = TRUE)[!is.finite(mins)]
+    sub <- full$mat[, j, drop = FALSE]; na <- is.na(sub)
+    sub[na] <- mins[row(sub)[na]]
+    full$mat[, j] <- sub
+  }
+  cat(sprintf("Floored %d NA values (%.1f%% of the matrix) at the per-donor marker minimum\n", n_na, 100 * n_na / length(full$mat)))
+}
+full_lm <- full$landmarks %>% left_join(md %>% distinct(donor, run, category), by = "donor")
+write.csv(full_lm, file.path(TAB_DIR, "full_panel_landmarks.csv"), row.names = FALSE)
+cat(sprintf("Full panel (%s): %d of %d markers normalised; %d marker x donor pairs given positive_peak\n",
+            best_config, nrow(full$mat), length(markers_all), nrow(pos_only)))
+if (any(!is.na(full_lm$error)))
+  knitr::kable(full_lm %>% filter(!is.na(error)) %>% distinct(marker, error), caption = "Markers that errored")
+```
+
+```{r full-vs-default}
+# Positive-peak counts per marker: the report-36 default run against this
+# one, as the 0 / 1-5 / 6-10 / >10 donors histogram.
+default_lm <- read.csv(file.path(params$dsb_tables, "adtnorm_peak_calls.csv"))
+bins <- function(n) cut(n, c(-1, 0, 5, 10, 20), labels = c("0", "1-5", "6-10", ">10"))
+cmp <- bind_rows(
+  default_lm %>% group_by(marker) %>% summarise(n_pos = sum(!is.na(pos_peak)), .groups = "drop") %>% mutate(run_type = "C0 default (report 36)"),
+  full_lm %>% filter(is.na(error)) %>% group_by(marker) %>% summarise(n_pos = sum(!is.na(pos_peak)), .groups = "drop") %>% mutate(run_type = sprintf("%s (this report)", best_config))) %>%
+  mutate(bin = bins(n_pos))
+write.csv(cmp, file.path(TAB_DIR, "positive_peak_counts_default_vs_best.csv"), row.names = FALSE)
+knitr::kable(cmp %>% count(run_type, bin) %>% pivot_wider(names_from = run_type, values_from = n, values_fill = 0),
+             caption = "Markers by number of donors (of 20) with a positive peak")
+knitr::kable(cmp %>% filter(marker %in% params$key_markers) %>% select(marker, run_type, n_pos) %>%
+               pivot_wider(names_from = run_type, values_from = n_pos) %>% mutate(marker = factor(marker, levels = params$key_markers)) %>% arrange(marker),
+             caption = "Key markers: donors with a positive peak, default vs best configuration")
+```
+
+# Benchmark on all six runs with the optimal configuration
+
+## The configuration used
+
+```{r optimal-params}
+# Every setting the full-panel run used: the chosen configuration's
+# overrides plus the package defaults it keeps that matter for peak
+# detection, and the sample/batch definition.
+pkg_defaults <- formals(ADTnorm::ADTnorm)
+cfg <- configs[[best_config]]
+setting <- function(name, note = "") {
+  v <- if (!is.null(cfg[[name]])) cfg[[name]] else eval(pkg_defaults[[name]])
+  tibble(parameter = name, value = paste(deparse(v), collapse = ""), source = ifelse(!is.null(cfg[[name]]), "set in this report", "package default"), note = note)
+}
+opt <- bind_rows(
+  tibble(parameter = "sample", value = "donor (sample_name)", source = "set in this report", note = "unit in which peaks are detected and aligned"),
+  tibble(parameter = "batch", value = "run (LK1-LK6)", source = "set in this report", note = ""),
+  setting("exclude_zeroes", "zero counts treated as missing during peak detection; output NA for those cells, floored at the per-donor marker minimum here"),
+  setting("multi_sample_per_batch", "a positive peak seen in one donor of a run is kept"),
+  setting("peak_type", ""),
+  setting("lower_peak_thres", "minimal density height for a peak"),
+  setting("bw_smallest_bi", "kernel bandwidth, bimodal markers"),
+  setting("bw_smallest_adjustments", "per-marker bandwidth overrides"),
+  setting("neg_candidate_thres", "upper bound for a negative peak, arcsinh scale"),
+  setting("shoulder_valley", ""),
+  setting("landmark_align_type", ""),
+  tibble(parameter = "positive_peak", value = sprintf("%d marker x donor pairs", nrow(pos_only)), source = "set in this report", note = "single peak classed as a dominant positive mode by the triage"),
+  tibble(parameter = "markers", value = sprintf("%d (isotypes and biotin excluded)", length(markers_all)), source = "set in this report", note = ""),
+  tibble(parameter = "cells", value = sprintf("%d cells, %d donors, 6 runs", ncol(adt), length(DONORS)), source = "set in this report", note = "HBDN498-TP53, normal-CD34-01 and MOLM13 excluded")
+)
+write.csv(opt, file.path(TAB_DIR, "optimal_configuration.csv"), row.names = FALSE)
+knitr::kable(opt, caption = sprintf("ADTnorm configuration of the full-panel run (%s)", best_config))
+knitr::kable(pos_only %>% left_join(md %>% distinct(donor, run), by = "donor") %>% arrange(marker, run),
+             caption = "positive_peak pairs supplied")
+```
+
+## Before and after on the joint Harmony UMAP
+
+```{r joint-umap-load}
+# The RNA Harmony UMAP of report 32 (joint object), coordinates only, for
+# the cells shared with the ADT data. Cached so the 2 GB object is read once.
+UMAP_PATH <- file.path(CACHE_DIR, "joint_harmony_umap_coords.rds")
+if (!file.exists(UMAP_PATH) || params$rebuild) {
+  joint <- readRDS(file.path("../results/joint_umap/cache", "joint_LK1-6_harmony.rds"))
+  saveRDS(as.data.frame(Seurat::Embeddings(joint, "umap")) %>% setNames(c("UMAP1", "UMAP2")) %>% rownames_to_column("cell"), UMAP_PATH)
+  rm(joint); gc(verbose = FALSE)
+}
+umap <- readRDS(UMAP_PATH) %>% inner_join(md %>% select(cell, run, donor, celltype), by = "cell")
+cat(sprintf("%d cells with both UMAP coordinates and ADT\n", nrow(umap)))
+
+# Before = ADTnorm's own input scale, arcsinh(count/5 + 1); after = ADTnorm.
+bench_markers <- c("CD3", "CD8", "CD19", "CD14", "NCAM", "CD34", "CD33", "HLA-DR")
+before <- asinh(as.matrix(adt[bench_markers, umap$cell]) / 5 + 1)
+after  <- full$mat[bench_markers, umap$cell]
+```
+
+```{r joint-umap-reference, fig.height=5, fig.width=12}
+# Run and cell type on the same coordinates, for reading the marker panels.
+set.seed(1234)
+sub <- umap %>% slice_sample(n = 40000)
+p1 <- ggplot(sub[sample.int(nrow(sub)), ], aes(UMAP1, UMAP2, colour = run)) + geom_point(size = 0.15, alpha = 0.5) +
+  scale_colour_manual(values = run_cols) + guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) + theme_void(base_size = 12) + labs(title = "Run")
+p2 <- ggplot(sub[sample.int(nrow(sub)), ], aes(UMAP1, UMAP2, colour = celltype)) + geom_point(size = 0.15, alpha = 0.5) +
+  scale_colour_manual(values = celltype_cols) + guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1), ncol = 2)) + theme_void(base_size = 12) + labs(title = "Broad cell type")
+p1 + p2
+```
+
+```{r joint-umap-markers, fig.height=22, fig.width=11}
+# Each marker before (left) and after (right) ADTnorm on the joint UMAP;
+# colour scale clipped at the 2nd-98th percentile of each panel, cells
+# with the highest values drawn last.
+mk_df <- map_dfr(bench_markers, function(m) bind_rows(
+  tibble(cell = sub$cell, marker = m, stage = "before: arcsinh(count/5+1)", value = before[m, sub$cell]),
+  tibble(cell = sub$cell, marker = m, stage = "after: ADTnorm", value = after[m, sub$cell]))) %>%
+  left_join(sub %>% select(cell, UMAP1, UMAP2), by = "cell") %>%
+  group_by(marker, stage) %>%
+  mutate(value = pmin(pmax(value, quantile(value, 0.02)), quantile(value, 0.98))) %>% ungroup() %>%
+  mutate(marker = factor(marker, levels = bench_markers), stage = factor(stage, levels = c("before: arcsinh(count/5+1)", "after: ADTnorm"))) %>%
+  arrange(value)
+ggplot(mk_df, aes(UMAP1, UMAP2, colour = value)) + geom_point(size = 0.1, alpha = 0.6) +
+  facet_grid(marker ~ stage) + scale_colour_viridis_c(option = "magma", direction = -1) +
+  theme_void(base_size = 12) + theme(strip.text = element_text(size = 11, face = "bold"), legend.position = "right") +
+  labs(colour = "value", title = "Key markers on the joint Harmony UMAP, before and after ADTnorm")
+```
+
+## Per-cell-type numbers before and after
+
+```{r celltype-stats}
+# Median per broad cell type and run, before and after, for the benchmark
+# markers; and how much the runs disagree: SD and range of the six
+# per-run medians within a cell type. Cell types with fewer than min_cells
+# cells in a run are skipped for that run.
+ct_stats <- map_dfr(bench_markers, function(m) bind_rows(
+  tibble(cell = umap$cell, marker = m, stage = "before", value = before[m, ]),
+  tibble(cell = umap$cell, marker = m, stage = "after", value = after[m, ]))) %>%
+  left_join(umap %>% select(cell, run, celltype), by = "cell") %>%
+  group_by(marker, stage, celltype, run) %>% summarise(n = n(), median = median(value), .groups = "drop") %>%
+  filter(n >= params$min_cells) %>%
+  mutate(marker = factor(marker, levels = bench_markers), stage = factor(stage, levels = c("before", "after")))
+write.csv(ct_stats, file.path(TAB_DIR, "celltype_run_medians_before_after.csv"), row.names = FALSE)
+
+ct_disagree <- ct_stats %>% group_by(marker, stage, celltype) %>%
+  filter(n_distinct(run) >= 3) %>%
+  summarise(n_runs = n(), sd_across_runs = sd(median), range_across_runs = diff(range(median)), mean_median = mean(median), .groups = "drop")
+write.csv(ct_disagree, file.path(TAB_DIR, "celltype_run_disagreement_before_after.csv"), row.names = FALSE)
+
+# Wide table for the expected-positive cell type of each marker.
+show_ct <- c(CD3 = "CD8 Memory T", CD8 = "CD8 Memory T", CD19 = "B", CD14 = "Monocyte", NCAM = "NK", CD34 = "HSC MPP", CD33 = "Monocyte", `HLA-DR` = "B")
+knitr::kable(ct_stats %>% filter(celltype == show_ct[as.character(marker)]) %>%
+               select(marker, celltype, stage, run, median) %>%
+               pivot_wider(names_from = run, values_from = median) %>% arrange(marker, stage),
+             digits = 2, caption = "Median value in the marker's positive cell type, per run, before (arcsinh) and after (ADTnorm)")
+knitr::kable(ct_disagree %>% filter(celltype == show_ct[as.character(marker)]) %>%
+               select(marker, celltype, stage, n_runs, mean_median, sd_across_runs, range_across_runs) %>%
+               pivot_wider(names_from = stage, values_from = c(mean_median, sd_across_runs, range_across_runs)) %>% arrange(marker),
+             digits = 2, caption = "Disagreement between runs in the positive cell type: SD and range of the per-run medians")
+```
+
+```{r celltype-stats-plot, fig.height=12, fig.width=14}
+# Per-run medians by cell type for each marker, before (open) and after
+# (filled). Runs that agree sit on top of each other.
+ggplot(ct_stats, aes(x = celltype, y = median, colour = run, shape = stage)) +
+  geom_point(position = position_dodge(width = 0.6), size = 1.8) +
+  facet_wrap(~ marker, scales = "free_y", ncol = 2) +
+  scale_colour_manual(values = run_cols) + scale_shape_manual(values = c(before = 1, after = 16)) +
+  labs(x = NULL, y = "median per cell type and run", title = "Per-cell-type medians by run, before (open) and after ADTnorm (filled)") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r celltype-disagreement-plot, fig.height=5}
+# SD of the per-run medians across all cell types, before vs after: the
+# one-number summary of whether runs now agree.
+ggplot(ct_disagree, aes(x = marker, y = sd_across_runs, fill = stage)) +
+  geom_boxplot(outlier.size = 0.5, position = position_dodge(width = 0.8)) +
+  scale_fill_manual(values = c(before = "grey70", after = "#D95F02")) +
+  labs(x = NULL, y = "SD of per-run medians (within cell type)", title = "Run disagreement per marker, over all cell types")
+```
+
+## Four versions of the same cells
+
+The comparison is widened to four versions of the protein values, in two
+pairs that share a scale:
+
+- **raw arcsinh** - ADTnorm's input, arcsinh(count/5 + 1);
+- **ADTnorm** - the same after landmark alignment;
+- **DSB** - the pipeline's per-run DSB values (background-subtracted, denoised);
+- **DSB anchored** - DSB after the reference-anchored rescale of report 36.
+
+**What "anchored" means.** Six populations that should look the same in every
+run - CD4 memory T, CD8 memory T, naive T, NK, B and late erythroid cells - are
+used as an internal standard, the way a control sample is used in CytoNorm for
+cytometry. For each run and protein, the mean DSB of each reference population
+in that run is regressed on the same population's mean over all runs; the
+fitted line gives the run's offset *a* and gain *b* for that protein, and every
+cell of the run is corrected as (DSB − a) / b. When the reference populations do
+not span at least 1 DSB unit for a protein (none of them expresses it), only the
+offset is removed. It is a linear, population-anchored version of what ADTnorm
+does by peak warping, using populations we know to be positive or negative
+instead of detected peaks. It is an ad hoc method, not a published one; its
+justification is that it removes run structure from the reference populations
+without changing the AML-vs-normal contrasts (report 36).
+
+```{r four-series}
+# The four matrices, benchmark markers x all cells with UMAP coordinates.
+harm <- readRDS(file.path(params$dsb_cache, "harmonised_donor_celltype_medians.rds"))
+dsb <- do.call(cbind, lapply(RUNS, function(r) readRDS(file.path(params$dsb_cache, paste0("slim_", r, ".rds")))$dsb))[, md$cell]
+set.seed(1234)
+ref_cells <- md %>% filter(celltype %in% params$reference_celltypes) %>% group_by(run, celltype) %>% slice_sample(n = 500) %>% ungroup()
+asw_idx <- sample.int(nrow(ref_cells), 3000)
+anchor <- harm$anchor
+dsb_cells <- dsb[, umap$cell]
+anchor_correct <- function(M, run_of_col) {
+  out <- M
+  for (r in unique(run_of_col)) {
+    cf <- anchor %>% filter(run == r) %>% arrange(match(protein, rownames(M))) %>% filter(protein %in% rownames(M))
+    j <- which(run_of_col == r)
+    out[cf$protein, j] <- (M[cf$protein, j, drop = FALSE] - cf$a) / cf$b
+  }
+  out
+}
+dsb_anch <- anchor_correct(dsb_cells, as.character(umap$run))
+# Donor x cell-type groups of report 36 and the ADTnorm medians on them
+# (also used by the report-36 metrics below).
+summ36 <- readRDS(file.path(params$dsb_cache, "donor_celltype_medians.rds"))
+groups <- summ36$groups %>% filter(donor %in% DONORS)
+key_cells <- md %>% mutate(key = paste(donor, celltype, sep = "||")) %>% filter(key %in% groups$key)
+cs_by_key <- split(key_cells$cell, key_cells$key)[groups$key]
+med_G <- vapply(cs_by_key, function(cs) matrixStats::rowMedians(full$mat[, cs, drop = FALSE]), numeric(nrow(full$mat)))
+dimnames(med_G) <- list(rownames(full$mat), groups$key)
+run_effect_one <- function(d) {
+  if (n_distinct(d$run) < 3 || nrow(d) - n_distinct(d$run) - n_distinct(d$category) < 2) return(NULL)
+  fit <- lm(value ~ category + run, data = d); a <- anova(fit); ss <- setNames(a[["Sum Sq"]], rownames(a))
+  tibble(p_run = a["run", "Pr(>F)"], var_frac_run = ss["run"] / sum(ss))
+}
+to_long <- function(M) as.data.frame(M) %>% rownames_to_column("protein") %>%
+  pivot_longer(-protein, names_to = "key", values_to = "value") %>% left_join(groups, by = "key")
+series <- list(`raw arcsinh` = before, `ADTnorm` = after,
+               `DSB` = dsb_cells[bench_markers, ], `DSB anchored` = dsb_anch[bench_markers, ])
+series_cols <- c(`raw arcsinh` = "grey55", `ADTnorm` = "#D95F02", `DSB` = "#7570B3", `DSB anchored` = "#1B9E77")
+knitr::kable(anchor %>% filter(protein %in% bench_markers) %>% mutate(a = round(a, 2), b = round(b, 2)) %>%
+               select(protein, run, mode, a, b) %>% pivot_wider(names_from = run, values_from = c(a, b)),
+             caption = "Anchor coefficients for the benchmark markers: offset a and gain b per run (b = 1 where only the offset is identifiable)")
+```
+
+```{r four-series-umap, fig.height=22, fig.width=18}
+# The benchmark markers on the joint UMAP in all four versions.
+mk4 <- imap_dfr(series, function(M, nm) map_dfr(bench_markers, function(m)
+  tibble(cell = sub$cell, marker = m, version = nm, value = M[m, sub$cell]))) %>%
+  left_join(sub %>% select(cell, UMAP1, UMAP2), by = "cell") %>%
+  group_by(marker, version) %>%
+  mutate(value = pmin(pmax(value, quantile(value, 0.02)), quantile(value, 0.98))) %>% ungroup() %>%
+  mutate(marker = factor(marker, levels = bench_markers), version = factor(version, levels = names(series))) %>% arrange(value)
+ggplot(mk4, aes(UMAP1, UMAP2, colour = value)) + geom_point(size = 0.1, alpha = 0.6) +
+  facet_grid(marker ~ version) + scale_colour_viridis_c(option = "magma", direction = -1) +
+  theme_void(base_size = 12) + theme(strip.text = element_text(size = 11, face = "bold"), legend.position = "right") +
+  labs(colour = "value", title = "Benchmark markers on the joint Harmony UMAP: raw, ADTnorm, DSB, DSB anchored")
+```
+
+```{r four-series-densities, fig.height=18, fig.width=14}
+# Per-run distribution of each marker in its positive cell type, in the
+# four versions. Harmonised = the six curves lie on top of each other.
+pos_ct <- show_ct
+dens4 <- imap_dfr(series, function(M, nm) map_dfr(bench_markers, function(m) {
+  cs <- umap %>% filter(celltype == pos_ct[[m]])
+  tibble(marker = m, version = nm, run = cs$run, value = M[m, cs$cell])
+})) %>% mutate(marker = factor(paste0(marker, " in ", pos_ct[as.character(marker)]), levels = paste0(bench_markers, " in ", pos_ct[bench_markers])),
+               version = factor(version, levels = names(series)))
+ggplot(dens4, aes(x = value, colour = run)) + geom_density(linewidth = 0.6) +
+  facet_grid(marker ~ version, scales = "free") + scale_colour_manual(values = run_cols) +
+  labs(x = "value", y = "density", title = "Each marker in its positive cell type, per run, in the four versions")
+```
+
+```{r four-series-gate}
+# A practical test of harmonisation: one gate per marker and version (the
+# midpoint between the pooled medians of the expected-positive and of all
+# other cells), then per run the fraction of expected-positive cells above
+# it and the fraction of other cells above it. If runs are harmonised the
+# positive fraction is the same in every run.
+gate_df <- imap_dfr(series, function(M, nm) map_dfr(seq_len(nrow(expected)), function(i) {
+  m <- expected$marker[i]; if (!m %in% bench_markers) return(NULL)
+  pops <- expected$populations[[i]]
+  pos <- umap$celltype %in% pops; x <- M[m, umap$cell]
+  gate <- (median(x[pos]) + median(x[!pos])) / 2
+  umap %>% mutate(x = x, pos = pos) %>% group_by(run) %>%
+    summarise(frac_pos_above = mean(x[pos] > gate), frac_rest_above = mean(x[!pos] > gate), n_pos = sum(pos), .groups = "drop") %>%
+    filter(n_pos >= params$min_cells) %>% mutate(marker = m, version = nm, gate = gate)
+})) %>% mutate(marker = factor(marker, levels = bench_markers), version = factor(version, levels = names(series)))
+write.csv(gate_df, file.path(TAB_DIR, "gate_consistency_by_run.csv"), row.names = FALSE)
+gate_sum <- gate_df %>% group_by(marker, version) %>%
+  summarise(mean_frac_pos = mean(frac_pos_above), sd_frac_pos = sd(frac_pos_above), range_frac_pos = diff(range(frac_pos_above)),
+            mean_frac_rest = mean(frac_rest_above), .groups = "drop")
+write.csv(gate_sum, file.path(TAB_DIR, "gate_consistency_summary.csv"), row.names = FALSE)
+knitr::kable(gate_sum %>% select(marker, version, sd_frac_pos) %>% pivot_wider(names_from = version, values_from = sd_frac_pos),
+             digits = 3, caption = "SD across runs of the fraction of expected-positive cells above a common gate (lower = runs agree)")
+```
+
+```{r four-series-gate-plot, fig.height=6}
+ggplot(gate_df, aes(x = version, y = frac_pos_above, colour = run)) +
+  geom_line(aes(group = run), alpha = 0.4) + geom_point(size = 2) +
+  facet_wrap(~ marker, ncol = 4) + scale_colour_manual(values = run_cols) + ylim(0, 1) +
+  labs(x = NULL, y = "fraction of expected-positive cells above the common gate", title = "Gate consistency across runs, per version") +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+```
+
+```{r four-series-runvar, fig.height=5}
+# Report-36's donor-level run test for all 175 markers in the reference
+# populations, in the four versions: fraction of variance of the donor
+# medians explained by run.
+med4 <- list(
+  `raw arcsinh` = { M <- asinh(as.matrix(adt[markers_all, ]) / 5 + 1); vapply(cs_by_key, function(cs) matrixStats::rowMedians(M[, cs, drop = FALSE]), numeric(nrow(M))) },
+  `ADTnorm` = med_G[intersect(rownames(med_G), markers_all), ],
+  `DSB` = harm$A_none[markers_all, groups$key],
+  `DSB anchored` = harm$B_anchor[markers_all, groups$key])
+rownames(med4[[1]]) <- markers_all
+rv4 <- imap_dfr(med4, ~ to_long(.x) %>% filter(celltype %in% params$reference_celltypes) %>%
+  group_by(celltype, protein) %>% group_modify(~ run_effect_one(.x) %||% tibble()) %>% ungroup() %>%
+  group_by(celltype) %>% mutate(fdr_run = p.adjust(p_run, "BH")) %>% ungroup() %>% mutate(version = .y)) %>%
+  mutate(version = factor(version, levels = names(series)))
+write.csv(rv4, file.path(TAB_DIR, "run_variance_fraction_four_versions.csv"), row.names = FALSE)
+knitr::kable(rv4 %>% group_by(version, celltype) %>% summarise(n_fdr05 = sum(fdr_run < 0.05), median_var_frac_run = median(var_frac_run), .groups = "drop") %>%
+               pivot_wider(names_from = version, values_from = c(n_fdr05, median_var_frac_run)),
+             digits = 2, caption = "Proteins with a run effect (FDR < 0.05, of 175) and median run variance fraction, reference populations")
+ggplot(rv4, aes(x = celltype, y = var_frac_run, fill = version)) +
+  geom_boxplot(outlier.size = 0.4, position = position_dodge(width = 0.85)) +
+  scale_fill_manual(values = series_cols) +
+  labs(x = NULL, y = "fraction of donor-level variance explained by run", title = "Run effect per protein in reference populations, four versions") +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+```
+
+```{r four-series-mixing}
+# Cell-level run mixing and cell-type separation on a PCA of each version
+# (reference-cell subsample, 10 PCs).
+full_series <- list(`raw arcsinh` = asinh(as.matrix(adt[markers_all, ref_cells$cell]) / 5 + 1), `ADTnorm` = full$mat[, ref_cells$cell],
+                    `DSB` = dsb[markers_all, ref_cells$cell], `DSB anchored` = anchor_correct(dsb[markers_all, ref_cells$cell], as.character(ref_cells$run)))
+sub_pca2 <- function(M) { X <- scale(t(M)); X[!is.finite(X)] <- 0; prcomp(X, rank. = 10)$x }
+mix4 <- imap_dfr(full_series, function(M, nm) {
+  E <- sub_pca2(M)
+  per_ct <- ref_cells %>% mutate(i = row_number()) %>% group_by(celltype) %>%
+    summarise(ASW_run = mean(cluster::silhouette(as.integer(factor(run)), dist(E[i, ]))[, "sil_width"]),
+              iLISI_run = mean(lisi_run(E[i, ], as.character(run))), .groups = "drop")
+  tibble(version = nm, ASW_run = mean(per_ct$ASW_run), iLISI_run = mean(per_ct$iLISI_run),
+         ASW_celltype = mean(cluster::silhouette(as.integer(ref_cells$celltype[asw_idx]), dist(E[asw_idx, ]))[, "sil_width"]))
+})
+write.csv(mix4, file.path(TAB_DIR, "mixing_four_versions.csv"), row.names = FALSE)
+knitr::kable(mix4, digits = 3, caption = "Run mixing (ASW_run down, iLISI up = better) and cell-type separation (ASW_celltype up = biology kept)")
+```
+
+# Does the output behave? Report-36 metrics
+
+```{r metrics-setup}
+# Donor x cell-type medians of the ADTnorm output on the same groups as
+# report 36, and the donor-level run test in reference populations.
+med_A <- summ36$medians[rownames(full$mat), groups$key]
+run_effect <- imap_dfr(list(A_DSB = med_A, G_ADTnorm_best = med_G), ~ to_long(.x) %>%
+  filter(celltype %in% params$reference_celltypes) %>% group_by(celltype, protein) %>%
+  group_modify(~ run_effect_one(.x) %||% tibble()) %>% ungroup() %>%
+  group_by(celltype) %>% mutate(fdr_run = p.adjust(p_run, "BH")) %>% ungroup() %>% mutate(method = .y))
+write.csv(run_effect, file.path(TAB_DIR, "run_effect_dsb_vs_adtnorm_best.csv"), row.names = FALSE)
+knitr::kable(run_effect %>% group_by(method, celltype) %>%
+               summarise(n_tested = n(), n_fdr05 = sum(fdr_run < 0.05), median_var_frac_run = median(var_frac_run), .groups = "drop") %>%
+               pivot_wider(names_from = method, values_from = c(n_fdr05, median_var_frac_run), id_cols = c(celltype, n_tested)),
+             digits = 2, caption = "Run effect in reference populations (donor-level, median ~ category + run)")
+```
+
+```{r metrics-limma}
+# limma per cell type, ~ run + category, on the ADTnorm medians, against
+# report 36's A_none fit: concordance of t-statistics and the control
+# proteins. If ADTnorm now preserves the AML-vs-normal contrasts the
+# concordance should be high and CD123/CD34 in progenitors should not lose
+# their effect.
+fit_limma_ct <- function(M, ct) {
+  g <- groups %>% filter(celltype == ct) %>%
+    mutate(run = droplevels(run), category = factor(as.character(category), levels = c("Normal", "Cancer")))
+  if (sum(g$category == "Normal") < 2 || sum(g$category == "Cancer") < 2) return(NULL)
+  design <- model.matrix(~ run + category, g)
+  if (qr(design)$rank < ncol(design) || nrow(g) - ncol(design) < 2) return(NULL)
+  fit <- limma::eBayes(limma::lmFit(M[, g$key, drop = FALSE], design), robust = TRUE)
+  limma::topTable(fit, coef = "categoryCancer", number = Inf, sort.by = "none") %>%
+    rownames_to_column("protein") %>% transmute(protein, celltype = ct, logFC, t, P.Value, adj.P.Val)
+}
+de_G <- map_dfr(levels(groups$celltype), ~ fit_limma_ct(med_G, .x))
+de_36 <- read.csv(file.path(params$dsb_tables, "limma_cancer_vs_normal_by_celltype_method.csv")) %>%
+  filter(method %in% c("A_none", "G_ADTnorm")) %>% select(protein, celltype, method, t) %>%
+  pivot_wider(names_from = method, values_from = t)
+conc <- de_G %>% select(protein, celltype, t_G_best = t) %>% inner_join(de_36, by = c("protein", "celltype")) %>%
+  group_by(celltype) %>%
+  summarise(n = n(), `A_none vs ADTnorm default (report 36)` = cor(A_none, G_ADTnorm, method = "spearman", use = "complete.obs"),
+            `A_none vs ADTnorm best` = cor(A_none, t_G_best, method = "spearman", use = "complete.obs"), .groups = "drop")
+write.csv(conc, file.path(TAB_DIR, "t_concordance_vs_report36.csv"), row.names = FALSE)
+knitr::kable(conc, digits = 2, caption = "Spearman correlation of Cancer-vs-Normal t-statistics with report 36's DSB + run-covariate fit")
+
+ctrl <- bind_rows(
+  de_G %>% filter(protein %in% c("CD33", "CD123", "CLEC12A", "Tim-3", "CD47", "c-Kit", "CD34", "CD54"), celltype %in% c("HSC MPP", "Early GMP", "Monocyte")) %>% mutate(control = "positive"),
+  de_G %>% filter(protein %in% c("CD3", "CD8", "CD2", "CD5", "CD7", "CD4", "TCR-ab"), celltype %in% c("CD8 Memory T", "Naive T")) %>% mutate(control = "negative")) %>%
+  select(control, celltype, protein, t_ADTnorm_best = t) %>%
+  left_join(de_36 %>% select(protein, celltype, t_A_none = A_none, t_ADTnorm_default = G_ADTnorm), by = c("protein", "celltype"))
+write.csv(ctrl, file.path(TAB_DIR, "control_proteins_vs_report36.csv"), row.names = FALSE)
+knitr::kable(ctrl %>% arrange(control, celltype, protein), digits = 1, caption = "Control proteins: moderated t, DSB (A_none) vs ADTnorm default vs ADTnorm best")
+```
+
+```{r metrics-mixing}
+# Cell-level run mixing on a balanced reference subsample: PCA of the
+# ADTnorm output vs of DSB, silhouette of run within cell type and
+# cell-type silhouette.
+sub_pca <- function(M) { X <- scale(t(M[intersect(markers_all, rownames(M)), ref_cells$cell])); X[!is.finite(X)] <- 0; prcomp(X, rank. = 10)$x }
+mix <- imap_dfr(list(A_DSB = sub_pca(dsb), G_ADTnorm_best = sub_pca(full$mat)), function(E, m) {
+  per_ct <- ref_cells %>% mutate(i = row_number()) %>% group_by(celltype) %>%
+    summarise(ASW_run = mean(cluster::silhouette(as.integer(factor(run)), dist(E[i, ]))[, "sil_width"]), .groups = "drop")
+  tibble(method = m, ASW_run_mean = mean(per_ct$ASW_run),
+         ASW_celltype = mean(cluster::silhouette(as.integer(ref_cells$celltype[asw_idx]), dist(E[asw_idx, ]))[, "sil_width"]))
+})
+write.csv(mix, file.path(TAB_DIR, "mixing_dsb_vs_adtnorm_best.csv"), row.names = FALSE)
+knitr::kable(mix, digits = 3, caption = "Run silhouette within reference populations and cell-type silhouette")
+```
+
+# Session info
+
+```{r session}
+sessionInfo()
+```

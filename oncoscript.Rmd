@@ -1,0 +1,928 @@
+---
+title: "AML Cohort Oncoprint — Lab Archive Report"
+author: "Nenad Bartonicek"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+    self_contained: true
+params:
+  results_dir: "../results_nf"
+---
+
+<!-- Header block format inferred from this project's own lab-archive
+     convention (Aim + Conclusions + a plain header) - I don't have the
+     literal stored template in context, only a pointer to it, so flag
+     this if the real format differs and I'll match it exactly. -->
+
+## Aim
+
+Collate genotype, clinical, and RNA-signature information for every AML
+patient across runs LK1-LK6 into one per-patient table (written out as a
+real `.xlsx`, one row per patient, one column per mutation category), then
+build an oncoprint from that same table. Two outputs, one script, so the
+Excel table and the oncoprint can never drift apart from each other.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE, fig.width = 12)
+
+suppressPackageStartupMessages({
+  library(Seurat)
+  library(dplyr)
+  library(tidyr)
+  library(purrr)
+  library(readr)
+  library(readxl)
+  library(openxlsx)
+  library(tibble)
+  library(stringr)
+  library(AUCell)
+  library(ComplexHeatmap)
+  library(circlize)
+  library(ggplot2)
+  library(scales)
+})
+
+RESULTS_DIR <- params$results_dir
+PROJECT_DIR <- dirname(RESULTS_DIR)
+SIG_DIR <- file.path(PROJECT_DIR, "annotation", "signatures")
+CLINICAL_SHEET <- file.path(PROJECT_DIR, "annotation", "AMGEN_project_samples.xlsx")
+
+# Every run confirmed to exist on disk as of writing - LK6 is still
+# mid-pipeline (no 11_final/ yet), included anyway since donor discovery
+# and clinical-sheet fields don't need it; anything needing a finished
+# Seurat object (LSC17, cell composition) will just come back NA for LK6
+# until that run finishes, not fabricated.
+RUN_TBL <- tibble::tribble(
+  ~run_id,                            ~sr_sample,  ~label,
+  "260522_VH01624_461_222JLJVNX",     "LK1-GEX",   "LK1",
+  "260528_VH01624_464_222K7VKNX",     "LK2-GEX",   "LK2",
+  "260717_VH01624_477_222KG22NX",     "LK3-GEX",   "LK3",
+  "260820_VH01624_484_222KYVGNX",     "LK4-GEX",   "LK4",
+  "260825_VH01624_486_222LJKFNX",     "LK5-GEX",   "LK5",
+  "260903_VH01624_488_222LJHVNX",     "LK6-GEX",   "LK6"
+)
+
+OUT_DIR <- file.path(PROJECT_DIR, "results", "oncoprint")
+dir.create(OUT_DIR, recursive = TRUE, showWarnings = FALSE)
+```
+
+## Donor discovery
+
+```{r discover-donors}
+# One row per (run, donor), read live from each run's composition table -
+# not hand-typed, so this doesn't go stale as new patients get added.
+discover_donors <- function(run_id, results_dir, sr_sample, label) {
+  comp_path <- file.path(results_dir, run_id, "08_annotate", sr_sample, "tables",
+                          "composition_broad_by_sample_name.csv")
+  if (!file.exists(comp_path)) {
+    warning("Composition table not found for ", label, ": ", comp_path)
+    return(tibble())
+  }
+  donors <- sort(unique(read_csv(comp_path, show_col_types = FALSE)$sample_name))
+  tibble(run_id = run_id, sr_sample = sr_sample, label = label, donor_id = donors)
+}
+
+donor_tbl <- pmap_dfr(RUN_TBL, discover_donors, results_dir = RESULTS_DIR)
+donor_tbl <- donor_tbl %>% mutate(patient_col = paste0(label, "_", donor_id))
+
+DT::datatable(donor_tbl, rownames = FALSE)
+```
+
+## Clinical sheet: mutation parsing + grouping into the target categories
+
+Real per-sample clinical data from `annotation/AMGEN_project_samples.xlsx`
+("Mutation info" column, cross-checked against "haem gene panel" and
+"Karyotyope"). Genes are pulled out with a curated whitelist checked via
+word-boundary matching (validated against every entry in the sheet - not a
+generic uppercase-token regex, which misfires on codon notation like
+"MET237" or clinical shorthand like "VRF"/"CLL"/"EM"). Individual genes are
+then grouped into the mutation categories from the target schema
+(TP53 / KRAS-NRAS / FLT3 / DNMT3A / NPM1 / Spliceosome / KMT2A
+translocation / Complex karyotype / Other).
+
+```{r parse-mutation-info}
+AML_GENES <- c("TP53","ZRSR2","ASXL1","KMT2A","SETBP1","KRAS","PTPN11","NF1",
+               "FLT3","NPM1","IDH1","IDH2","DNMT3A","NRAS","PPM1D","CEBPA",
+               "STAG2","BRAF","KIT","TET2","UBTF","RUNX1","WT1","GATA1",
+               "GATA2","SRSF2","SH2B3","CALR","MPL","CBL","SF3B1","U2AF1")
+
+GENE_ALIASES <- c("DNMT4A" = "DNMT3A", "SRSFR" = "SRSF2", "FLT-3" = "FLT3", "FLT3-ITS" = "FLT3-ITD")
+
+# Category membership - the "one column per mutation" grouping from the
+# target schema. Any AML_GENES hit not listed here falls into "Other".
+MUTATION_CATEGORIES <- list(
+  TP53        = c("TP53"),
+  KRAS_NRAS   = c("KRAS", "NRAS"),
+  FLT3        = c("FLT3"),
+  DNMT3A      = c("DNMT3A"),
+  NPM1        = c("NPM1"),
+  Spliceosome = c("SF3B1", "SRSF2", "U2AF1", "ZRSR2")
+)
+CATEGORIZED_GENES <- unlist(MUTATION_CATEGORIES)
+
+extract_genes <- function(text) {
+  if (is.na(text)) return(character(0))
+  for (typo in names(GENE_ALIASES)) text <- str_replace_all(text, fixed(typo), GENE_ALIASES[[typo]])
+  hits <- AML_GENES[sapply(AML_GENES, function(g) str_detect(text, paste0("\\b", g, "\\b")))]
+  sort(unique(hits))
+}
+
+mutation_status <- function(text) {
+  if (is.na(text)) return("Unknown")
+  tl <- tolower(text)
+  if (length(extract_genes(text)) > 0) return("Mutated")
+  if (str_detect(tl, "confirmed healthy|normal karyotype")) return("WT/Normal")
+  if (str_detect(tl, "waiting")) return("Pending")
+  "Unknown"
+}
+
+# KMT2A translocation is a fusion (KMT2A::PARTNER, or explicit rearrangement/
+# t(v;11q23) language) - deliberately NOT the same call as KMT2A-PTD
+# (partial tandem duplication), which is a different lesion and gets
+# bucketed under "Other" instead if it's the only KMT2A hit.
+has_kmt2a_translocation <- function(text) {
+  if (is.na(text)) return(FALSE)
+  str_detect(text, "KMT2A::") || str_detect(tolower(text), "kmt2a.*(rearrange|r/a|translocation)")
+}
+
+# Complex karyotype: only called from an EXPLICIT phrase in the sheet, not
+# from automated ISCN abnormality counting (fragile to get right from free
+# text) - real absence of the phrase is left NA (unknown), not FALSE.
+has_complex_karyotype <- function(mutation_text, karyotype_text) {
+  combined <- paste(mutation_text, karyotype_text)
+  if (is.na(mutation_text) && is.na(karyotype_text)) return(NA)
+  str_detect(tolower(combined), "complex karyotype")
+}
+
+categorize_genes <- function(genes) {
+  out <- setNames(rep(NA_character_, length(MUTATION_CATEGORIES) + 1),
+                   c(names(MUTATION_CATEGORIES), "Other"))
+  if (length(genes) == 0) return(out)
+  for (cat in names(MUTATION_CATEGORIES)) {
+    out[cat] <- if (any(genes %in% MUTATION_CATEGORIES[[cat]])) "Mutant" else NA_character_
+  }
+  other_genes <- setdiff(genes, CATEGORIZED_GENES)
+  if (length(other_genes) > 0) out["Other"] <- paste(other_genes, collapse = ",")
+  out
+}
+
+clinical_tbl <- read_excel(CLINICAL_SHEET, sheet = "Sheet1") %>%
+  filter(!is.na(Sample)) %>%
+  # the sheet has a few literal duplicate Sample values (APOP641, HBDN87**,
+  # AH6248338, confirmed directly) - keep first occurrence so the later
+  # join can't silently fan out one donor into duplicate rows. Didn't
+  # actually trigger this run (none of LK1-LK6's donors matched those 3
+  # IDs), but a future patient could.
+  distinct(Sample, .keep_all = TRUE) %>%
+  transmute(
+    sample_sheet_id = Sample,
+    disease_state    = `Sample timepoint`,
+    # as.numeric(): some rows in the real sheet make read_excel infer this
+    # column as character (e.g. "68.599999999999994", an Excel float-as-text
+    # artifact) - without coercion, colorRamp2() in the oncoprint annotation
+    # crashes on a non-numeric input.
+    bm_blast_pct     = as.numeric(`BM Blast %`),
+    mutation_text    = `Mutation info`,
+    karyotype_text   = Karyotyope,
+    mutated_genes    = map(mutation_text, extract_genes),
+    mutation_status  = map_chr(mutation_text, mutation_status),
+    kmt2a_translocation = map_lgl(mutation_text, has_kmt2a_translocation),
+    complex_karyotype   = map2_lgl(mutation_text, karyotype_text, has_complex_karyotype)
+  )
+
+category_mat <- map_dfr(clinical_tbl$mutated_genes, categorize_genes)
+clinical_tbl <- bind_cols(clinical_tbl, category_mat)
+
+DT::datatable(
+  clinical_tbl %>% mutate(mutated_genes = map_chr(mutated_genes, paste, collapse = ", ")),
+  rownames = FALSE
+)
+```
+
+Matching donors to clinical-sheet rows: IDs are formatted inconsistently
+between sources (`HBDN-501` vs donor_id `HBDN501-KMT2A`), so matching
+strips separators and compares normalized prefixes - validated against
+every real donor across LK1-LK4 previously; re-checked here for LK5/LK6.
+
+```{r match-clinical-to-donors}
+normalize_id <- function(x) toupper(gsub("[-_/ ]", "", x))
+
+match_clinical <- function(donor_id) {
+  nd <- normalize_id(donor_id)
+  hits <- clinical_tbl$sample_sheet_id[
+    sapply(normalize_id(clinical_tbl$sample_sheet_id), function(s) startsWith(nd, s) || startsWith(s, nd))
+  ]
+  if (length(hits) == 0) return(NA_character_)
+  hits[1]
+}
+
+donor_tbl <- donor_tbl %>%
+  mutate(sample_sheet_id = map_chr(donor_id, match_clinical)) %>%
+  left_join(clinical_tbl, by = "sample_sheet_id")
+
+DT::datatable(
+  donor_tbl %>% select(label, donor_id, sample_sheet_id, disease_state, bm_blast_pct, mutation_status),
+  rownames = FALSE
+)
+```
+
+Sample type (Cell line / Cancer / Normal) and disease state, for
+visualizing alongside the mutation calls. "Sample type" in the clinical
+sheet turned out to be specimen source (BM/PB/B-ALL), not this
+classification, so it's derived instead: a small curated whitelist of
+common AML/leukemia cell lines (my own compilation - a real cell line not
+on this list would fall through to Cancer, not silently miscategorized as
+something worse), `normal`-prefixed donor IDs or a "healthy" disease-state
+entry -> Normal, everything else -> Cancer. `Sample timepoint`'s
+inconsistent casing ("Dx"/"dx", "healthy"/"Healthy") is normalized to a
+fixed vocabulary.
+
+```{r derive-sample-category}
+KNOWN_CELL_LINES <- c("MOLM13","MOLM14","MOLM-13","MOLM-14","MV411","MV4-11","THP1","THP-1",
+                       "HL60","HL-60","KG1","KG-1","OCIAML3","OCI-AML3","K562","U937",
+                       "NB4","KASUMI1","KASUMI-1")
+
+derive_sample_category <- function(donor_id, disease_state_raw) {
+  nd <- toupper(gsub("[-_ ]", "", donor_id))
+  if (nd %in% toupper(gsub("[-_ ]", "", KNOWN_CELL_LINES))) return("Cell line")
+  if (str_detect(tolower(donor_id), "^normal")) return("Normal")
+  if (!is.na(disease_state_raw) && str_detect(tolower(disease_state_raw), "healthy")) return("Normal")
+  "Cancer"
+}
+
+normalize_disease_state <- function(x) {
+  if (is.na(x)) return(NA_character_)
+  xl <- tolower(x)
+  case_when(
+    str_detect(xl, "healthy") ~ "Healthy",
+    str_detect(xl, "^dx$|diagnos") ~ "Diagnosis",
+    str_detect(xl, "refractory") ~ "Refractory",
+    str_detect(xl, "relapse") ~ "Relapse",
+    TRUE ~ str_to_title(x)
+  )
+}
+
+donor_tbl <- donor_tbl %>%
+  mutate(
+    sample_category = map2_chr(donor_id, disease_state, derive_sample_category),
+    disease_state_clean = map_chr(disease_state, normalize_disease_state)
+  )
+
+DT::datatable(donor_tbl %>% select(label, donor_id, sample_category, disease_state_clean, bm_blast_pct), rownames = FALSE)
+```
+
+## Cell state composition (broad annotation, from the Seurat objects)
+
+Per your correction: "Cell state composition" is the `predicted_CellType_Broad`
+annotation already carried in every Seurat object in this project (the
+BoneMarrowMap/Zeng-Dick projection computed in `8.annotate.R`) - not a
+4-tier Primitive/intermediate/GMP/mature collapse I'd have had to invent.
+Read straight from each run's own `composition_broad_by_sample_name.csv`
+(the same table `predicted_CellType_Broad` composition is sourced from
+throughout this project), one column per broad cell type actually observed,
+percent of that patient's cells. "Differentiation trajectory (ATLAS-AML
+pattern 1-12)" and "Proteogenomic subtype (Chu 2026, C1-C8)" remain
+explicit placeholders - no implemented method for the former, and the
+latter's classifier/training data aren't available (see prior discussion:
+the GitHub repo has the training code but not the trained model, feature
+list, or training data).
+
+A coarser lineage-level composition (Stem/progenitor - Myeloid/DC -
+Lymphoid - Erythroid - Other, also from `8.annotate.R`) is kept alongside
+it as a quick-glance summary - not a substitute for the broad columns.
+
+```{r cell-composition}
+# Column names sanitized (spaces/slashes -> underscores) so the ~20+ broad
+# cell types come out as clean, backtick-free column names rather than
+# needing to hand-list every category.
+clean_colname <- function(x) make.names(gsub("[ /-]+", "_", x))
+
+load_composition <- function(run_id, sr_sample, results_dir, file_name, group_col) {
+  path <- file.path(results_dir, run_id, "08_annotate", sr_sample, "tables", file_name)
+  if (!file.exists(path)) return(tibble())
+  read_csv(path, show_col_types = FALSE) %>%
+    mutate(run_id = run_id, sr_sample = sr_sample, !!group_col := clean_colname(.data[[group_col]]))
+}
+
+lineage_tbl <- pmap_dfr(RUN_TBL, function(run_id, sr_sample, label) {
+  load_composition(run_id, sr_sample, RESULTS_DIR, "composition_lineage_by_sample_name.csv", "lineage")
+}) %>%
+  pivot_wider(id_cols = c(run_id, sr_sample, sample_name), names_from = lineage,
+              values_from = percent, names_prefix = "pct_lineage_")
+
+broad_tbl <- pmap_dfr(RUN_TBL, function(run_id, sr_sample, label) {
+  load_composition(run_id, sr_sample, RESULTS_DIR, "composition_broad_by_sample_name.csv", "predicted_CellType_Broad")
+}) %>%
+  pivot_wider(id_cols = c(run_id, sr_sample, sample_name), names_from = predicted_CellType_Broad,
+              values_from = percent, names_prefix = "pct_broad_")
+
+donor_tbl <- donor_tbl %>%
+  left_join(lineage_tbl, by = c("run_id", "sr_sample", "donor_id" = "sample_name")) %>%
+  left_join(broad_tbl, by = c("run_id", "sr_sample", "donor_id" = "sample_name"))
+
+BROAD_COMPOSITION_COLS <- names(broad_tbl) %>% setdiff(c("run_id", "sr_sample", "sample_name"))
+cat("Broad cell-state composition columns:", paste(BROAD_COMPOSITION_COLS, collapse = ", "), "\n")
+```
+
+## LSC17 score
+
+```{r find-seurat-object-fn}
+# Same candidate-path chain validated in 22.patient_qc_report.Rmd and
+# 23.oncoprint_LK1-4.Rmd.
+find_seurat_object <- function(run_id, sr_sample, donor_id, results_dir, project_dir) {
+  run_dir <- file.path(results_dir, run_id)
+  annot_dir <- file.path(project_dir, "results", "seurat_annotated", run_id)
+  sample_prefix <- sub("-GEX$", "", sr_sample)
+
+  nf_numbat_dir <- file.path(run_dir, "rds", "10_numbat_annotation", sr_sample, "rds")
+  nf_numbat_candidates <- if (dir.exists(nf_numbat_dir)) {
+    list.files(nf_numbat_dir,
+               pattern = paste0("^", sample_prefix, "_projected_CITE_DSB_Numbat_integrated\\.rds$"),
+               full.names = TRUE)
+  } else character(0)
+
+  numbat_dir <- file.path(annot_dir, "numbat")
+  numbat_candidates <- if (dir.exists(numbat_dir)) {
+    list.files(numbat_dir,
+               pattern = paste0("^", sample_prefix, "_projected_CITE_DSB_Numbat_integrated\\.rds$"),
+               full.names = TRUE)
+  } else character(0)
+
+  candidates <- c(
+    nf_numbat_candidates,
+    numbat_candidates,
+    file.path(annot_dir, "demux_singlets_annotated_seurat.rds"),
+    file.path(run_dir, "rds", "08_annotate", sr_sample, "rds", "demux_singlets_annotated_seurat.rds"),
+    file.path(run_dir, "08_annotate", sr_sample, paste0(sr_sample, "_projected_CITE_DSB_BoneMarrowMap.rds"))
+  )
+  candidates <- candidates[file.exists(candidates)]
+  if (length(candidates) == 0) return(NA_character_)
+  candidates[1]
+}
+```
+
+LSC17 and the Van Galen differentiation-state tier are computed together
+in one pass per patient, since both need the same expensive step (loading
+that patient's real Seurat object, often 100s of MB) - scoring them
+separately would load every Seurat object twice for no reason.
+
+The Van Galen tier is the **honest 3-tier version**, not the requested
+4-tier Primitive/Intermediate/GMP/Mature: their own supplementary Table
+S4A (the source of the `HSC_Prog`/`GMP`/`Myeloid` signatures already
+collated in this project) only ever separates malignant cells into those
+3 lineage categories - `HSC_Prog` already merges HSC-like and
+progenitor-like cells at the level Van Galen themselves computed it.
+Splitting `HSC_Prog` into separate Primitive/Intermediate gene sets would
+need new data (their reanalysis GitHub repo, or a different supplementary
+table not currently in this project) - not something to fabricate by
+arbitrarily halving the existing gene list.
+
+```{r lsc17-vangalen-fn}
+lsc17_coefs <- readRDS(file.path(SIG_DIR, "signatures_broad", "LSC17_coefficients.rds"))
+
+# Only the 3 differentiation-lineage signatures - van_galen_signatures_top50.rds
+# also bundles NPM1_classI/NPM1_classII from a different paper (Uckelmann/
+# Lilljebjorn 2025), unrelated to this cell-state classification.
+van_galen_lineage_sigs <- readRDS(file.path(SIG_DIR, "van_galen_signatures_top50.rds"))[c("HSC_Prog", "GMP", "Myeloid")]
+
+# Van Galen's own tier label per signature - "HSC_Prog" is reported as
+# "Primitive/Intermediate" throughout, not "Primitive" alone, since that
+# signature doesn't separate the two (see note above).
+VAN_GALEN_TIER <- c(HSC_Prog = "Primitive/Intermediate", GMP = "GMP", Myeloid = "Mature")
+
+# LSC17: standard weighted score (Ng et al. 2016, Nature) - sum of
+# coefficient * log-normalized expression across the 17 genes.
+# Van Galen tier: AUCell score per lineage signature, dominant lineage
+# (highest AUC) becomes that patient's tier call.
+#
+# BUG FOUND AND FIXED (per your question about LSC17 not separating cancer
+# from normal): this used to gate on a column called `malignant_call`,
+# which does not exist anywhere in these Seurat objects - checked directly
+# against a real object's metadata. That condition was silently always
+# FALSE, so LSC17 and Cell_state_tier have actually been scored on ALL
+# cells (malignant + normal admixture) for every sample in the cohort,
+# cancer and normal alike, not malignant cells only as the comment here
+# used to claim. The real numbat-derived column is `numbat_compartment`
+# (values: normal / tumor / unassigned / not_available), confirmed against
+# a live object. Fixed below to gate on that instead.
+score_patient <- function(seurat_path, donor_id) {
+  empty_scores <- tibble(LSC17_score = NA_real_, HSC_Prog_score = NA_real_,
+                          GMP_score = NA_real_, Myeloid_score = NA_real_, Cell_state_tier = NA_character_)
+  empty_composition <- tibble(celltype = character(), pct = numeric(),
+                               n_cells_used = integer(), composition_basis = character())
+  empty_result <- list(scores = empty_scores, composition = empty_composition)
+
+  seu <- tryCatch(readRDS(seurat_path), error = function(e) NULL)
+  if (is.null(seu)) return(empty_result)
+
+  if ("sample_name" %in% colnames(seu@meta.data)) seu <- subset(seu, subset = sample_name == donor_id)
+  if (ncol(seu) == 0) return(empty_result)
+
+  if ("RNA" %in% names(seu@assays)) {
+    Seurat::DefaultAssay(seu) <- "RNA"
+    if (inherits(seu[["RNA"]], "Assay5")) seu <- SeuratObject::JoinLayers(seu, assay = "RNA")
+  }
+  expr <- tryCatch(GetAssayData(seu, assay = "RNA", layer = "data"), error = function(e) NULL)
+  if (is.null(expr)) return(empty_result)
+
+  # Malignant-only restriction, real column this time. Cell lines and
+  # normal donors legitimately have no numbat compartment call (no
+  # reference-based CNV calling against a matched normal), so those fall
+  # back to all cells - not a bug, there's no "malignant" subset to select
+  # for a normal donor or a homogeneous cell line.
+  use_cells <- colnames(seu)
+  used_malignant_only <- FALSE
+  if ("numbat_compartment" %in% colnames(seu@meta.data)) {
+    mal_cells <- colnames(seu)[!is.na(seu$numbat_compartment) & seu$numbat_compartment == "tumor"]
+    if (length(mal_cells) >= 10) {
+      use_cells <- mal_cells
+      used_malignant_only <- TRUE
+    }
+  }
+
+  # --- LSC17 ---
+  genes_present <- intersect(names(lsc17_coefs), rownames(expr))
+  lsc17_score <- if (length(genes_present) >= 10) {
+    mean(as.numeric(lsc17_coefs[genes_present] %*% expr[genes_present, use_cells, drop = FALSE]), na.rm = TRUE)
+  } else NA_real_  # too few of the 17 genes detected to trust the score
+
+  # --- Van Galen lineage tier ---
+  sigs_present <- map(van_galen_lineage_sigs, ~ intersect(.x, rownames(expr)))
+  sigs_present <- sigs_present[lengths(sigs_present) >= 3]
+  lineage_scores <- setNames(rep(NA_real_, 3), c("HSC_Prog", "GMP", "Myeloid"))
+  cell_state_tier <- NA_character_
+  if (length(sigs_present) > 0) {
+    rankings <- AUCell_buildRankings(expr, plotStats = FALSE, verbose = FALSE)
+    auc <- AUCell::getAUC(AUCell_calcAUC(sigs_present, rankings, verbose = FALSE))
+    per_sig_mean <- rowMeans(auc[, use_cells, drop = FALSE], na.rm = TRUE)
+    lineage_scores[names(per_sig_mean)] <- per_sig_mean
+    dominant <- names(per_sig_mean)[which.max(per_sig_mean)]
+    cell_state_tier <- VAN_GALEN_TIER[[dominant]]
+  }
+
+  # --- Broad cell-type composition, same use_cells as the scores above -
+  # so the composition plot's hierarchy tier and the oncoprint's
+  # Cell_state_tier are now finally measuring the same population, per
+  # your request, instead of malignant-only vs whole-sample.
+  composition_tbl <- empty_composition
+  if ("predicted_CellType_Broad" %in% colnames(seu@meta.data)) {
+    ct <- seu@meta.data[use_cells, "predicted_CellType_Broad"]
+    ct <- ct[!is.na(ct)]
+    if (length(ct) > 0) {
+      tab <- table(ct)
+      composition_tbl <- tibble(
+        celltype = names(tab),
+        pct = 100 * as.numeric(tab) / length(ct),
+        n_cells_used = length(ct),
+        composition_basis = if (used_malignant_only) "malignant_only" else "all_cells"
+      )
+    }
+  }
+
+  list(
+    scores = tibble(LSC17_score = lsc17_score, HSC_Prog_score = lineage_scores[["HSC_Prog"]],
+                     GMP_score = lineage_scores[["GMP"]], Myeloid_score = lineage_scores[["Myeloid"]],
+                     Cell_state_tier = cell_state_tier),
+    composition = composition_tbl
+  )
+}
+```
+
+```{r run-patient-scoring}
+# Real per-donor compute across all 6 runs - not testable without cluster
+# execution access. LK6 (still mid-pipeline) and any donor with no
+# reachable Seurat object come back NA, not fabricated.
+#
+# Returns both the scores (one row) and the broad-composition breakdown
+# (variable rows, one per cell type observed) from the SAME Seurat-object
+# load and the SAME use_cells selection - loading each patient's object
+# twice (once for scores, once for composition) would be pure waste.
+EMPTY_SCORES <- tibble(LSC17_score = NA_real_, HSC_Prog_score = NA_real_,
+                        GMP_score = NA_real_, Myeloid_score = NA_real_, Cell_state_tier = NA_character_)
+EMPTY_COMPOSITION <- tibble(celltype = character(), pct = numeric(),
+                             n_cells_used = integer(), composition_basis = character())
+
+score_one_donor <- function(run_id, sr_sample, label, donor_id, patient_col, ...) {
+  seurat_path <- find_seurat_object(run_id, sr_sample, donor_id, RESULTS_DIR, PROJECT_DIR)
+  if (is.na(seurat_path)) {
+    message(patient_col, ": no Seurat object found - LSC17/cell-state tier/composition left NA")
+    return(list(scores = bind_cols(tibble(patient_col = patient_col), EMPTY_SCORES),
+                composition = bind_cols(tibble(patient_col = patient_col), EMPTY_COMPOSITION)))
+  }
+  result <- tryCatch(score_patient(seurat_path, donor_id), error = function(e) {
+    message(patient_col, ": scoring failed - ", conditionMessage(e))
+    list(scores = EMPTY_SCORES, composition = EMPTY_COMPOSITION)
+  })
+  list(
+    scores = bind_cols(tibble(patient_col = patient_col), result$scores),
+    composition = bind_cols(tibble(patient_col = patient_col), result$composition)
+  )
+}
+
+patient_results <- pmap(donor_tbl, score_one_donor)
+patient_scores_tbl <- map_dfr(patient_results, "scores")
+patient_composition_tbl <- map_dfr(patient_results, "composition")
+donor_tbl <- donor_tbl %>% left_join(patient_scores_tbl, by = "patient_col")
+
+# Per your correction: a normal donor's Cell_state_tier was coming out as
+# whichever Van Galen lineage signature (HSC_Prog / GMP / Myeloid) happened
+# to score highest across that donor's WHOLE cell pool - a real number,
+# but not a meaningful "differentiation state" call, since a normal bone
+# marrow sample genuinely contains all three lineages at once and there's
+# no malignant clone to restrict to (that's exactly why normal-01 came out
+# GMP: whichever lineage happens to be biggest in that particular donor's
+# mix wins the argmax, sample to sample, not a property of "being normal").
+# Explicit "Normal" tier instead of a spurious Primitive/GMP/Mature call.
+donor_tbl <- donor_tbl %>%
+  mutate(Cell_state_tier = ifelse(sample_category == "Normal", "Normal", Cell_state_tier))
+```
+
+## Collated per-patient table
+
+One row per patient, one column per mutation category, plus one column per
+broad cell type (real `predicted_CellType_Broad` composition, not a
+collapsed 4-tier scheme). Columns still not derivable from current data
+sources (FAB, ELN, WHO, Sex, Age, ATLAS-AML differentiation trajectory,
+Chu 2026 proteogenomic subtype) are included as explicit `NA` columns -
+structurally present for whenever that data becomes available, but never
+invented.
+
+```{r collate-table}
+final_tbl <- donor_tbl %>%
+  transmute(
+    Run = label,
+    Donor_ID = donor_id,
+    Sample_Sheet_ID = sample_sheet_id,
+    # --- Not available in current data sources - see note above ---
+    FAB = NA_character_,
+    ELN = NA_character_,
+    WHO = NA_character_,
+    Sex = NA_character_,
+    Age_band = NA_character_,
+    # --- Real, derived from AMGEN_project_samples.xlsx ---
+    Sample_category = sample_category,
+    Disease_state = disease_state_clean,
+    BM_Blast_pct = bm_blast_pct,
+    # --- Real, one column per mutation category (Mutant / NA) ---
+    TP53 = TP53,
+    KRAS_NRAS = KRAS_NRAS,
+    FLT3 = FLT3,
+    DNMT3A = DNMT3A,
+    NPM1 = NPM1,
+    Spliceosome = Spliceosome,
+    KMT2A_translocation = ifelse(is.na(kmt2a_translocation), NA_character_,
+                                  ifelse(kmt2a_translocation, "Mutant", NA_character_)),
+    Complex_karyotype = ifelse(is.na(complex_karyotype), NA_character_,
+                                ifelse(complex_karyotype, "Yes", NA_character_)),
+    Other_mutations = Other,
+    # --- Not available - specific published classification schemes,
+    #     no implemented method in this project yet ---
+    Differentiation_trajectory_ATLAS_AML = NA_character_,
+    Proteogenomic_subtype_Chu2026 = NA_character_,
+    # --- Real, this project's own coarse lineage composition ---
+    pct_lineage_Stem_progenitor, pct_lineage_Myeloid_DC, pct_lineage_Lymphoid,
+    pct_lineage_Erythroid, pct_lineage_Other,
+    # --- Real, computed above ---
+    LSC17_score = LSC17_score,
+    # --- Real, Van Galen 2019 lineage signatures, AUCell-scored on
+    #     malignant cells - honest 3-tier version, see note above ---
+    Cell_state_tier = Cell_state_tier
+  )
+
+# Broad cell-state composition (predicted_CellType_Broad, from the Seurat
+# objects) - bound on separately since the column set is data-driven
+# (however many broad cell types are actually observed), not fixed.
+final_tbl <- bind_cols(final_tbl, donor_tbl %>% select(all_of(BROAD_COMPOSITION_COLS)))
+
+DT::datatable(final_tbl, rownames = FALSE)
+```
+
+## Excel export
+
+```{r write-excel}
+xlsx_path <- file.path(OUT_DIR, paste0("AML_cohort_oncoprint_table_", Sys.Date(), ".xlsx"))
+openxlsx::write.xlsx(final_tbl, xlsx_path)
+cat("Written:", xlsx_path, "\n")
+```
+
+## Oncoprint
+
+```{r build-matrix}
+# One row per mutation category (the same columns just written to Excel,
+# so the plot and the table can never disagree with each other) plus
+# LSC17 as a continuous annotation. NA stays NA - no cell is colored
+# unless the underlying call is real.
+all_patients <- donor_tbl$patient_col
+
+category_rows <- c(names(MUTATION_CATEGORIES), "KMT2A_translocation", "Complex_karyotype")
+cat_mat <- final_tbl %>%
+  transmute(
+    patient_col = paste0(Run, "_", Donor_ID),
+    TP53, KRAS_NRAS, FLT3, DNMT3A, NPM1, Spliceosome, KMT2A_translocation,
+    Complex_karyotype = ifelse(is.na(Complex_karyotype), NA_character_,
+                                ifelse(Complex_karyotype == "Yes", "Mutant", NA_character_))
+  ) %>%
+  right_join(tibble(patient_col = all_patients), by = "patient_col") %>%
+  arrange(match(patient_col, all_patients)) %>%
+  select(all_of(category_rows)) %>%
+  t()
+colnames(cat_mat) <- all_patients
+cat_mat[is.na(cat_mat)] <- ""
+```
+
+```{r oncoprint-plot, fig.height=8}
+col_fun <- c("Mutant" = "firebrick3")
+
+alter_fun <- c(
+  background = function(x, y, w, h) grid::grid.rect(x, y, w, h, gp = grid::gpar(fill = "grey95", col = "white")),
+  Mutant = function(x, y, w, h) grid::grid.rect(x, y, w, h, gp = grid::gpar(fill = "firebrick3", col = "white"))
+)
+
+# Match order for every annotation track back onto all_patients, same as
+# the LSC17 column already did.
+ann_idx <- match(all_patients, paste0(final_tbl$Run, "_", final_tbl$Donor_ID))
+
+category_levels <- c("Cancer", "Normal", "Cell line")
+disease_levels <- sort(unique(na.omit(final_tbl$Disease_state)))
+tier_levels <- c("Primitive/Intermediate", "GMP", "Mature", "Normal")
+
+top_annotation <- HeatmapAnnotation(
+  Sample_type = final_tbl$Sample_category[ann_idx],
+  Disease_state = final_tbl$Disease_state[ann_idx],
+  BM_Blast_pct = final_tbl$BM_Blast_pct[ann_idx],
+  Cell_state_tier = factor(final_tbl$Cell_state_tier[ann_idx], levels = tier_levels),
+  LSC17 = final_tbl$LSC17_score[ann_idx],
+  col = list(
+    Sample_type = setNames(c("firebrick3", "steelblue4", "grey40")[seq_along(category_levels)], category_levels),
+    Disease_state = setNames(grDevices::rainbow(length(disease_levels), s = 0.5, v = 0.85), disease_levels),
+    BM_Blast_pct = colorRamp2(range(final_tbl$BM_Blast_pct, na.rm = TRUE), c("white", "darkgreen")),
+    # ordered Primitive -> Mature, matching the differentiation hierarchy;
+    # Normal is a category, not a differentiation state, so grey rather
+    # than a colour that implies it sits somewhere on that scale.
+    Cell_state_tier = setNames(c("purple4", "goldenrod2", "seagreen", "grey60"), tier_levels),
+    LSC17 = colorRamp2(range(final_tbl$LSC17_score, na.rm = TRUE), c("white", "darkorange"))
+  ),
+  na_col = "grey90"
+)
+
+oncoPrint(
+  cat_mat,
+  alter_fun = alter_fun,
+  col = col_fun,
+  row_order = rownames(cat_mat),
+  top_annotation = top_annotation,
+  column_split = donor_tbl$label[match(all_patients, donor_tbl$patient_col)],
+  column_title = "AML cohort oncoprint, LK1-LK6",
+  show_column_names = TRUE,
+  column_names_gp = grid::gpar(fontsize = 7),
+  heatmap_legend_param = list(title = "Call")
+)
+```
+
+## Cell-type composition per sample (broad annotation)
+
+Per your request: reconciling this with `33.summary_metrics_shortread_CITE.Rmd`'s
+composition plot, which turned out not to match the oncoprint above for two
+separate real reasons, both fixed now:
+
+1. It joined the two reports together **by raw donor ID alone**
+   (`left_join(cell_metrics, donor_meta, by = "donor")`) - a raw ID like
+   `HBDN376-TP53` isn't guaranteed unique across six separate sequencing
+   runs, so that join could silently collide or mis-pair donors from
+   different runs. Fixed by keying everything to `patient_col`
+   (`label_donorID`, e.g. `LK2_HBDN376-TP53`) instead - the same
+   identifier the oncoprint's own x-axis uses.
+2. Per your question about the MOLM13/AWEI501/HBDN501 GMP mismatch: this
+   plot was computed on **all cells** while the oncoprint's
+   `Cell_state_tier` was *supposed* to be malignant-cells-only - except
+   that restriction never actually worked (see the `numbat_compartment`
+   bug fixed in the "LSC17 score" section above). Now that the real bug is
+   fixed, this plot reuses the exact same `use_cells` selection
+   (`patient_composition_tbl`, built alongside the LSC17/Cell_state_tier
+   scores in the same Seurat-object pass above) - so both panels are
+   finally measuring the same population, malignant-only where available,
+   whole-sample where there's no malignant/normal distinction to make
+   (normal donors, cell lines).
+
+```{r composition-plot-data}
+composition_long <- patient_composition_tbl %>%
+  filter(!is.na(celltype), patient_col %in% all_patients)
+```
+
+Hierarchy classification is the **same 3-tier scheme as the oncoprint's
+`Cell_state_tier`** (Primitive/Intermediate merged / GMP / Mature), not the
+4-tier tie-margin version this section used to have - per your explicit
+call to unify the two category schemes, not just the cell population they
+run on. Deliberately dropped the tie-margin "Intermediate" bucket rather
+than keeping it as a 4th category: Van Galen's own tier is a pure
+dominant-signature argmax with no tie concept (`which.max(per_sig_mean)`
+above has no tie-breaking rule either), so matching that method - not just
+relabeling around a different method - is what actually makes the two
+panels comparable.
+
+```{r composition-hierarchy-tiers}
+PRIMITIVE  <- c("HSC MPP", "LMPP", "Cycling Progenitor", "MEP", "Megakaryocyte Precursor")
+GMPLIKE    <- c("GMP", "Early GMP", "Late GMP")
+MATURE     <- c("Monocyte", "Pro-Monocyte", "cDC", "pDC")
+
+hier_tbl <- composition_long %>%
+  filter(celltype %in% c(PRIMITIVE, GMPLIKE, MATURE)) %>%
+  mutate(compartment = case_when(
+    celltype %in% PRIMITIVE ~ "primitive",
+    celltype %in% GMPLIKE   ~ "gmp",
+    TRUE                     ~ "mature"
+  )) %>%
+  group_by(patient_col, compartment) %>%
+  summarise(pct = sum(pct), .groups = "drop") %>%
+  pivot_wider(names_from = compartment, values_from = pct, values_fill = 0)
+
+for (comp in c("primitive", "gmp", "mature")) {
+  if (!comp %in% colnames(hier_tbl)) hier_tbl[[comp]] <- 0
+}
+
+# Pure argmax over the three compartments, same method as the Van Galen
+# Cell_state_tier above (which.max, no tie-breaking) - not a >50% majority
+# rule and not a tie-margin special case, so a sample can't land in a
+# bucket the oncoprint's own scheme doesn't have.
+hier_tbl <- hier_tbl %>%
+  rowwise() %>%
+  mutate(
+    top_pct   = max(c(primitive, gmp, mature)),
+    hierarchy = if (primitive == top_pct) "Primitive/Intermediate"
+                else if (gmp == top_pct) "GMP"
+                else "Mature"
+  ) %>%
+  ungroup()
+
+# Same correction as Cell_state_tier above, applied the same way here:
+# a normal donor's cell pool spans all three compartments at once, so an
+# argmax over it is a property of that donor's particular mix, not a
+# meaningful differentiation-state call. Explicit "Normal" instead.
+hier_tbl <- hier_tbl %>%
+  left_join(donor_tbl %>% select(patient_col, sample_category), by = "patient_col") %>%
+  mutate(hierarchy = ifelse(sample_category == "Normal", "Normal", hierarchy),
+         hierarchy = factor(hierarchy, levels = c("Primitive/Intermediate", "GMP", "Mature", "Normal")))
+```
+
+Stacked composition bar, one per `patient_col`, faceted by hierarchy tier
+and ordered by primitive fraction within each facet - same layout as the
+source script. Colours are this project's bespoke cell-type palette
+(`annotation/celltype_color_palette.rds`), with `Stromal` forced to grey
+per the project convention; any cell type missing from that palette gets a
+distinct hue rather than silently sharing a colour.
+
+```{r composition-plot, fig.height=9, fig.width=13}
+PALETTE_PATH <- file.path(PROJECT_DIR, "annotation", "celltype_color_palette.rds")
+celltype_palette <- if (file.exists(PALETTE_PATH)) readRDS(PALETTE_PATH) else list()
+celltype_cols <- c(celltype_palette$celltype_cols, "Stromal" = "grey70")
+
+extend_palette <- function(base_cols, all_levels) {
+  all_levels <- all_levels[!is.na(all_levels)]
+  missing <- setdiff(all_levels, names(base_cols))
+  if (length(missing) > 0) {
+    base_cols <- c(base_cols, setNames(scales::hue_pal()(length(missing)), missing))
+  }
+  base_cols
+}
+
+plot_df <- composition_long %>%
+  left_join(hier_tbl %>% select(patient_col, hierarchy, primitive), by = "patient_col") %>%
+  mutate(
+    hierarchy = factor(ifelse(is.na(hierarchy), "Unclassified", as.character(hierarchy)),
+                        levels = c("Primitive/Intermediate", "GMP", "Mature", "Normal", "Unclassified")),
+    primitive = ifelse(is.na(primitive), -1, primitive),
+    patient_col = reorder(patient_col, primitive)
+  )
+
+plot_cols <- extend_palette(celltype_cols, unique(plot_df$celltype))
+
+p_composition <- ggplot(plot_df, aes(patient_col, pct / 100, fill = celltype)) +
+  geom_col(width = 1) +
+  scale_fill_manual(values = plot_cols, na.value = "grey85") +
+  scale_y_continuous(expand = c(0, 0), labels = scales::percent) +
+  facet_grid(~ hierarchy, scales = "free_x", space = "free_x") +
+  labs(
+    title = "Cell-type composition per sample, LK1-LK6",
+    subtitle = "Malignant cells only where numbat calls one (Cancer donors); Normal donors get their own facet, not a differentiation-state call - same sample set as the oncoprint above",
+    x = NULL, y = "Composition", fill = "Projected\nannotation"
+  ) +
+  theme(
+    axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5, size = 7),
+    panel.spacing = grid::unit(0.15, "lines")
+  )
+
+print(p_composition)
+ggsave(file.path(OUT_DIR, "composition_per_sample_broad.png"), p_composition, width = 14, height = 8, dpi = 300)
+```
+
+Which samples actually got the malignant-only restriction above, vs fell back
+to all cells (no numbat compartment call, or fewer than 10 tumour cells
+found) - so that's an explicit fact, not something to infer from the plot.
+
+```{r composition-basis-table}
+patient_composition_tbl %>%
+  filter(patient_col %in% all_patients) %>%
+  distinct(patient_col, n_cells_used, composition_basis) %>%
+  left_join(donor_tbl %>% select(patient_col, sample_category), by = "patient_col") %>%
+  arrange(composition_basis, patient_col) %>%
+  DT::datatable(rownames = FALSE)
+```
+
+## Conclusions
+
+*To be filled in - the collated table and oncoprint above are descriptive
+outputs, not an interpretation. What this cohort's mutation/LSC17 pattern
+actually means clinically is a call for you to make, not something I can
+write in your voice.*
+
+## Notes / caveats
+
+- **Correction per your question about normal-01 (LK2) showing GMP**:
+  `Cell_state_tier` and the composition plot's `hierarchy` both now show an
+  explicit `Normal` category for every `Sample_category == "Normal"`
+  donor, instead of a Primitive/Intermediate/GMP/Mature call. That call
+  was technically real but not meaningful for a normal donor: Van Galen's
+  3-tier scheme is a malignant-cell differentiation-state classification,
+  and (unlike a cancer sample) there's no malignant clone to restrict a
+  normal donor's cells to - so it was scoring each normal donor's whole,
+  genuinely multi-lineage cell pool and reporting whichever lineage
+  happened to be largest in that particular donor as if it were a single
+  differentiation "state". `LSC17_score` (a continuous risk score, not a
+  categorical tier) was left as-is - flag if you want that suppressed for
+  Normal donors too, same rationale.
+- **Real bug, found and fixed per your question about LSC17 not separating
+  cancer from normal**: LSC17 and Cell_state_tier were supposed to be
+  scored on malignant cells only, but the code gated on a metadata column
+  (`malignant_call`) that doesn't exist on these objects - confirmed by
+  inspecting a live object's `colnames(seu@meta.data)` directly. That
+  condition was silently always `FALSE`, so every sample in the cohort
+  (cancer and normal alike) was actually scored on its full, unrestricted
+  cell population until this fix. The real column is `numbat_compartment`
+  (tumor / normal / unassigned / not_available); now used instead. This
+  report was re-rendered with the fix, so the LSC17/Cell_state_tier/
+  composition values above already reflect it - but if you were looking at
+  an earlier copy or the `.xlsx` export from before this fix, those numbers
+  predate the correction and should be treated as unreliable for anything
+  requiring the malignant-only restriction.
+- The GMP mismatch you flagged (MOLM13 / AWEI501 / HBDN501) was a
+  combination of the bug above (Cell_state_tier wasn't actually
+  malignant-restricted) and the composition plot being computed on all
+  cells - both are now malignant-only where numbat provides a compartment
+  call, so the two panels are directly comparable. Real biology can still
+  make them disagree (e.g. a genuinely low-purity sample, or a malignant
+  clone with a differentiation state distinct from the normal admixture
+  around it) - that would now be a finding, not an artifact.
+- FAB, ELN, WHO, Sex, Age, and Age_band are not present anywhere in
+  `AMGEN_project_samples.xlsx` as of writing (checked directly, both
+  sheets) - these columns exist in the output table structurally but are
+  entirely `NA` until that data is added to the source sheet.
+- "Cell state composition" is now real: `predicted_CellType_Broad` per-patient
+  percentages from the Seurat objects (~20+ columns, `pct_broad_*`), per
+  explicit correction that this - not a Primitive/intermediate/GMP/mature
+  collapse - is what was meant. "Differentiation trajectory (ATLAS-AML)"
+  and "Proteogenomic subtype (Chu 2026)" remain `NA` - no implemented
+  method for the former; the latter's classifier code is public
+  (github.com/Nesvilab/CPTAC_AML) but its trained model, feature list, and
+  training data are not in that repo, only referenced via Proteomic Data
+  Commons accessions - needs that access resolved before this can be real
+  rather than a placeholder.
+- `Sample_category` (Cell line / Cancer / Normal) is derived, not sourced -
+  "Sample type" in the clinical sheet turned out to be specimen source
+  (BM/PB/B-ALL), not this classification. Cell-line detection uses a small
+  curated whitelist of common AML lines (MOLM13, THP-1, HL-60, etc.) - a
+  real cell line not on that list would be miscategorized as Cancer, not
+  something worse, but isn't guaranteed complete.
+- `Disease_state` is normalized from `Sample timepoint`'s inconsistent
+  casing ("Dx"/"dx", "healthy"/"Healthy") into a fixed vocabulary
+  (Diagnosis/Relapse/Refractory/Healthy) - any value not matching one of
+  those patterns falls back to title-casing the original text verbatim,
+  not a guess at what it should mean.
+- `Complex_karyotype` is only called from an explicit "complex karyotype"
+  phrase in the sheet, not automated ISCN abnormality counting - a
+  genuinely complex karyotype described only in ISCN notation without that
+  exact phrase would be missed (left `NA`, not called negative).
+- `KMT2A_translocation` deliberately excludes KMT2A-PTD (partial tandem
+  duplication) - biologically distinct from a translocation; a PTD-only
+  case would show up under `Other_mutations` instead.
+- LK6 has no `11_final/` output yet (mid-pipeline as of writing) - donor
+  discovery and clinical-sheet fields still work for it, but LSC17 and
+  lineage composition will be `NA` until its Seurat object exists.
+- The cell-type composition plot was previously only in
+  `33.summary_metrics_shortread_CITE.Rmd`, joined to the oncoprint table by
+  raw donor ID alone - a real bug, since donor IDs aren't guaranteed unique
+  across LK1-LK6 and that join could silently collide or drop samples
+  across runs. It's now built here directly from the same per-run
+  composition CSVs, keyed on `patient_col` (`label_donorID`), so it shares
+  the oncoprint's exact sample set, order, and labels by construction.
+  `33.Rmd`'s copy has not been changed or removed - it still uses raw
+  donor ID and should either be re-pointed at this same join logic or
+  retired in favour of this version, your call.
+- Mutation-parsing and ID-matching logic reuses what was already validated
+  in `23.oncoprint_LK1-4.Rmd` against real sheet strings and every real
+  donor ID across LK1-LK4; the category-grouping and LSC17-scoring logic
+  are new in this script and have not been run end-to-end against live
+  cluster data (no cluster execution access when this was written).

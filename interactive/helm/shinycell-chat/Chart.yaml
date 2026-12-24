@@ -1,0 +1,18 @@
+apiVersion: v2
+name: shinycell-chat
+description: ShinyCellModular single-cell browser with an ellmer/shinychat LLM tab
+type: application
+
+# version    = the chart's own version, bump on any template change
+# appVersion = the container image tag this chart defaults to
+version: 0.1.0
+appVersion: "0.1.0"
+
+maintainers:
+  - name: Nenad Bartonicek
+    email: nbartonicek@gmail.com
+
+keywords:
+  - single-cell
+  - shiny
+  - llm

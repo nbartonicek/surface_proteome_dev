@@ -1,0 +1,95 @@
+# ---------------------------------------------------------------------------
+# Defaults. Override per environment with -f my-values.yaml or --set.
+#
+# NOTHING SECRET GOES IN THIS FILE. The LLM API key is read from a pre-existing
+# Kubernetes Secret (see llm.secretName). Charts get committed to git and
+# pushed to registries; keys must not travel with them.
+# ---------------------------------------------------------------------------
+
+image:
+  repository: harbor.example.org/nbartonicek/shinycell-chat
+  tag: "0.1.0"          # pin; avoid :latest so rollbacks are meaningful
+  pullPolicy: IfNotPresent
+imagePullSecrets: []     # e.g. [{name: harbor-pull}]
+
+replicaCount: 1
+
+service:
+  type: ClusterIP
+  port: 80
+  targetPort: 3838
+
+# OpenShift/OKD Route. On plain Kubernetes set route.enabled=false and use
+# ingress instead.
+route:
+  enabled: true
+  host: ""               # "" lets OKD generate one
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+
+ingress:
+  enabled: false
+  className: ""
+  host: shinycell.example.org
+  annotations: {}
+  tls: []
+
+# --- the dataset bundle -----------------------------------------------------
+# Produced by 6.make_bundle.R and mounted read-only at /data.
+# Keep it OUT of the image: bundles are large and change independently of code.
+data:
+  # "pvc"      - mount an existing PersistentVolumeClaim (recommended)
+  # "emptyDir" - ephemeral, for smoke-testing the image only
+  mode: pvc
+  existingClaim: shinycell-bundles
+  subPath: pbmc5k         # folder within the PVC holding app.R + app_config.yml
+  mountPath: /data
+  readOnly: true
+
+# --- LLM credentials --------------------------------------------------------
+# Create the Secret out of band, never through this chart:
+#   kubectl create secret generic shinycell-llm \
+#     --from-literal=ANTHROPIC_API_KEY=sk-ant-...
+llm:
+  enabled: true
+  secretName: shinycell-llm
+  # Key within the Secret -> env var of the same name in the container
+  keys:
+    - ANTHROPIC_API_KEY
+  model: ""              # optional override, sets SCM_MODEL
+
+# --- resources --------------------------------------------------------------
+# Sized for the pbmc5k demo. A 748k-cell bundle needs substantially more:
+# the H5/parquet are read on demand, but Shiny still holds metadata in memory.
+# Start at 8Gi/2 CPU for a large atlas and measure.
+resources:
+  requests:
+    cpu: 250m
+    memory: 1Gi
+  limits:
+    cpu: "2"
+    memory: 4Gi
+
+# OKD's restricted SCC assigns a random UID and forbids running as root.
+# Leave runAsUser unset so the platform picks; do not add capabilities.
+podSecurityContext:
+  runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: false   # R writes to /tmp
+  capabilities:
+    drop: ["ALL"]
+
+# Shiny holds a websocket per session; give it time to start under load.
+probes:
+  enabled: true
+  initialDelaySeconds: 30
+  periodSeconds: 15
+  failureThreshold: 4
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

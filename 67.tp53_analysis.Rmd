@@ -1,0 +1,731 @@
+---
+title: "TP53-mutant AML: projection, clustering with normals and TP53-type signatures"
+subtitle: "LK1-LK8: 6 TP53-mutant donors and 7 normal donors; BoneMarrowMap projection, de novo Harmony UMAPs (all cells; HSC/progenitors) and clust1-4 signature scores"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  results_nf: "../results_nf"
+  annot_dir: "../annotation"
+  sig_dir: "../signatures"
+  out_dir: "../results/tp53_analysis"
+  # TP53-mutant donors, from annotation/AMGEN_project_samples_new.xlsx
+  # ("Mutation info" / "haem gene panel"). HBDN498-TP53 is TP53-mutant but is
+  # B-ALL and is excluded everywhere (as in scripts 40 and 44).
+  tp53_donors: !r c("HBDN206-MN-pCT", "APOP576-TP53", "HBDN376-TP53", "HBDN267", "HBDN565", "HBDN533")
+  # The seven LK1-LK8 normals: the five of script 44, plus HBDN607 (LK7,
+  # CD34+ enriched normal) and HBDN623 (LK8, allogeneic donor). Hard-checked
+  # in the manifest chunk. numbat CNV calls are not used to judge normals:
+  # they are frequent in every normal here (Table 1), most in CD34+ samples.
+  normal_donors: !r c("normal-01", "normal-02", "HBDN557", "HBDN619", "HBDN601", "HBDN607", "HBDN623")
+  # Never-used samples (LK1-LK8 list): HBDN498-TP53 = B-ALL; AWEI486 = removed
+  # on request; MOLM13 = cell line; normal-CD34-01 = CD34-depleted, not whole
+  # marrow; AWEI287 = LK8, too few cells. (AWEI501 / HBDN501-KMT2A are not
+  # TP53 or normal, so the run-specific AWEI501 rule does not apply here.)
+  exclude_donors: !r c("HBDN498-TP53", "AWEI486", "MOLM13", "normal-CD34-01", "AWEI287")
+  # Same embedding parameters as script 44 (2000 HVGs, 50 PCs, Harmony on run,
+  # 30 dims, resolution 0.8) so the UMAPs are built the same way.
+  n_hvg: 2000
+  n_pcs: 50
+  n_dims: 30
+  cluster_resolution: 0.8
+  # Signature sizes asked for (top N genes per direction); clust4 has fewer
+  # significant genes than 500, so its 500 sets are capped (Table 2).
+  sig_sizes: !r c(200, 500)
+  sig_padj: 0.05
+  # LSC-subtype sets reconstructed from Waclawiczek et al. 2026 by script 68.
+  lsc_rds: "../signatures/trumpp/derived/Waclawiczek2026_LSC_signatures.rds"
+  rebuild: FALSE
+---
+
+```{r setup, include=FALSE}
+# Chunk defaults: code hidden, figures as PNG embedded in the HTML.
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 7, dev = "png", dpi = 150)
+
+# Packages: Seurat + harmony for the embeddings, UCell for signature scores,
+# (figures are PNG, so ~70k points need no separate rasterising; ggrastr needs Cairo, which is broken on the Mac),
+# ComplexHeatmap for the donor x signature heatmaps.
+suppressPackageStartupMessages({
+  library(Seurat); library(SeuratObject); library(harmony); library(UCell)
+  library(dplyr); library(tidyr); library(tibble); library(stringr); library(purrr)
+  library(ggplot2); library(scales); library(readxl); library(DT)
+  library(patchwork); library(ComplexHeatmap); library(circlize)
+})
+set.seed(1234)
+theme_set(theme_bw(base_size = 12))
+
+# Output folders: cache holds the merged slim object and the two embeddings so
+# a re-render does not re-read the 450 MB per-run objects.
+OUT_DIR <- params$out_dir
+CACHE_DIR <- file.path(OUT_DIR, "cache"); TAB_DIR <- file.path(OUT_DIR, "tables")
+for (d in c(OUT_DIR, CACHE_DIR, TAB_DIR)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+# Shared bespoke cell type palette (Stromal = grey25) and lineage_of(); sourced
+# from the single shared copy, as in script 44.
+source("lab_archives/7.Benchmarking-cell_type_annotation/00.celltype_palette.R")
+
+# Group colours: TP53 / Normal as in scripts 40 and 44.
+group_cols <- c(TP53 = "#B2182B", Normal = "#2171B5")
+cnv_cols   <- c(`CNV clone` = "#E31A1C", `No CNV call` = "grey60")
+
+# Numbered legends. html_document does not number figures, so a counter is kept
+# here: figcap() for fig.cap, tabcap() for table captions. Every legend ends
+# with the HBDN533 note, because every figure and table here uses the TP53
+# group and HBDN533's TP53 call is weak (project rule: flag it everywhere).
+HBDN533_NOTE <- "HBDN533 (LK8) is in the TP53 group but its TP53 mutation is subclonal (1-3% VAF)."
+.fig_n <- 0; .tab_n <- 0
+figcap <- function(finding, method) { .fig_n <<- .fig_n + 1; sprintf("**Figure %d.** %s %s %s", .fig_n, finding, method, HBDN533_NOTE) }
+tabcap <- function(finding, method) { .tab_n <<- .tab_n + 1; sprintf("Table %d. %s %s %s", .tab_n, finding, method, HBDN533_NOTE) }
+
+# Helper: UMAP scatter coloured by a discrete column, cells in random order.
+umap_discrete <- function(df, x, y, col, cols = NULL, title = col, size = 0.15, label = FALSE) {
+  p <- ggplot(df[sample(nrow(df)), ], aes(.data[[x]], .data[[y]], colour = .data[[col]])) +
+    geom_point(size = size) +
+    guides(colour = guide_legend(override.aes = list(size = 3))) +
+    labs(title = title, x = "UMAP 1", y = "UMAP 2", colour = NULL) +
+    theme(panel.grid = element_blank())
+  if (!is.null(cols)) p <- p + scale_colour_manual(values = cols, na.value = "grey85")
+  if (label) {
+    cen <- df %>% group_by(.data[[col]]) %>% summarise(x = median(.data[[x]]), y = median(.data[[y]]), .groups = "drop")
+    p <- p + geom_text(data = cen, aes(x, y, label = .data[[col]]), colour = "black", size = 3.5, inherit.aes = FALSE) +
+      theme(legend.position = "none")
+  }
+  p
+}
+```
+
+# Aim
+
+Look at the TP53-mutant AML samples from LK1-LK8 on their own and next to the normal
+marrows: where they sit in the BoneMarrowMap reference projection, how they cluster
+together with the normals (all cells, then HSCs and progenitors only), and how the four
+TP53-type signatures in `signatures/` (clust1-clust4) are distributed across cells, cell
+types, clusters and donors.
+
+# Cohort
+
+```{r manifest}
+# Per-run final objects (pipeline stage 11_final). LK6 is skipped: it has no
+# TP53-mutant or normal donor. AWEI501 (LK5 and LK8) is not part of this cohort.
+manifest <- tribble(
+  ~run,  ~run_folder,
+  "LK1", "260522_VH01624_461_222JLJVNX",
+  "LK2", "260528_VH01624_464_222K7VKNX",
+  "LK3", "260717_VH01624_477_222KG22NX",
+  "LK4", "260820_VH01624_484_222KYVGNX",
+  "LK5", "260825_VH01624_486_222LJKFNX",
+  "LK7", "261126_VH01624_526_222MGKGNX_LK7",
+  "LK8", "261126_VH01624_526_222MGKGNX_LK8") %>%
+  mutate(path = file.path(params$results_nf, run_folder, "rds", "11_final", paste0(run, "-GEX"), "rds",
+                          paste0(run, "_final.rds")))
+stopifnot(all(file.exists(manifest$path)))
+
+COHORT <- c(params$tp53_donors, params$normal_donors)
+# Hard checks: exactly the seven LK1-LK8 normals, and no never-used sample
+# in the cohort. Stops the render if the params are edited out of step.
+EXPECTED_NORMALS <- c("normal-01", "normal-02", "HBDN557", "HBDN619", "HBDN601", "HBDN607", "HBDN623")
+if (!setequal(params$normal_donors, EXPECTED_NORMALS))
+  stop("Normals (", paste(params$normal_donors, collapse = ", "), ") differ from the expected seven")
+if (any(COHORT %in% params$exclude_donors))
+  stop("Excluded donor in cohort: ", paste(intersect(COHORT, params$exclude_donors), collapse = ", "))
+READ_DONORS <- COHORT
+```
+
+```{r build-slim}
+# Build (or read) one merged slim object: raw RNA counts, the metadata needed
+# here, and the BoneMarrowMap projected UMAP (umap_projected, computed upstream
+# by the pipeline, so coordinates are comparable between runs). Cells are
+# prefixed with the run. Everything else (ADT, HTO, scale.data) is dropped.
+SLIM_PATH <- file.path(CACHE_DIR, "tp53_normals_slim.rds")
+MD_COLS <- c("sample_name", "predicted_CellType_Broad", "predicted_CellType", "numbat_call",
+             "nCount_RNA", "nFeature_RNA", "percent.mt")
+if (!file.exists(SLIM_PATH) || params$rebuild) {
+  objs <- list()
+  for (i in seq_len(nrow(manifest))) {
+    r <- manifest$run[i]
+    o <- readRDS(manifest$path[i])
+    keep <- colnames(o)[o$sample_name %in% READ_DONORS]
+    if (length(keep) == 0) { rm(o); gc(verbose = FALSE); next }
+    emb <- Embeddings(o, "umap_projected")[keep, 1:2]
+    s <- CreateSeuratObject(counts = LayerData(o, assay = "RNA", layer = "counts")[, keep],
+                            meta.data = o@meta.data[keep, MD_COLS])
+    colnames(emb) <- c("projUMAP_1", "projUMAP_2")
+    s[["proj"]] <- CreateDimReducObject(embeddings = emb, key = "projUMAP_", assay = "RNA")
+    s$run <- r
+    objs[[r]] <- RenameCells(s, add.cell.id = r)
+    rm(o, s, emb); gc(verbose = FALSE)
+  }
+  # merge() drops DimReducs, so the projected coordinates are carried over by hand.
+  proj <- do.call(rbind, lapply(objs, function(x) Embeddings(x, "proj")))
+  slim <- merge(objs[[1]], y = objs[-1]); rm(objs); gc(verbose = FALSE)
+  slim <- JoinLayers(slim)
+  slim[["proj"]] <- CreateDimReducObject(embeddings = proj[colnames(slim), ], key = "projUMAP_", assay = "RNA")
+  saveRDS(slim, SLIM_PATH)
+} else {
+  slim <- readRDS(SLIM_PATH)
+}
+
+# Per-cell table: donor group, broad cell type, lineage, and CNV status
+# (numbat_call is a clone label, "unassigned" or NA when no CNV clone was called).
+md_all <- slim@meta.data %>%
+  rownames_to_column("cell") %>%
+  mutate(donor = sample_name,
+         group = case_when(donor %in% params$tp53_donors ~ "TP53",
+                           donor %in% params$normal_donors ~ "Normal",
+                           TRUE ~ "Not used"),
+         celltype = predicted_CellType_Broad,
+         lineage = lineage_of(celltype),
+         cnv = ifelse(is.na(numbat_call) | numbat_call == "unassigned", "No CNV call", "CNV clone")) %>%
+  bind_cols(as.data.frame(Embeddings(slim, "proj")))
+check_palette(md_all$celltype)
+```
+
+```{r donor-table}
+# Donor table, with clinical mutation text from the new sample sheet. Sheet IDs
+# are matched after removing dashes and the donor-name suffix (HBDN206-MN-pCT ->
+# HBDN206); normal-01/02 have no sheet row under that name.
+sheet <- read_excel(file.path(params$annot_dir, "AMGEN_project_samples_new.xlsx"), sheet = "Sheet1") %>%
+  filter(!is.na(Sample)) %>%
+  transmute(key = str_remove_all(Sample, "-"), sheet_run = run, sample_type = `Sample type`,
+            mutation_info = `Mutation info`, label = `Tube label`) %>%
+  distinct(key, .keep_all = TRUE)
+
+donor_tab <- md_all %>%
+  group_by(donor, run, group) %>%
+  summarise(n_cells = n(), pct_cnv_clone = round(100 * mean(cnv == "CNV clone"), 1),
+            pct_stem_prog = round(100 * mean(lineage == "Stem / progenitor"), 1), .groups = "drop") %>%
+  mutate(key = str_remove(donor, "-.*$")) %>%
+  left_join(sheet, by = "key") %>%
+  mutate(group = factor(group, levels = c("TP53", "Normal", "Not used"))) %>%
+  arrange(group, run, donor) %>%
+  select(group, run, donor, n_cells, pct_cnv_clone, pct_stem_prog, sample_type, mutation_info, label)
+write.csv(donor_tab, file.path(TAB_DIR, "donor_table.csv"), row.names = FALSE)
+
+datatable(donor_tab, rownames = FALSE, options = list(pageLength = 15, scrollX = TRUE),
+          caption = tabcap("Six TP53-mutant and seven normal donors.",
+            "One row per donor. n_cells = cells in the pipeline's final object (stage 11_final: singlets after QC). pct_cnv_clone = % of cells numbat assigned to a CNV clone; numbat calls are frequent in the normals too (27-95%, highest in the CD34+ samples HBDN557 and HBDN607), so they are not a reliable tumour marker here. pct_stem_prog = % of cells whose BoneMarrowMap broad label is a stem/progenitor type (HSC MPP, LMPP, MEP, GMP, Early/Late GMP, Cycling Progenitor, EoBasoMast and Megakaryocyte Precursor). HBDN557 and HBDN607 are CD34+ enriched normals, so they are mostly stem/progenitor cells. Mutation text from annotation/AMGEN_project_samples_new.xlsx. Never used: HBDN498-TP53 (B-ALL), AWEI486, MOLM13, normal-CD34-01 (CD34-depleted), AWEI287. The TP53 variant is also subclonal in HBDN376 (VAF 2%)."))
+```
+
+```{r cohort-only}
+# From here on only the 13 cohort donors are used.
+slim <- subset(slim, cells = md_all$cell[md_all$group != "Not used"])
+md <- md_all %>% filter(group != "Not used") %>%
+  mutate(group = factor(group, levels = c("TP53", "Normal")),
+         celltype = factor(celltype, levels = intersect(rev(celltype_order), unique(celltype))))
+donor_order <- donor_tab %>% filter(group != "Not used") %>% pull(donor)
+md$donor <- factor(md$donor, levels = donor_order)
+pal_ct <- celltype_cols[levels(md$celltype)]
+```
+
+# 1. TP53 samples in the BoneMarrowMap projection
+
+All cells were projected onto the BoneMarrowMap reference by the pipeline (Symphony
+mapping, stage 08_annotate), so these coordinates are shared between runs without any
+integration here.
+
+```{r fig-proj-donor, fig.width = 14, fig.height = 9, fig.cap = figcap("TP53-mutant samples occupy the projection space differently from each other and from the normals.", "BoneMarrowMap projected UMAP (umap_projected from the pipeline). One panel per donor: that donor's cells coloured by projected broad cell type over a grey backdrop of all 13 cohort donors. Panels in order: 6 TP53-mutant donors (LK1, LK2, LK4, LK7, LK8), then 7 normals. n cells per donor in Table 1.")}
+# One panel per donor over a grey backdrop of the whole cohort.
+bg <- md %>% select(projUMAP_1, projUMAP_2)
+ggplot(md, aes(projUMAP_1, projUMAP_2)) +
+  geom_point(data = bg, colour = "grey88", size = 0.1) +
+  geom_point(aes(colour = celltype), size = 0.2) +
+  facet_wrap(~ donor, nrow = 2) +
+  scale_colour_manual(values = pal_ct) +
+  guides(colour = guide_legend(override.aes = list(size = 3), ncol = 1)) +
+  labs(x = "Projected UMAP 1", y = "Projected UMAP 2", colour = "Cell type") +
+  theme(panel.grid = element_blank(), axis.text = element_blank(), axis.ticks = element_blank())
+```
+
+```{r fig-proj-group, fig.width = 14, fig.height = 6, fig.cap = figcap("Pooled TP53-mutant cells against pooled normal cells in the projection.", "Same coordinates as Figure 1. Left: all TP53-mutant cells (6 donors), right: all normal cells (7 donors), coloured by projected broad cell type, over a grey backdrop of the whole cohort. Donors contribute unequal numbers of cells (Table 1), so the pooled TP53 panel is dominated by HBDN565, HBDN533 and HBDN376.")}
+# Pooled TP53 versus pooled normal cells.
+ggplot(md, aes(projUMAP_1, projUMAP_2)) +
+  geom_point(data = bg, colour = "grey88", size = 0.1) +
+  geom_point(aes(colour = celltype), size = 0.15) +
+  facet_wrap(~ group) +
+  scale_colour_manual(values = pal_ct) +
+  guides(colour = guide_legend(override.aes = list(size = 3), ncol = 1)) +
+  labs(x = "Projected UMAP 1", y = "Projected UMAP 2", colour = "Cell type") +
+  theme(panel.grid = element_blank())
+```
+
+```{r fig-proj-cnv, fig.width = 14, fig.height = 5, fig.cap = figcap("Where the numbat CNV-clone cells of each TP53-mutant donor fall in the projection.", "Same coordinates as Figure 1, TP53-mutant donors only. Red = cell assigned to a numbat CNV clone, grey = no clone call (normal residual cells, or tumour cells without a detectable CNV). Numbat was run per run by the pipeline (stage 10_numbat_annotation).")}
+# CNV-clone status per TP53 donor.
+md_t <- md %>% filter(group == "TP53") %>% mutate(donor = droplevels(donor)) %>% arrange(desc(cnv))
+ggplot(md_t, aes(projUMAP_1, projUMAP_2, colour = cnv)) +
+  geom_point(size = 0.15) +
+  facet_wrap(~ donor, nrow = 1) +
+  scale_colour_manual(values = cnv_cols) +
+  guides(colour = guide_legend(override.aes = list(size = 3))) +
+  labs(x = "Projected UMAP 1", y = "Projected UMAP 2", colour = NULL) +
+  theme(panel.grid = element_blank(), axis.text = element_blank(), axis.ticks = element_blank(), legend.position = "bottom")
+```
+
+```{r fig-proj-comp, fig.width = 11, fig.height = 6, fig.cap = figcap("Cell type composition per donor.", "Fraction of each donor's cells in each projected broad cell type (BoneMarrowMap predicted_CellType_Broad). Bars ordered TP53-mutant then normal; n cells per donor in Table 1.")}
+# Stacked composition bars.
+md %>% count(group, donor, celltype) %>% group_by(donor) %>% mutate(f = n / sum(n)) %>%
+  ggplot(aes(donor, f, fill = celltype)) +
+  geom_col(width = 0.85) +
+  facet_grid(~ group, scales = "free_x", space = "free_x") +
+  scale_fill_manual(values = pal_ct) +
+  scale_y_continuous(labels = percent, expand = c(0, 0)) +
+  labs(x = NULL, y = "Fraction of cells", fill = "Cell type") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+# 2. Clustering with the normals: all cells
+
+```{r build-all}
+# De novo embedding of all cohort cells, same steps and parameters as script 44:
+# log-normalise, 2000 HVGs, PCA (50 PCs), Harmony on run, UMAP and Louvain
+# clusters on 30 Harmony dims, resolution 0.8. scale.data is dropped before caching.
+embed_obj <- function(obj) {
+  obj <- NormalizeData(obj, verbose = FALSE)
+  obj <- FindVariableFeatures(obj, nfeatures = params$n_hvg, verbose = FALSE)
+  obj <- ScaleData(obj, features = VariableFeatures(obj), verbose = FALSE)
+  obj <- RunPCA(obj, features = VariableFeatures(obj), npcs = params$n_pcs, verbose = FALSE)
+  obj[["RNA"]]$scale.data <- NULL; gc(verbose = FALSE)
+  obj <- RunHarmony(obj, group.by.vars = "run", reduction.use = "pca", reduction.save = "harmony",
+                    project.dim = FALSE, verbose = FALSE)
+  obj <- RunUMAP(obj, reduction = "harmony", dims = 1:params$n_dims, reduction.name = "umap", verbose = FALSE)
+  obj <- FindNeighbors(obj, reduction = "harmony", dims = 1:params$n_dims, verbose = FALSE)
+  FindClusters(obj, resolution = params$cluster_resolution, cluster.name = "cluster", verbose = FALSE)
+}
+
+ALL_PATH <- file.path(CACHE_DIR, "all_cells_harmony.rds")
+if (!file.exists(ALL_PATH) || params$rebuild) {
+  obj_all <- embed_obj(slim)
+  saveRDS(obj_all, ALL_PATH)
+} else obj_all <- readRDS(ALL_PATH)
+
+um_all <- md %>% select(-any_of(c("cluster"))) %>%
+  inner_join(Embeddings(obj_all, "umap") %>% as.data.frame() %>% setNames(c("UMAP_1", "UMAP_2")) %>%
+               rownames_to_column("cell") %>%
+               mutate(cluster = obj_all$cluster[cell]), by = "cell")
+```
+
+```{r fig-all-umap, fig.width = 15, fig.height = 13, fig.cap = figcap(sprintf("De novo UMAP of all %s cells from the 6 TP53-mutant and 7 normal donors.", comma(nrow(um_all))), sprintf("Harmony-corrected (on run) RNA UMAP; 2000 HVGs, 50 PCs, 30 Harmony dims, Louvain resolution %.1f (%d clusters). Panels: (A) cluster, (B) projected broad cell type, (C) TP53-mutant vs normal, (D) donor. Same parameters as script 44.", params$cluster_resolution, n_distinct(um_all$cluster)))}
+# Four views of the all-cell UMAP.
+donor_cols <- setNames(c(RColorBrewer::brewer.pal(6, "Reds")[c(2:6, 6)] %>% replace(6, "#67000D"),
+                         RColorBrewer::brewer.pal(8, "Blues")[2:8]), donor_order)
+(umap_discrete(um_all, "UMAP_1", "UMAP_2", "cluster", title = "A. Cluster", label = TRUE) |
+   umap_discrete(um_all, "UMAP_1", "UMAP_2", "celltype", pal_ct, "B. Projected cell type")) /
+  (umap_discrete(um_all, "UMAP_1", "UMAP_2", "group", group_cols, "C. Group") |
+     umap_discrete(um_all, "UMAP_1", "UMAP_2", "donor", donor_cols, "D. Donor"))
+```
+
+```{r fig-all-cnv, fig.width = 8, fig.height = 7, fig.cap = figcap("Numbat CNV-clone cells on the all-cell UMAP.", "Same UMAP as Figure 5. Red = cell of a TP53-mutant donor assigned to a numbat CNV clone; grey = all other cells (normal donors, and TP53-donor cells without a clone call).")}
+# CNV-clone cells on the all-cell UMAP (only TP53-donor clone calls are coloured).
+um_all %>% mutate(cnv_tp53 = ifelse(group == "TP53" & cnv == "CNV clone", "CNV clone", "No CNV call")) %>%
+  arrange(desc(cnv_tp53)) %>%
+  ggplot(aes(UMAP_1, UMAP_2, colour = cnv_tp53)) + geom_point(size = 0.15) +
+  scale_colour_manual(values = cnv_cols) + guides(colour = guide_legend(override.aes = list(size = 3))) +
+  labs(x = "UMAP 1", y = "UMAP 2", colour = NULL) + theme(panel.grid = element_blank())
+```
+
+```{r fig-all-clcomp, fig.width = 14, fig.height = 6, fig.cap = figcap("Donor make-up of each all-cell cluster.", "Fraction of each cluster's cells from each donor (reds = TP53-mutant, blues = normal). Number above the bar = cells in the cluster. Clusters dominated by one TP53 donor are donor-specific (tumour) states; mixed clusters with normals are shared normal-like states.")}
+# Donor composition per cluster.
+cl_n <- um_all %>% count(cluster)
+um_all %>% count(cluster, donor) %>% group_by(cluster) %>% mutate(f = n / sum(n)) %>%
+  ggplot(aes(cluster, f, fill = donor)) + geom_col(width = 0.85) +
+  geom_text(data = cl_n, aes(cluster, 1.03, label = n), inherit.aes = FALSE, size = 2.6, angle = 90, hjust = 0) +
+  scale_fill_manual(values = donor_cols) +
+  scale_y_continuous(labels = percent, limits = c(0, 1.15), breaks = seq(0, 1, 0.25)) +
+  labs(x = "Cluster (all cells)", y = "Fraction of cells", fill = "Donor")
+```
+
+# 3. Clustering with the normals: HSCs and progenitors
+
+```{r build-sp}
+# Stem/progenitor subset: cells whose projected broad label falls in the
+# "Stem / progenitor" lineage of the shared palette (same definition as script
+# 44), re-embedded from counts with the same parameters.
+SP_PATH <- file.path(CACHE_DIR, "stem_progenitor_harmony.rds")
+sp_cells <- md$cell[md$lineage == "Stem / progenitor"]
+if (!file.exists(SP_PATH) || params$rebuild) {
+  obj_sp <- embed_obj(subset(slim, cells = sp_cells))
+  saveRDS(obj_sp, SP_PATH)
+} else obj_sp <- readRDS(SP_PATH)
+
+um_sp <- md %>%
+  inner_join(Embeddings(obj_sp, "umap") %>% as.data.frame() %>% setNames(c("UMAP_1", "UMAP_2")) %>%
+               rownames_to_column("cell") %>% mutate(cluster = obj_sp$cluster[cell]), by = "cell") %>%
+  mutate(celltype = droplevels(celltype))
+```
+
+```{r fig-sp-umap, fig.width = 15, fig.height = 13, fig.cap = figcap(sprintf("De novo UMAP of the %s HSC and progenitor cells of the same 13 donors.", comma(nrow(um_sp))), sprintf("Cells with a stem/progenitor BoneMarrowMap broad label (HSC MPP, LMPP, MEP, Early/Late GMP, Cycling Progenitor, EoBasoMast and Megakaryocyte Precursor), re-embedded from counts: 2000 HVGs, 50 PCs, Harmony on run, 30 dims, Louvain resolution %.1f (%d clusters). Panels: (A) cluster, (B) projected broad cell type, (C) TP53-mutant vs normal, (D) donor.", params$cluster_resolution, n_distinct(um_sp$cluster)))}
+# Four views of the stem/progenitor UMAP.
+(umap_discrete(um_sp, "UMAP_1", "UMAP_2", "cluster", title = "A. Cluster", size = 0.25, label = TRUE) |
+   umap_discrete(um_sp, "UMAP_1", "UMAP_2", "celltype", celltype_cols[levels(um_sp$celltype)], "B. Projected cell type", size = 0.25)) /
+  (umap_discrete(um_sp, "UMAP_1", "UMAP_2", "group", group_cols, "C. Group", size = 0.25) |
+     umap_discrete(um_sp, "UMAP_1", "UMAP_2", "donor", donor_cols, "D. Donor", size = 0.25))
+```
+
+```{r fig-sp-clcomp, fig.width = 14, fig.height = 6, fig.cap = figcap("Donor make-up of each HSC/progenitor cluster.", "As Figure 7, for the stem/progenitor clusters of Figure 8.")}
+# Donor composition per stem/progenitor cluster.
+cl_n_sp <- um_sp %>% count(cluster)
+um_sp %>% count(cluster, donor) %>% group_by(cluster) %>% mutate(f = n / sum(n)) %>%
+  ggplot(aes(cluster, f, fill = donor)) + geom_col(width = 0.85) +
+  geom_text(data = cl_n_sp, aes(cluster, 1.03, label = n), inherit.aes = FALSE, size = 2.6, angle = 90, hjust = 0) +
+  scale_fill_manual(values = donor_cols) +
+  scale_y_continuous(labels = percent, limits = c(0, 1.15), breaks = seq(0, 1, 0.25)) +
+  labs(x = "Cluster (HSC/progenitors)", y = "Fraction of cells", fill = "Donor")
+```
+
+# 4. TP53-type signatures (clust1-clust4)
+
+The four files in `signatures/` are full differential expression tables (limma, 11,540
+genes each), one per TP53 type, from bulk RNA-seq of TP53-mutant AML (Michelle, Dec 2026):
+
+- **clust1** and **clust4**: subclonal / intermediary (likely more mixed populations in the bulk samples)
+- **clust2**: inflammatory
+- **clust3**: immature / primitive - expected in LSPC-like cells (HSC MPP, LMPP)
+
+Each is turned into gene sets by taking genes with
+adj.P.Val < `r params$sig_padj`, split by direction (logFC > 0 = "up", < 0 = "down"),
+and keeping the top 200 and top 500 by |logFC|. Scores are UCell (rank-based, per cell,
+0-1), so they do not depend on library size or on which other cells are in the object.
+
+```{r sig-sets}
+# Gene sets: per cluster file, direction and size. Genes are matched to the
+# object's row names (gene symbols); ~6% of table symbols are not in the
+# object and are dropped before taking the top N, so every set has N genes
+# present (unless fewer pass the cut-off - clust4).
+sig_files <- list.files(params$sig_dir, pattern = "^clust[0-9]+_DE\\.csv$", full.names = TRUE)
+genes_obj <- rownames(slim)
+sig_tabs <- setNames(lapply(sig_files, read.csv), str_remove(basename(sig_files), "_DE\\.csv$"))
+# Plot labels from Michelle's descriptions of the four TP53 types (hard-coded:
+# if the files are renamed or more are added, this lookup must be updated).
+sig_labels <- c(clust1 = "clust1 subclonal", clust2 = "clust2 inflammatory",
+                clust3 = "clust3 primitive", clust4 = "clust4 subclonal")
+stopifnot(all(names(sig_tabs) %in% names(sig_labels)))
+sets <- list(); set_info <- list()
+for (k in names(sig_tabs)) for (dirn in c("up", "down")) for (n in params$sig_sizes) {
+  g <- sig_tabs[[k]] %>%
+    filter(adj.P.Val < params$sig_padj, SYMBOL %in% genes_obj,
+           if (dirn == "up") logFC > 0 else logFC < 0) %>%
+    arrange(desc(abs(logFC))) %>% slice_head(n = n) %>% pull(SYMBOL)
+  nm <- sprintf("%s_%s_%d", k, dirn, n)
+  sets[[nm]] <- g
+  set_info[[nm]] <- tibble(set = nm, signature = k, direction = dirn, requested = n, n_genes = length(g),
+                           top_genes = paste(head(g, 10), collapse = ", "))
+}
+set_info <- bind_rows(set_info)
+write.csv(set_info, file.path(TAB_DIR, "signature_sets.csv"), row.names = FALSE)
+saveRDS(sets, file.path(TAB_DIR, "signature_sets.rds"))
+
+knitr::kable(set_info %>% select(-set), caption = tabcap(
+  "Gene sets built from the four TP53-type DE tables.",
+  sprintf("Genes with adj.P.Val < %s and present in the expression data, split by sign of logFC, top N by |logFC| (N = 200 or 500). n_genes < requested where fewer genes pass (clust4: up 324, down 156 significant before matching). top_genes = 10 largest |logFC|. Source: signatures/clust1-4_DE.csv.", params$sig_padj)))
+```
+
+```{r sig-score}
+# UCell scores for every set on all cohort cells, computed once and cached.
+# maxRank is raised from the UCell default (1500) to 2000: with 500-gene sets
+# the default would leave too little room above the signature length.
+SC_PATH <- file.path(CACHE_DIR, "ucell_scores.rds")
+if (!file.exists(SC_PATH) || params$rebuild) {
+  scores <- ScoreSignatures_UCell(LayerData(slim, assay = "RNA", layer = "counts"), features = sets,
+                                  maxRank = 2000, ncores = 4, chunk.size = 2000)
+  colnames(scores) <- str_remove(colnames(scores), "_UCell$")
+  saveRDS(scores, SC_PATH)
+} else scores <- readRDS(SC_PATH)
+
+# Net score per signature and size = up minus down (positive = cell looks like
+# that TP53 type on both the genes it gains and the genes it loses).
+sc <- as.data.frame(scores) %>% rownames_to_column("cell")
+for (k in names(sig_tabs)) for (n in params$sig_sizes)
+  sc[[sprintf("%s_net_%d", k, n)]] <- sc[[sprintf("%s_up_%d", k, n)]] - sc[[sprintf("%s_down_%d", k, n)]]
+write.csv(sc, gzfile(file.path(TAB_DIR, "ucell_scores_per_cell.csv.gz")), row.names = FALSE)
+
+# Long table of net scores joined to both embeddings.
+net_cols <- grep("_net_", colnames(sc), value = TRUE)
+sc_long <- sc %>% select(cell, all_of(net_cols)) %>%
+  pivot_longer(-cell, names_to = "set", values_to = "score") %>%
+  separate(set, c("signature", "dir", "size"), sep = "_", remove = FALSE) %>%
+  mutate(size = paste("top", size),
+         signature = factor(sig_labels[signature], levels = sig_labels))
+```
+
+```{r score-plot-fun}
+# Helper: net score on a UMAP, one panel per signature, shared diverging scale
+# (blue = scores toward the down genes, red = toward the up genes).
+score_umap <- function(um, size_lab, pt = 0.15) {
+  d <- um %>% select(cell, UMAP_1, UMAP_2) %>%
+    inner_join(sc_long %>% filter(size == size_lab), by = "cell")
+  lim <- quantile(abs(d$score), 0.99)
+  ggplot(d[sample(nrow(d)), ], aes(UMAP_1, UMAP_2, colour = pmax(pmin(score, lim), -lim))) +
+    geom_point(size = pt) +
+    facet_wrap(~ signature, nrow = 1) +
+    scale_colour_gradient2(low = "#2166AC", mid = "grey90", high = "#B2182B", limits = c(-lim, lim)) +
+    labs(x = "UMAP 1", y = "UMAP 2", colour = "Net UCell\n(up - down)", title = size_lab) +
+    theme(panel.grid = element_blank(), axis.text = element_blank(), axis.ticks = element_blank())
+}
+```
+
+## 4.1 On the all-cell UMAP
+
+```{r fig-sig-all, fig.width = 16, fig.height = 8, fig.cap = figcap("TP53-type net signature scores on the all-cell UMAP.", "Same UMAP as Figure 5 (6 TP53-mutant + 7 normal donors, all cells). Colour = UCell score of the up set minus the down set for each TP53-type signature, top 200 genes per direction (upper row) and top 500 (lower row; clust4 capped, Table 2). Colour clipped at the 99th percentile of |score|.")}
+# Net scores, both set sizes, all-cell UMAP.
+score_umap(um_all, "top 200") / score_umap(um_all, "top 500")
+```
+
+## 4.2 On the HSC/progenitor UMAP
+
+```{r fig-sig-sp, fig.width = 16, fig.height = 8, fig.cap = figcap("TP53-type net signature scores on the HSC/progenitor UMAP.", "As Figure 10, on the stem/progenitor UMAP of Figure 8.")}
+# Net scores, both set sizes, stem/progenitor UMAP.
+score_umap(um_sp, "top 200", 0.25) / score_umap(um_sp, "top 500", 0.25)
+```
+
+## 4.3 Per donor and cell type
+
+```{r fig-sig-donor, fig.width = 15, fig.height = 9, fig.cap = figcap("Distribution of the net scores per donor, stem/progenitor cells only.", "One box per donor (reds = TP53-mutant, blues = normal), cells with a stem/progenitor BoneMarrowMap label only. Box = median and IQR, whiskers 1.5 x IQR, outliers hidden. Upper row: top 200 genes; lower row: top 500. Dashed line = median of all normal stem/progenitor cells.")}
+# Per-donor boxplots within the stem/progenitor compartment.
+d <- md %>% filter(lineage == "Stem / progenitor") %>% select(cell, donor, group) %>%
+  inner_join(sc_long, by = "cell")
+ref <- d %>% filter(group == "Normal") %>% group_by(signature, size) %>% summarise(m = median(score), .groups = "drop")
+ggplot(d, aes(donor, score, fill = donor)) +
+  geom_boxplot(outlier.shape = NA, linewidth = 0.3) +
+  geom_hline(data = ref, aes(yintercept = m), linetype = 2, colour = "grey30") +
+  facet_grid(size ~ signature, scales = "free_y") +
+  scale_fill_manual(values = donor_cols) +
+  labs(x = NULL, y = "Net UCell score (up - down)") +
+  theme(axis.text.x = element_text(angle = 60, hjust = 1, size = 8), legend.position = "none")
+```
+
+```{r fig-sig-heat, fig.width = 13, fig.height = 7, fig.cap = figcap("Median net score per donor and cell type.", "Heatmap of the median net UCell score (top 200 genes per direction) for each donor x broad cell type with at least 20 cells (grey = fewer); one panel per TP53-type signature, all on the same colour scale. Rows = donors, TP53-mutant first; columns = BoneMarrowMap broad cell types in lineage order.")}
+# Donor x cell type median heatmaps, one per signature, shared colour scale.
+dh <- md %>% select(cell, donor, celltype) %>%
+  inner_join(sc_long %>% filter(size == "top 200"), by = "cell") %>%
+  group_by(signature, donor, celltype) %>%
+  summarise(m = if (n() >= 20) median(score) else NA_real_, .groups = "drop")
+lim <- max(abs(dh$m), na.rm = TRUE)
+col_fun <- colorRamp2(c(-lim, 0, lim), c("#2166AC", "white", "#B2182B"))
+ct_keep <- levels(md$celltype)
+row_split <- factor(ifelse(donor_order %in% params$tp53_donors, "TP53", "Normal"), levels = c("TP53", "Normal"))
+hl <- NULL
+for (k in levels(dh$signature)) {
+  m <- dh %>% filter(signature == k) %>% select(donor, celltype, m) %>%
+    pivot_wider(names_from = celltype, values_from = m) %>%
+    right_join(tibble(donor = factor(donor_order, levels = donor_order)), by = "donor") %>%
+    arrange(donor) %>% column_to_rownames("donor") %>% as.matrix()
+  m <- m[, intersect(ct_keep, colnames(m)), drop = FALSE]
+  hl <- hl + Heatmap(m, name = k, col = col_fun, na_col = "grey85", cluster_rows = FALSE, cluster_columns = FALSE,
+                     row_split = row_split, column_title = k, show_heatmap_legend = k == levels(dh$signature)[1],
+                     heatmap_legend_param = list(title = "Median net\nUCell"),
+                     column_names_gp = gpar(fontsize = 7), row_names_gp = gpar(fontsize = 8))
+}
+draw(hl, ht_gap = unit(2, "mm"))
+```
+
+## 4.4 Per cluster
+
+```{r fig-sig-cluster, fig.width = 13, fig.height = 6, fig.cap = figcap("Mean net score per HSC/progenitor cluster, with each cluster's TP53 share.", "Rows = stem/progenitor clusters of Figure 8; columns = the four TP53-type signatures at top 200 and top 500 genes. Cell = mean net UCell score of the cluster's cells, scaled per column (z-score across clusters). Left annotation = fraction of the cluster's cells from TP53-mutant donors; right = cluster size.")}
+# Cluster x signature heatmap on the stem/progenitor clusters.
+cm <- um_sp %>% select(cell, cluster, group) %>% inner_join(sc_long, by = "cell") %>%
+  group_by(cluster, set) %>% summarise(m = mean(score), .groups = "drop") %>%
+  pivot_wider(names_from = set, values_from = m) %>% column_to_rownames("cluster") %>% as.matrix()
+cm <- cm[, order(colnames(cm)), drop = FALSE]
+cl_info <- um_sp %>% group_by(cluster) %>% summarise(tp53 = mean(group == "TP53"), n = n(), .groups = "drop")
+cl_info <- cl_info[match(rownames(cm), cl_info$cluster), ]
+Heatmap(scale(cm), name = "z (mean net\nUCell)", cluster_columns = FALSE,
+        col = colorRamp2(c(-2, 0, 2), c("#2166AC", "white", "#B2182B")),
+        left_annotation = rowAnnotation(`TP53 fraction` = cl_info$tp53,
+                                        col = list(`TP53 fraction` = colorRamp2(c(0, 1), c("#2171B5", "#B2182B")))),
+        right_annotation = rowAnnotation(cells = anno_barplot(cl_info$n, width = unit(2, "cm"))),
+        row_title = "HSC/progenitor cluster", column_names_gp = gpar(fontsize = 9))
+```
+
+## 4.5 Top 200 versus top 500
+
+```{r fig-sig-size, fig.width = 12, fig.height = 4, fig.cap = figcap("Agreement between the 200- and 500-gene versions of each signature.", "One point per cell (all 13 donors, all cells; random 20,000 shown). x = net score with top 200 genes per direction, y = with top 500. r = Pearson correlation over all cells. clust4 500 sets are capped at 324 up / 156 down significant genes.")}
+# Per-cell agreement between set sizes.
+w <- sc_long %>% select(cell, signature, size, score) %>% pivot_wider(names_from = size, values_from = score)
+r_tab <- w %>% group_by(signature) %>% summarise(r = cor(`top 200`, `top 500`), .groups = "drop")
+w %>% slice_sample(n = 20000) %>%
+  ggplot(aes(`top 200`, `top 500`)) + geom_point(size = 0.2, alpha = 0.3) +
+  geom_text(data = r_tab, aes(x = -Inf, y = Inf, label = sprintf("r = %.2f", r)), hjust = -0.1, vjust = 1.5, inherit.aes = FALSE) +
+  facet_wrap(~ signature, nrow = 1, scales = "free") +
+  labs(x = "Net score, top 200", y = "Net score, top 500")
+```
+
+```{r tab-sig-summary}
+# Summary table: per donor median net score in stem/progenitor cells, both sizes.
+tab <- md %>% filter(lineage == "Stem / progenitor") %>% select(cell, donor, group) %>%
+  inner_join(sc_long, by = "cell") %>%
+  group_by(group, donor, signature, size) %>% summarise(median = round(median(score), 3), .groups = "drop") %>%
+  unite(col, signature, size, sep = " ") %>% pivot_wider(names_from = col, values_from = median) %>%
+  arrange(group, donor)
+write.csv(tab, file.path(TAB_DIR, "donor_median_net_scores_stem_prog.csv"), row.names = FALSE)
+datatable(tab, rownames = FALSE, options = list(pageLength = 15, scrollX = TRUE),
+          caption = tabcap("Median net TP53-type score per donor, stem/progenitor cells.",
+            "Median over each donor's stem/progenitor cells (BoneMarrowMap broad labels as in Table 1) of the net UCell score (up set minus down set), for each signature at top 200 and top 500 genes per direction. Written to results/tp53_analysis/tables/donor_median_net_scores_stem_prog.csv."))
+```
+
+# 5. LSC-subtype signatures (Waclawiczek et al. 2026)
+
+Four leukaemic stem cell (LSC) subtypes from Waclawiczek et al., *Cell Stem Cell* 2026
+(doi:10.1016/j.stem.2026.04.012): **HSC-LSC**, **LMPP-LSC**, **MEP-LSC** and
+**MoDe-LSC** (monocytic/dendritic). The paper publishes no subtype signatures, so these
+sets are **reconstructed** (script 68, `signatures/trumpp/derived/README.md`) from its
+three pairwise DESeq2 tables, all against LMPP-LSC (Data S1 Sheets 5-7):
+
+- HSC-, MEP- and MoDe-LSC: genes up in that subtype vs LMPP-LSC (padj < 0.05), ranked by log2FC.
+- LMPP-LSC: genes up in LMPP-LSC in all three comparisons (only 13 genes).
+- Caveats: there is no direct HSC vs MEP vs MoDe test; the MoDe comparison is a mature
+  CD64+CD11b+ sort against GPR56+ LSCs, so it carries general monocytic genes.
+
+These are positive-only sets (no down genes), scored with UCell at top 200 and top 500
+genes (capped where fewer genes pass), so the scores range 0-1 rather than the net
+up - down scale of section 4.
+
+```{r lsc-sets}
+# Read the script-68 sets and keep the top 200 / top 500 versions, restricted
+# to genes present in the expression data (sets are not refilled from below,
+# so a set with missing genes is simply shorter - Table 4 gives the counts).
+lsc <- readRDS(params$lsc_rds)
+lsc_sets <- list(); lsc_info <- list()
+for (n in params$sig_sizes) for (s in names(lsc$all)) {
+  g_all <- head(lsc$all[[s]], n)
+  g <- intersect(g_all, genes_obj)
+  nm <- sprintf("%s_%d", s, n)
+  lsc_sets[[nm]] <- g
+  lsc_info[[nm]] <- tibble(subtype = s, requested = n, in_set = length(g_all), in_data = length(g),
+                           top_genes = paste(head(g, 10), collapse = ", "))
+}
+lsc_info <- bind_rows(lsc_info)
+lsc_levels <- names(lsc$all)
+knitr::kable(lsc_info, caption = tabcap(
+  "Waclawiczek 2026 LSC-subtype gene sets used for scoring.",
+  "Sets reconstructed by script 68 from Data S1 of Waclawiczek et al. 2026 (padj < 0.05, ranked by log2FC toward the subtype; pairwise DESeq2 vs LMPP-LSC). requested = top N asked for; in_set = genes in that top-N set (HSC-LSC has 108 significant genes and LMPP-LSC 13, so both are capped); in_data = genes also present in our expression data (current HGNC symbols); top_genes = first 10 by rank. Not published signatures."))
+```
+
+```{r lsc-score}
+# UCell scores of the LSC sets on all cohort cells, cached separately from the
+# clust1-4 scores so neither has to be recomputed when the other changes.
+# maxRank 2000 as in section 4.
+LSC_PATH <- file.path(CACHE_DIR, "ucell_lsc_scores.rds")
+if (!file.exists(LSC_PATH) || params$rebuild) {
+  lsc_scores <- ScoreSignatures_UCell(LayerData(slim, assay = "RNA", layer = "counts"), features = lsc_sets,
+                                      maxRank = 2000, ncores = 4, chunk.size = 2000)
+  colnames(lsc_scores) <- str_remove(colnames(lsc_scores), "_UCell$")
+  saveRDS(lsc_scores, LSC_PATH)
+} else lsc_scores <- readRDS(LSC_PATH)
+write.csv(as.data.frame(lsc_scores) %>% rownames_to_column("cell"),
+          gzfile(file.path(TAB_DIR, "ucell_lsc_scores_per_cell.csv.gz")), row.names = FALSE)
+
+# Long table: subtype, size label, score per cell. The subtype name contains a
+# "-", so it is split off the trailing "_<N>" with a regex rather than separate().
+lsc_long <- as.data.frame(lsc_scores) %>% rownames_to_column("cell") %>%
+  pivot_longer(-cell, names_to = "set", values_to = "score") %>%
+  mutate(subtype = factor(str_remove(set, "_[0-9]+$"), levels = lsc_levels),
+         size = paste("top", str_extract(set, "[0-9]+$")))
+
+# Helper: LSC score on a UMAP, one panel per subtype, sequential scale per
+# panel set (shared limits = 1st-99th percentile of all scores of that size).
+lsc_umap <- function(um, size_lab, pt = 0.15) {
+  d <- um %>% select(cell, UMAP_1, UMAP_2) %>% inner_join(lsc_long %>% filter(size == size_lab), by = "cell")
+  lim <- quantile(d$score, c(0.01, 0.99))
+  ggplot(d %>% arrange(score), aes(UMAP_1, UMAP_2, colour = pmin(pmax(score, lim[1]), lim[2]))) +
+    geom_point(size = pt) +
+    facet_wrap(~ subtype, nrow = 1) +
+    scale_colour_viridis_c(option = "magma", direction = -1, limits = lim) +
+    labs(x = "UMAP 1", y = "UMAP 2", colour = "UCell", title = size_lab) +
+    theme(panel.grid = element_blank(), axis.text = element_blank(), axis.ticks = element_blank())
+}
+```
+
+## 5.1 On the UMAPs
+
+```{r fig-lsc-all, fig.width = 16, fig.height = 8, fig.cap = figcap("LSC-subtype scores on the all-cell UMAP.", "Same UMAP as Figure 5 (6 TP53-mutant + 7 normal donors, all cells). Colour = UCell score of each Waclawiczek 2026 LSC-subtype set (Table 4), top 200 genes (upper row) and top 500 (lower row; HSC-LSC and LMPP-LSC are the same in both rows because they have fewer than 200 genes). Cells drawn in order of score so high-scoring cells are on top; colour clipped at the 1st/99th percentile.")}
+# LSC scores, both sizes, all-cell UMAP.
+lsc_umap(um_all, "top 200") / lsc_umap(um_all, "top 500")
+```
+
+```{r fig-lsc-sp, fig.width = 16, fig.height = 8, fig.cap = figcap("LSC-subtype scores on the HSC/progenitor UMAP.", "As the previous figure, on the stem/progenitor UMAP of Figure 8.")}
+# LSC scores, both sizes, stem/progenitor UMAP.
+lsc_umap(um_sp, "top 200", 0.25) / lsc_umap(um_sp, "top 500", 0.25)
+```
+
+## 5.2 Per donor and cell type
+
+```{r fig-lsc-heat, fig.width = 13, fig.height = 7, fig.cap = figcap("Median LSC-subtype score per donor and cell type.", "Median UCell score (top 200 sets) for each donor x broad cell type with at least 20 cells (grey = fewer); one panel per LSC subtype, each on its own colour scale (white = that subtype's lowest median, dark = highest) because the sets differ in size. Rows = donors, TP53-mutant first; columns = BoneMarrowMap broad cell types in lineage order. Expected if the sets work: HSC-LSC in HSC MPP, LMPP-LSC in LMPP/early lymphoid, MEP-LSC in MEP/megakaryocyte/erythroid, MoDe-LSC in monocytes/DCs.")}
+# Donor x cell type medians, one heatmap per subtype.
+dl <- md %>% select(cell, donor, celltype) %>%
+  inner_join(lsc_long %>% filter(size == "top 200"), by = "cell") %>%
+  group_by(subtype, donor, celltype) %>%
+  summarise(m = if (n() >= 20) median(score) else NA_real_, .groups = "drop")
+hl <- NULL
+for (k in lsc_levels) {
+  m <- dl %>% filter(subtype == k) %>% select(donor, celltype, m) %>%
+    pivot_wider(names_from = celltype, values_from = m) %>%
+    right_join(tibble(donor = factor(donor_order, levels = donor_order)), by = "donor") %>%
+    arrange(donor) %>% column_to_rownames("donor") %>% as.matrix()
+  m <- m[, intersect(ct_keep, colnames(m)), drop = FALSE]
+  rng <- range(m, na.rm = TRUE)
+  hl <- hl + Heatmap(m, name = k, col = colorRamp2(seq(rng[1], rng[2], length.out = 3), c("white", "#FB6A4A", "#67000D")),
+                     na_col = "grey85", cluster_rows = FALSE, cluster_columns = FALSE,
+                     row_split = row_split, column_title = k,
+                     heatmap_legend_param = list(title = k, legend_height = unit(2, "cm")),
+                     column_names_gp = gpar(fontsize = 7), row_names_gp = gpar(fontsize = 8))
+}
+draw(hl, ht_gap = unit(2, "mm"))
+```
+
+```{r fig-lsc-donor, fig.width = 15, fig.height = 5, fig.cap = figcap("LSC-subtype scores per donor within HSC MPP and LMPP cells.", "One box per donor (reds = TP53-mutant, blues = normal); only cells with a BoneMarrowMap label of HSC MPP or LMPP, so donors are compared within the same primitive compartment rather than across different cell type mixes. Top 200 sets. Box = median and IQR, whiskers 1.5 x IQR, outliers hidden. Dashed line = median of the normal HSC MPP/LMPP cells. Donors with fewer than 20 such cells are left out.")}
+# Per-donor boxplots restricted to the primitive compartment.
+d <- md %>% filter(celltype %in% c("HSC MPP", "LMPP")) %>% select(cell, donor, group) %>%
+  group_by(donor) %>% filter(n() >= 20) %>% ungroup() %>%
+  inner_join(lsc_long %>% filter(size == "top 200"), by = "cell")
+ref <- d %>% filter(group == "Normal") %>% group_by(subtype) %>% summarise(m = median(score), .groups = "drop")
+ggplot(d, aes(donor, score, fill = donor)) +
+  geom_boxplot(outlier.shape = NA, linewidth = 0.3) +
+  geom_hline(data = ref, aes(yintercept = m), linetype = 2, colour = "grey30") +
+  facet_wrap(~ subtype, nrow = 1, scales = "free_y") +
+  scale_fill_manual(values = donor_cols) +
+  labs(x = NULL, y = "UCell score (top 200)") +
+  theme(axis.text.x = element_text(angle = 60, hjust = 1, size = 8), legend.position = "none")
+```
+
+## 5.3 Per cluster and against the TP53 types
+
+```{r fig-lsc-cluster, fig.width = 13, fig.height = 6, fig.cap = figcap("Mean LSC-subtype and TP53-type scores per HSC/progenitor cluster.", "Rows = stem/progenitor clusters of Figure 8. Columns = the four LSC-subtype scores (top 200, UCell) and the four TP53-type net scores (top 200, section 4), each the cluster mean scaled across clusters (z-score per column). Left annotation = fraction of the cluster's cells from TP53-mutant donors; right = cluster size. Rows clustered on all eight columns.")}
+# Cluster x (LSC + TP53-type) heatmap on the stem/progenitor clusters.
+both <- bind_rows(lsc_long %>% filter(size == "top 200") %>% transmute(cell, set = as.character(subtype), score),
+                  sc_long %>% filter(size == "top 200") %>% transmute(cell, set = as.character(signature), score))
+cm2 <- um_sp %>% select(cell, cluster) %>% inner_join(both, by = "cell") %>%
+  group_by(cluster, set) %>% summarise(m = mean(score), .groups = "drop") %>%
+  pivot_wider(names_from = set, values_from = m) %>% column_to_rownames("cluster") %>% as.matrix()
+cm2 <- cm2[, c(lsc_levels, levels(sc_long$signature))]
+cl_info2 <- um_sp %>% group_by(cluster) %>% summarise(tp53 = mean(group == "TP53"), n = n(), .groups = "drop")
+cl_info2 <- cl_info2[match(rownames(cm2), cl_info2$cluster), ]
+Heatmap(scale(cm2), name = "z (cluster\nmean)", cluster_columns = FALSE,
+        col = colorRamp2(c(-2, 0, 2), c("#2166AC", "white", "#B2182B")),
+        column_split = factor(rep(c("LSC subtype", "TP53 type"), each = 4), levels = c("LSC subtype", "TP53 type")),
+        left_annotation = rowAnnotation(`TP53 fraction` = cl_info2$tp53,
+                                        col = list(`TP53 fraction` = colorRamp2(c(0, 1), c("#2171B5", "#B2182B")))),
+        right_annotation = rowAnnotation(cells = anno_barplot(cl_info2$n, width = unit(2, "cm"))),
+        row_title = "HSC/progenitor cluster", column_names_gp = gpar(fontsize = 9))
+```
+
+```{r fig-lsc-cor, fig.width = 7, fig.height = 6, fig.cap = figcap("How the LSC-subtype scores relate to the TP53-type scores in stem/progenitor cells.", "Pearson correlation, over all stem/progenitor cells of the 13 donors (BoneMarrowMap stem/progenitor labels), between each LSC-subtype UCell score (top 200) and each TP53-type net score (top 200). Positive = cells scoring high on that LSC subtype also score high on that TP53 type.")}
+# Cell-level correlation between the two signature families, stem/progenitor cells.
+sp_ids <- md$cell[md$lineage == "Stem / progenitor"]
+w2 <- both %>% filter(cell %in% sp_ids) %>% pivot_wider(names_from = set, values_from = score)
+cr <- cor(w2[, lsc_levels], w2[, levels(sc_long$signature)])
+Heatmap(cr, name = "Pearson r", col = colorRamp2(c(-1, 0, 1), c("#2166AC", "white", "#B2182B")),
+        cluster_rows = FALSE, cluster_columns = FALSE,
+        cell_fun = function(j, i, x, y, w, h, fill) grid.text(sprintf("%.2f", cr[i, j]), x, y, gp = gpar(fontsize = 9)),
+        row_title = "LSC subtype", column_title = "TP53 type", column_names_rot = 30)
+```
+
+# Session info
+
+```{r session}
+# Package versions used for this render.
+sessionInfo()
+```

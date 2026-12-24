@@ -1,0 +1,371 @@
+---
+title: "Harmony benchmark for the stem/progenitor UMAP"
+subtitle: "Run vs run + donor correction across theta and lambda; batch mixing against biology conserved"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  sp_cache: "../results/stem_progenitor_umap/cache"
+  out_dir: "../results/harmony_benchmark"
+  # Grid. theta 10 is left out: in the earlier sweep (11a.integrate.R, run
+  # 260528) theta >= 5 already pushed cell-type ASW below zero.
+  thetas: !r c(0, 1, 2, 5)
+  lambdas: !r c(0.5, 1, 5)
+  n_dims: 30
+  cluster_resolution: 0.3
+  # Cells per donor in the metric subsample (silhouette needs a full
+  # distance matrix, so the metrics run on a donor-stratified subsample).
+  metric_cells_per_donor: 600
+  n_top_umap: 4
+  rebuild: FALSE
+---
+
+```{r setup, include=FALSE}
+# Figures as PNG in the HTML plus a PDF copy with prefix "44b_".
+PDF_DIR <- "../results/figures/pdfs"
+dir.create(PDF_DIR, recursive = TRUE, showWarnings = FALSE)
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 7, dev = c("png", "pdf"), dpi = 150,
+                      fig.path = file.path(PDF_DIR, "44b_"))
+
+# Packages: harmony for the grid, scIntegrationMetrics for LISI/ASW (same
+# package as the earlier sweep in 11a.integrate.R), mclust for the adjusted
+# Rand index.
+suppressPackageStartupMessages({
+  library(Seurat); library(SeuratObject); library(harmony); library(scIntegrationMetrics)
+  library(dplyr); library(tidyr); library(tibble); library(stringr); library(purrr)
+  library(ggplot2); library(scales); library(DT); library(patchwork); library(ggrepel)
+})
+set.seed(1234)
+theme_set(theme_bw(base_size = 12))
+
+# Output folders.
+OUT_DIR <- params$out_dir; CACHE_DIR <- file.path(OUT_DIR, "cache"); TAB_DIR <- file.path(OUT_DIR, "tables")
+for (d in c(OUT_DIR, CACHE_DIR, TAB_DIR)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+# Shared bespoke cell type palette (Stromal = grey25).
+source("lab_archives/7.Benchmarking-cell_type_annotation/00.celltype_palette.R")
+shuffle_rows <- function(d) d[sample.int(nrow(d)), , drop = FALSE]
+```
+
+# Aim
+
+Script 44's stem/progenitor UMAP (Harmony on run only) splits largely by donor.
+This report asks which Harmony setting gives the best balance between:
+
+- **mixing**: cells of the same type from different donors and runs sitting
+  together;
+- **conservation**: cell types staying separate, and clusters following cell
+  type rather than donor.
+
+It extends the earlier single-run sweep in `11a.integrate.R` (run 260528, Harmony on
+sample, theta 0-10 x lambda 0.1-5, scored with `scIntegrationMetrics`) to the
+six-run cohort, and adds the choice of correcting on run only or on run + donor.
+
+# Conclusions
+
+*To be filled in once the results have been reviewed.*
+
+# Grid and metrics
+
+```{r inputs}
+# Script 44's object: same cells, same 2000 HVGs and 50-PC PCA, so every
+# setting below starts from an identical PCA and differs only in Harmony.
+obj <- readRDS(file.path(params$sp_cache, "stem_progenitor_harmony.rds"))
+um44 <- readRDS(file.path(params$sp_cache, "stem_progenitor_umap_cells.rds"))
+um44 <- um44[match(colnames(obj), um44$cell), ]
+stopifnot(identical(um44$cell, colnames(obj)))
+obj$donor <- as.character(um44$donor); obj$celltype <- as.character(um44$celltype); obj$category <- um44$category
+obj$genotype_group <- as.character(um44$genotype_group)
+pca <- Embeddings(obj, "pca")
+
+# The grid: no correction (PCA), then every theta x lambda for run-only and
+# run + donor. theta and lambda are given once per variable, so with two
+# variables both get the same value.
+grid <- bind_rows(tibble(setting = "PCA (no Harmony)", vars = "none", theta = NA_real_, lambda = NA_real_),
+                  expand_grid(vars = c("run", "run+donor"), theta = params$thetas, lambda = params$lambdas) %>%
+                    mutate(setting = sprintf("%s | theta %g | lambda %g", vars, theta, lambda)))
+knitr::kable(grid %>% count(vars, name = "settings"), caption = sprintf("%d settings, %s cells", nrow(grid), comma(ncol(obj))))
+```
+
+```{r run-grid}
+# Run every Harmony setting on the stored PCA (harmony's matrix method,
+# which returns the corrected embedding directly), then cluster each
+# embedding the same way as script 44 (30 dims, resolution in params).
+# Embeddings and clusters are cached, so re-rendering only redraws.
+GRID_PATH <- file.path(CACHE_DIR, "harmony_grid_embeddings.rds")
+if (!file.exists(GRID_PATH) || params$rebuild) {
+  meta <- obj@meta.data[, c("run", "donor")]
+  embs <- setNames(vector("list", nrow(grid)), grid$setting)
+  for (i in seq_len(nrow(grid))) {
+    g <- grid[i, ]
+    if (g$vars == "none") { embs[[i]] <- pca; next }
+    vars <- if (g$vars == "run") "run" else c("run", "donor")
+    set.seed(1234)
+    embs[[i]] <- RunHarmony(pca, meta_data = meta, vars_use = vars, theta = rep(g$theta, length(vars)),
+                            lambda = rep(g$lambda, length(vars)), verbose = FALSE)
+  }
+  clusters <- map(embs, function(e) {
+    tmp <- obj; tmp[["tmp"]] <- CreateDimReducObject(e, key = "tmp_", assay = "RNA")
+    tmp <- FindNeighbors(tmp, reduction = "tmp", dims = 1:params$n_dims, verbose = FALSE)
+    as.character(FindClusters(tmp, resolution = params$cluster_resolution, verbose = FALSE)$seurat_clusters)
+  })
+  saveRDS(list(grid = grid, embs = embs, clusters = clusters), GRID_PATH)
+}
+gr <- readRDS(GRID_PATH); embs <- gr$embs; clusters <- gr$clusters
+```
+
+## The metrics
+
+| Metric | Measures | Better |
+|---|---|---|
+| **iLISI (donor)**, **iLISI (run)** | how many donors / runs are represented in a cell's neighbourhood, scaled 0-1 | higher = more mixed |
+| **CiLISI (donor)** | iLISI by donor computed within each cell type, so mixing across *different* cell types does not count | higher |
+| **cLISI (cell type)** | 1 - how many cell types are in a neighbourhood, scaled 0-1 | higher = cell types kept apart |
+| **Cell-type ASW** | silhouette of cell types in the embedding | higher |
+| **ARI cluster vs cell type** | agreement between the setting's clusters and the broad cell types | higher |
+| **Donor dominance** | for each cluster, the share of its cells from its largest donor, averaged weighted by cluster size | lower = clusters shared across donors |
+| AML/normal ASW | silhouette of AML vs normal cells (reported, not scored) | - |
+
+AML vs normal is reported but not used in the score. In this cohort it is tied to
+donor (most normal stem cells come from one donor, HBDN557), so rewarding its
+separation would reward leaving donor effects in place.
+
+```{r metrics}
+# LISI and ASW from scIntegrationMetrics on a donor-stratified subsample (up
+# to metric_cells_per_donor cells per donor; the same cells for every
+# setting). Silhouette builds a full distance matrix, so all ~60k cells
+# would not fit in memory. Cluster metrics use all cells.
+METRIC_PATH <- file.path(CACHE_DIR, "harmony_grid_metrics.rds")
+if (!file.exists(METRIC_PATH) || params$rebuild) {
+  set.seed(1234)
+  sub_cells <- obj@meta.data %>% rownames_to_column("cell") %>% group_by(donor) %>%
+    slice_sample(n = params$metric_cells_per_donor) %>% pull(cell)
+  sub <- subset(obj, cells = sub_cells)
+  # One setting's scores: LISI/ASW with donor as batch, iLISI with run as
+  # batch, ASW with AML/normal as label, and the cluster-vs-label ARIs.
+  score_one <- function(nm) {
+    sub[["eval"]] <- CreateDimReducObject(embs[[nm]][sub_cells, 1:params$n_dims], key = "eval_", assay = "RNA")
+    m_donor <- getIntegrationMetrics(sub, meta.label = "celltype", meta.batch = "donor", method.reduction = "eval", ndim = params$n_dims)
+    m_run <- getIntegrationMetrics(sub, metrics = "norm_iLISI", meta.label = "celltype", meta.batch = "run", method.reduction = "eval", ndim = params$n_dims)
+    m_cat <- getIntegrationMetrics(sub, metrics = "celltype_ASW", meta.label = "category", meta.batch = "donor", method.reduction = "eval", ndim = params$n_dims)
+    cl <- clusters[[nm]]
+    tibble(setting = nm, iLISI_donor = m_donor$norm_iLISI, CiLISI_donor = m_donor$CiLISI, iLISI_run = m_run$norm_iLISI,
+           cLISI_celltype = m_donor$norm_cLISI, ASW_celltype = m_donor$celltype_ASW, ASW_AML_normal = m_cat$celltype_ASW,
+           ARI_celltype = mclust::adjustedRandIndex(cl, obj$celltype), ARI_donor = mclust::adjustedRandIndex(cl, obj$donor))
+  }
+  metrics <- map_dfr(grid$setting, score_one)
+  saveRDS(metrics, METRIC_PATH)
+}
+
+# Donor dominance per setting, from the cached clusters (cheap, so not
+# cached). Computed outside the metric cache: an earlier version
+# overwrote n with sum(n) inside summarise() before taking max(n) / sum(n),
+# which set every cluster's top-donor share to 1. Here the share is
+# computed first. Stale columns from that version are dropped on load.
+dom <- imap_dfr(clusters, function(cl, nm) tibble(cluster = cl, donor = obj$donor) %>% count(cluster, donor) %>%
+  group_by(cluster) %>% summarise(top = max(n) / sum(n), cells = sum(n), .groups = "drop") %>%
+  summarise(setting = nm, donor_dominance = weighted.mean(top, cells), n_clusters = n(), donor_private_clusters = sum(top >= 0.8)))
+metrics <- readRDS(METRIC_PATH) %>% select(-any_of(c("donor_dominance", "n_clusters", "donor_private_clusters"))) %>%
+  left_join(dom, by = "setting") %>% left_join(grid, by = "setting")
+stopifnot(!anyNA(metrics$donor_dominance), sd(metrics$donor_dominance) > 0)
+```
+
+## Overall score
+
+```{r score}
+# Combined score: each metric z-scored across settings, sign flipped where
+# lower is better, then weighted. Half the weight on mixing (iLISI donor
+# 0.2, CiLISI donor 0.1, iLISI run 0.1, donor dominance 0.1) and half on
+# conservation (cLISI 0.15, cell-type ASW 0.2, ARI with cell type 0.15) - the
+# same idea as the objective score in 11a.integrate.R, with donor dominance
+# added. The weights are a judgement; the trade-off plot below shows the
+# settings without them.
+z <- function(x) as.numeric(scale(x))
+scored <- metrics %>%
+  mutate(mixing = (0.2 * z(iLISI_donor) + 0.1 * z(CiLISI_donor) + 0.1 * z(iLISI_run) - 0.1 * z(donor_dominance)) / 0.5,
+         conservation = (0.15 * z(cLISI_celltype) + 0.2 * z(ASW_celltype) + 0.15 * z(ARI_celltype)) / 0.5,
+         score = 0.5 * mixing + 0.5 * conservation) %>%
+  arrange(desc(score)) %>% mutate(rank = row_number())
+write.csv(scored, file.path(TAB_DIR, "harmony_grid_scores.csv"), row.names = FALSE)
+saveRDS(scored, file.path(CACHE_DIR, "harmony_grid_scores.rds"))
+
+# The current script 44 setting (run only, harmony defaults theta 2,
+# lambda 1) is marked so it can be found in every table and plot.
+CURRENT <- "run | theta 2 | lambda 1"
+DT::datatable(scored %>% transmute(rank, setting, score = round(score, 2), mixing = round(mixing, 2), conservation = round(conservation, 2),
+                                   across(c(iLISI_donor, CiLISI_donor, iLISI_run, cLISI_celltype, ASW_celltype, ARI_celltype, donor_dominance, ASW_AML_normal), ~ round(.x, 3)),
+                                   n_clusters, donor_private_clusters),
+              rownames = FALSE, options = list(pageLength = 25, scrollX = TRUE),
+              caption = sprintf("All settings ranked by combined score; script 44 used '%s'", CURRENT))
+```
+
+```{r score-summary, include=FALSE}
+# Values quoted in the text below, taken from the scored table so the
+# prose follows the data on re-render.
+best <- scored %>% slice(1)
+pca_row <- scored %>% filter(vars == "none")
+cur_row <- scored %>% filter(setting == CURRENT)
+```
+
+## The trade-off, and what the best scenario looks like
+
+Integration always trades two things against each other. Correcting harder pulls
+cells from different donors and runs together (**mixing**, x-axis), but past some
+point it also pulls together cells that really are different, blurring cell types
+(**conservation**, y-axis). Each point below is one Harmony setting, with both axes
+as composite z-scores across all settings, so 0 is the average setting.
+
+**The best scenario sits top-right:** donors and runs mix well while cell types stay
+as separate as, or more separate than, without correction. In practice that is the
+setting with the strongest correction **before** the cell-type metrics start to drop.
+
+- Uncorrected PCA sits bottom-left: donor dominance
+  `r round(pca_row$donor_dominance, 2)`, meaning a typical cell's cluster is almost
+  entirely one patient.
+- Script 44's setting (`r CURRENT`) ranks `r cur_row$rank` of `r nrow(scored)`, with
+  donor dominance `r round(cur_row$donor_dominance, 2)`. Correcting on run alone
+  leaves most clusters patient-specific, because each run carries only a few donors.
+- The best setting is **`r best$setting`**. Donor dominance falls to
+  `r round(best$donor_dominance, 2)`, and agreement between clusters and cell types
+  is the highest of any setting (ARI `r round(best$ARI_celltype, 2)` vs
+  `r round(pca_row$ARI_celltype, 2)` uncorrected). Removing donor effects let the
+  clusters follow cell type instead of patient.
+- Settings far right but low (run + donor at theta 5, or at theta 2 with lambda
+  0.5) mix donors most but lose cell-type structure (cLISI about 0.80-0.81, against
+  about 0.87 elsewhere). That is over-correction.
+
+```{r tradeoff, fig.height=7, fig.width=10}
+# Mixing against conservation, one point per setting: the best settings sit
+# top-right. Shape = which variables were corrected, colour = theta, size =
+# lambda; the top settings and script 44's setting are labelled.
+ggplot(scored, aes(mixing, conservation)) +
+  geom_point(aes(colour = factor(theta), shape = vars, size = factor(lambda)), alpha = 0.85) +
+  geom_text_repel(data = scored %>% filter(rank <= params$n_top_umap | setting %in% c(CURRENT, "PCA (no Harmony)")),
+                  aes(label = setting), size = 3, max.overlaps = 30) +
+  scale_colour_brewer(palette = "Set1", na.value = "black", name = "theta") + scale_size_manual(values = c(2, 3, 4.5), na.value = 3, name = "lambda") +
+  labs(x = "mixing (z-score composite)", y = "conservation (z-score composite)", shape = "corrected for",
+       title = "Batch/donor mixing vs cell-type conservation")
+```
+
+## How each metric responds to theta and lambda
+
+**What the two parameters do.**
+
+- **theta** is Harmony's diversity penalty: how strongly each Harmony cluster is
+  pushed to contain a balanced mix of the batch variable. At theta 0 Harmony still
+  corrects, but without pushing clusters towards a balanced mix; higher theta means
+  more aggressive mixing.
+- **lambda** is a ridge penalty on the per-cluster correction. **Larger lambda means a
+  gentler correction**, so at a given theta, lambda 5 corrects less than lambda 0.5.
+
+**How to read the panels.** Each panel is one metric against theta. Green lines
+correct on run only, orange on run + donor, and the line type is lambda. The dashed
+grey line is uncorrected PCA.
+
+- **Mixing panels** (`iLISI_donor`, `CiLISI_donor`, `iLISI_run`; and
+  `donor_dominance`, where lower is better) should rise with theta, or fall for
+  dominance. Run + donor mixes donors far more than run only at every theta. Run
+  only barely mixes donors, because donors are not its target.
+- **Conservation panels** (`cLISI_celltype`, `ASW_celltype`, `ARI_celltype`) show
+  where correction starts to cost biology. With run-only correction, cLISI stays flat
+  (about 0.87) up to theta 2 and drops at theta 5. With run + donor it already falls
+  at theta 2 unless lambda is large (0.81 at lambda 0.5, 0.84 at lambda 1, 0.86 at
+  lambda 5), and falls to about 0.80 at theta 5. That drop is over-correction.
+- **ASW is close to 0 for every setting.** The stem/progenitor types here form a
+  continuum (HSC to MPP to LMPP to GMP) rather than separate islands, so silhouette
+  barely separates them. Read cLISI and ARI as the main conservation evidence.
+- **`ASW_AML_normal`** is shown for information only, and is not part of the score.
+  It is close to 0 in every setting, uncorrected included. AML and normal
+  stem/progenitor cells do not form separate groups in any of these embeddings, so
+  donor correction is not erasing an AML-vs-normal separation that was visible
+  before.
+
+**What the best scenario looks like here:** mixing panels near their high end while
+cLISI is still on its plateau and ARI is at its peak. That is theta 2 with run +
+donor, where lambda decides how hard to push. Lambda 5 keeps the most cell-type
+structure and has the highest ARI; lambda 1 mixes a little more.
+
+```{r metric-curves, fig.height=9, fig.width=13}
+# Each raw metric against theta, split by correction variables and lambda,
+# with the uncorrected PCA as a dashed line - shows where each metric breaks.
+# Metric list named explicitly (not a column range) so a change in column
+# order cannot silently change what is plotted.
+CURVE_METRICS <- c("iLISI_donor", "CiLISI_donor", "iLISI_run", "donor_dominance", "cLISI_celltype", "ASW_celltype", "ARI_celltype", "ASW_AML_normal")
+long <- scored %>% filter(vars != "none") %>%
+  select(vars, theta, lambda, all_of(CURVE_METRICS)) %>%
+  pivot_longer(-c(vars, theta, lambda), names_to = "metric")
+pca_ref <- scored %>% filter(vars == "none") %>% select(all_of(CURVE_METRICS)) %>% pivot_longer(everything(), names_to = "metric")
+ggplot(long, aes(theta, value, colour = vars, linetype = factor(lambda))) + geom_line() + geom_point(size = 1.5) +
+  geom_hline(data = pca_ref, aes(yintercept = value), linetype = 2, colour = "grey40") +
+  facet_wrap(~ metric, scales = "free_y", ncol = 4) + scale_colour_manual(values = c(run = "#1B9E77", `run+donor` = "#D95F02")) +
+  labs(linetype = "lambda", colour = "corrected for", title = "Metrics vs theta (dashed = no Harmony)")
+```
+
+# UMAPs of the best settings
+
+```{r top-umaps}
+# UMAPs for the top settings, plus script 44's setting and uncorrected PCA
+# for reference; same UMAP settings as script 44 (30 dims, Seurat defaults).
+show <- unique(c(head(scored$setting, params$n_top_umap), CURRENT, "PCA (no Harmony)"))
+UMAP_PATH <- file.path(CACHE_DIR, "harmony_grid_top_umaps.rds")
+umaps <- if (file.exists(UMAP_PATH) && !params$rebuild) readRDS(UMAP_PATH) else list()
+for (nm in setdiff(show, names(umaps))) {
+  tmp <- obj; tmp[["tmp"]] <- CreateDimReducObject(embs[[nm]], key = "tmp_", assay = "RNA")
+  tmp <- RunUMAP(tmp, reduction = "tmp", dims = 1:params$n_dims, verbose = FALSE)
+  umaps[[nm]] <- as.data.frame(Embeddings(tmp, "umap")) %>% setNames(c("UMAP1", "UMAP2")) %>% rownames_to_column("cell")
+}
+saveRDS(umaps, UMAP_PATH)
+umap_long <- imap_dfr(umaps[show], ~ .x %>% mutate(setting = .y)) %>%
+  left_join(um44 %>% select(cell, donor, celltype, genotype_group, run), by = "cell") %>%
+  mutate(setting = factor(setting, levels = show))
+```
+
+```{r top-umaps-celltype, fig.height=11, fig.width=15}
+# Coloured by broad cell type: conservation by eye.
+ggplot(shuffle_rows(umap_long), aes(UMAP1, UMAP2, colour = celltype)) + geom_point(size = 0.08, alpha = 0.5) +
+  facet_wrap(~ setting, scales = "free", ncol = 3) + scale_colour_manual(values = celltype_cols) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) + theme_void(base_size = 11) +
+  theme(strip.text = element_text(face = "bold", margin = margin(b = 3))) + labs(colour = NULL, title = "Broad cell type")
+```
+
+```{r top-umaps-donor, fig.height=11, fig.width=15}
+# Coloured by donor: mixing by eye (one colour per donor, oncoprint order).
+donor_order <- levels(um44$donor)
+donor_cols <- setNames(c(RColorBrewer::brewer.pal(12, "Paired"), RColorBrewer::brewer.pal(8, "Dark2"))[seq_along(donor_order)], donor_order)
+ggplot(shuffle_rows(umap_long), aes(UMAP1, UMAP2, colour = donor)) + geom_point(size = 0.08, alpha = 0.5) +
+  facet_wrap(~ setting, scales = "free", ncol = 3) + scale_colour_manual(values = donor_cols) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) + theme_void(base_size = 11) +
+  theme(strip.text = element_text(face = "bold", margin = margin(b = 3))) + labs(colour = NULL, title = "Donor")
+```
+
+```{r top-umaps-genotype, fig.height=11, fig.width=15}
+# Coloured by genotype group: what donor correction does to the genotype
+# signal (expected to blur it, since genotype differs between donors).
+geno_cols <- c(Normal = "#2171B5", TP53 = "#B2182B", FLT3 = "#E08214", `KRAS/NRAS` = "#7B3294", Other = "grey50")
+ggplot(shuffle_rows(umap_long), aes(UMAP1, UMAP2, colour = genotype_group)) + geom_point(size = 0.08, alpha = 0.5) +
+  facet_wrap(~ setting, scales = "free", ncol = 3) + scale_colour_manual(values = geno_cols) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) + theme_void(base_size = 11) +
+  theme(strip.text = element_text(face = "bold", margin = margin(b = 3))) + labs(colour = NULL, title = "Genotype group")
+```
+
+# Recommendation
+
+```{r recommend}
+# The top run + donor setting is what script 44a uses; printed here so the
+# choice is traceable to this report.
+best_rd <- scored %>% filter(vars == "run+donor") %>% slice(1)
+best_all <- scored %>% slice(1)
+saveRDS(list(best_overall = best_all, best_run_donor = best_rd), file.path(CACHE_DIR, "harmony_recommendation.rds"))
+cat(sprintf("Best overall: %s (score %.2f)\nBest run+donor setting: %s (score %.2f) -> used by script 44a\nScript 44 setting: %s (rank %d of %d)\n",
+            best_all$setting, best_all$score, best_rd$setting, best_rd$score, CURRENT,
+            scored$rank[scored$setting == CURRENT], nrow(scored)))
+```
+
+```{r session}
+sessionInfo()
+```

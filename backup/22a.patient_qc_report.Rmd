@@ -1,0 +1,792 @@
+---
+title: "Patient / Donor AML Biology + QC Report"
+subtitle: "`r params$donor_id` (`r params$run_id`)"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  run_id: "260528_VH01624_464_222K7VKNX"
+  sample_name: "LK2-GEX"
+  donor_id: "HBDN498-TP53"
+  results_dir: "../results_nf"
+  seurat_path: NA
+  min_cells_group: 10
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE, fig.width = 10, fig.height = 6)
+
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(tidyr)
+  library(ggplot2)
+  library(readr)
+  library(stringr)
+  library(purrr)
+  library(DT)
+  library(scales)
+  library(tibble)
+})
+
+HAS_SEURAT   <- requireNamespace("Seurat", quietly = TRUE)
+HAS_PATCH    <- requireNamespace("patchwork", quietly = TRUE)
+HAS_PDFTOOLS <- requireNamespace("pdftools", quietly = TRUE)
+
+RUN_DIR <- file.path(params$results_dir, params$run_id)
+SAMPLE  <- params$sample_name
+DONOR   <- params$donor_id
+MIN_N   <- params$min_cells_group
+
+theme_set(theme_bw(base_size = 12))
+
+safe_read_csv <- function(path, ...) {
+  if (!file.exists(path)) return(NULL)
+  suppressWarnings(readr::read_csv(path, show_col_types = FALSE, ...))
+}
+
+safe_read_tsv <- function(path, ...) {
+  if (!file.exists(path)) return(NULL)
+  suppressWarnings(readr::read_tsv(path, show_col_types = FALSE, ...))
+}
+
+get_barcode_col <- function(df) {
+  x <- intersect(c("barcode", "cell", "Cell", "...1", "X", "X1"), names(df))[1]
+  if (is.na(x)) stop("No barcode/cell column found")
+  x
+}
+
+normalise_barcode_col <- function(df) {
+  if (is.null(df)) return(NULL)
+  bc <- get_barcode_col(df)
+  df %>% rename(barcode = all_of(bc))
+}
+
+embed_pdf_figure <- function(pdf_path, dpi = 120, page = 1, width_pct = 100) {
+  if (is.na(pdf_path) || !file.exists(pdf_path)) return(invisible(NULL))
+  if (!HAS_PDFTOOLS) {
+    cat(sprintf("\n_(pdftools not installed - showing path instead)_ `%s`\n\n", pdf_path))
+    return(invisible(NULL))
+  }
+  png_path <- tempfile(fileext = ".png")
+  ok <- tryCatch({
+    pdftools::pdf_convert(pdf_path, format = "png", pages = page, dpi = dpi,
+                          filenames = png_path, verbose = FALSE)
+    TRUE
+  }, error = function(e) {
+    cat(sprintf("\n_(failed to render `%s`: %s)_\n\n", basename(pdf_path), conditionMessage(e)))
+    FALSE
+  })
+  if (ok) cat(sprintf('\n<img src="%s" style="width:%d%%"/>\n\n', png_path, width_pct))
+}
+
+# ------------------------------------------------------------
+# AML signature definitions
+# These are deliberately compact and robust marker/module sets.
+# Treat them as reporting modules, not definitive diagnostic classifiers.
+# ------------------------------------------------------------
+aml_signatures <- list(
+  LSC_stemness = c("CD34", "PROM1", "GPR56", "CD96", "CD99", "HLF", "MEIS1", "MECOM", "AVP", "MPL"),
+  Quiescent_LIC = c("GATA2", "IRF8", "GADD45A", "CXCR4", "BCL2", "CTNNB1", "JUNB", "KLF2"),
+  Monocytic = c("LYZ", "S100A8", "S100A9", "LGALS3", "FCN1", "CD14", "LST1", "MS4A7", "CTSS"),
+  Inflammatory_IFN = c("ISG15", "IFIT1", "IFIT2", "IFIT3", "IFITM2", "IFITM3", "MX1", "IRF7", "STAT1", "CXCL10"),
+  OXPHOS = c("NDUFA1", "NDUFB8", "NDUFS1", "COX5A", "COX6C", "ATP5F1A", "UQCRC1", "CPT1A", "CPT2"),
+  BCL2_MCL1_survival = c("BCL2", "MCL1", "BCL2A1", "BCL2L1", "SOCS3", "CFLAR"),
+  CXCR4_niche = c("CXCR4", "CD44", "ITGA4", "VCAM1", "VIM", "ANXA1", "ANXA2", "LGALS1"),
+  Targetability = c("CD33", "IL3RA", "CLEC12A", "CD47", "CD52", "CD96", "GPR56", "ITGAX", "FCGR2A", "SNRNP200")
+)
+
+target_genes <- aml_signatures$Targetability
+
+# Explicit whitelist of AML signature score columns (as created by
+# score_aml_signatures() below: paste0(sig, "_score")). Needed because a loose
+# grep("_score$", ...) also matches pre-existing pipeline QC columns like
+# "mapping_error_score", silently mixing a QC metric into signature plots/tables.
+aml_signature_score_cols <- paste0(names(aml_signatures), "_score")
+
+# ------------------------------------------------------------
+# Find/read Seurat object if available
+# ------------------------------------------------------------
+find_seurat_object <- function() {
+  if (!is.na(params$seurat_path) && file.exists(params$seurat_path)) return(params$seurat_path)
+
+  candidates <- c(
+    # actual pipeline path (annotate.nf: publishDir rds/08_annotate/<sample>/rds/*)
+    file.path(RUN_DIR, "rds", "08_annotate", SAMPLE, "rds", "demux_singlets_annotated_seurat.rds"),
+    # older/alternate layouts, kept as fallbacks
+    file.path(RUN_DIR, "08_annotate", SAMPLE, "objects", "annotated_seurat.rds"),
+    file.path(RUN_DIR, "08_annotate", SAMPLE, "objects", "seurat_annotated.rds"),
+    file.path(RUN_DIR, "08_annotate", SAMPLE, "annotated_seurat.rds"),
+    file.path(RUN_DIR, "08_annotate", SAMPLE, paste0(SAMPLE, "_annotated.rds")),
+    file.path(RUN_DIR, "08_annotate", SAMPLE, paste0(SAMPLE, "_projected_CITE_DSB_BoneMarrowMap.rds")),
+    file.path(RUN_DIR, "08_annotate", SAMPLE, paste0(SAMPLE, "_projected.rds"))
+  )
+  candidates[file.exists(candidates)][1]
+}
+
+SEURAT_PATH <- find_seurat_object()
+seu <- NULL
+if (HAS_SEURAT && length(SEURAT_PATH) == 1 && !is.na(SEURAT_PATH) && file.exists(SEURAT_PATH)) {
+  seu <- tryCatch(readRDS(SEURAT_PATH), error = function(e) NULL)
+  if (!is.null(seu) && "RNA" %in% names(seu@assays)) Seurat::DefaultAssay(seu) <- "RNA"
+}
+
+# ------------------------------------------------------------
+# Read pipeline metadata tables
+# ------------------------------------------------------------
+annot_meta <- safe_read_csv(file.path(RUN_DIR, "08_annotate", SAMPLE, "tables",
+                                      "cell_metadata_demux_ADT_BoneMarrowMap.csv")) %>%
+  normalise_barcode_col()
+
+query_proj <- safe_read_csv(file.path(RUN_DIR, "08_annotate", SAMPLE, "tables",
+                                      "querydata_projected_labeled.csv")) %>%
+  normalise_barcode_col()
+
+demux_meta <- safe_read_csv(file.path(RUN_DIR, "06_demux_comparison", SAMPLE, "tables",
+                                      "cell_metadata_HTO_vireo_combined_positive_quantile_0.99_singlets_HTO_named.csv")) %>%
+  normalise_barcode_col()
+
+scdbl_meta <- safe_read_csv(file.path(RUN_DIR, "05_scdblfinder", SAMPLE, "tables",
+                                      "cell_metadata_after_RNA_scDblFinder.csv")) %>%
+  normalise_barcode_col()
+
+copykat_tbl <- safe_read_csv(file.path(RUN_DIR, "09_copykat", DONOR, "tables",
+                                       "copykat_prediction_with_metadata.csv")) %>%
+  normalise_barcode_col()
+
+# EmptyDrops barcode file can vary by pipeline version.
+ed_file_candidates <- c(
+  file.path(RUN_DIR, "02_emptydrops", SAMPLE, "barcodes", "emptydrops_barcodes.txt"),
+  file.path(RUN_DIR, "02_emptydrops", SAMPLE, "barcodes", "barcodes.tsv"),
+  file.path(RUN_DIR, "02_emptydrops", SAMPLE, "emptydrops_barcodes.txt")
+)
+ed_file <- ed_file_candidates[file.exists(ed_file_candidates)][1]
+ed_bc <- if (length(ed_file) == 1 && !is.na(ed_file)) readLines(ed_file) else character(0)
+
+# Donor barcode files.
+donor_barcodes_file <- file.path(RUN_DIR, "numbat", "barcodes_by_sample_name", "barcodes",
+                                 paste0(DONOR, "_barcodes.tsv"))
+donor_barcodes <- if (file.exists(donor_barcodes_file)) readLines(donor_barcodes_file) else character(0)
+
+# ------------------------------------------------------------
+# Helpers for Numbat parsing
+# ------------------------------------------------------------
+find_numbat_final_dir <- function() {
+  root <- file.path(RUN_DIR, "numbat")
+  if (!dir.exists(root)) return(NA_character_)
+  dirs <- list.dirs(root, recursive = TRUE, full.names = TRUE)
+  hits <- dirs[grepl(DONOR, dirs) & grepl("numbat_final$", dirs)]
+  if (length(hits) == 0) return(NA_character_)
+  hits[1]
+}
+
+read_latest_numbat_clone_post <- function(numbat_final_dir) {
+  if (is.na(numbat_final_dir) || !dir.exists(numbat_final_dir)) return(NULL)
+  clone_files <- list.files(numbat_final_dir, pattern = "^clone_post_\\d+\\.tsv$", full.names = TRUE)
+  if (length(clone_files) == 0) return(NULL)
+  iterations <- as.integer(str_extract(basename(clone_files), "\\d+"))
+  latest_clone <- clone_files[which.max(iterations)]
+  safe_read_tsv(latest_clone) %>% normalise_barcode_col()
+}
+
+numbat_final_dir <- find_numbat_final_dir()
+clone_post <- read_latest_numbat_clone_post(numbat_final_dir)
+
+# ------------------------------------------------------------
+# Add CopyKAT/Numbat calls and module scores to Seurat metadata
+# ------------------------------------------------------------
+add_metadata_to_seurat <- function(seu, annot_meta, copykat_tbl, clone_post) {
+  if (is.null(seu)) return(NULL)
+  meta <- seu@meta.data %>% rownames_to_column("barcode")
+
+  if (!is.null(annot_meta)) {
+    cols <- intersect(c("barcode", "sample_name", "predicted_CellType_Broad", "predicted_CellType", "mapping_error_QC"), names(annot_meta))
+    meta <- meta %>% left_join(annot_meta %>% select(all_of(cols)), by = "barcode", suffix = c("", ".annot"))
+
+    # Fill common columns if Seurat metadata had missing names.
+    if (!"sample_name" %in% names(meta) && "sample_name.annot" %in% names(meta)) meta$sample_name <- meta$sample_name.annot
+    if (!"predicted_CellType_Broad" %in% names(meta) && "predicted_CellType_Broad.annot" %in% names(meta)) meta$predicted_CellType_Broad <- meta$predicted_CellType_Broad.annot
+  }
+
+  if (!is.null(copykat_tbl)) {
+    ck_cols <- intersect(c("barcode", "copykat_call", "copykat.pred", "prediction"), names(copykat_tbl))
+    ck <- copykat_tbl %>% select(all_of(ck_cols))
+    if (!"copykat_call" %in% names(ck)) {
+      alt <- intersect(c("copykat.pred", "prediction"), names(ck))[1]
+      if (!is.na(alt)) ck <- ck %>% rename(copykat_call = all_of(alt))
+    }
+    meta <- meta %>% left_join(ck %>% select(barcode, copykat_call), by = "barcode")
+  }
+
+  if (!is.null(clone_post)) {
+    clone_cols <- intersect(c("barcode", "clone", "clone_opt", "compartment", "compartment_opt", "prob"), names(clone_post))
+    nc <- clone_post %>% select(all_of(clone_cols))
+    if ("clone_opt" %in% names(nc) && !"clone" %in% names(nc)) nc <- nc %>% rename(clone = clone_opt)
+    if ("compartment_opt" %in% names(nc) && !"compartment" %in% names(nc)) nc <- nc %>% rename(numbat_compartment = compartment_opt)
+    if ("compartment" %in% names(nc) && !"numbat_compartment" %in% names(nc)) nc <- nc %>% rename(numbat_compartment = compartment)
+    meta <- meta %>% left_join(nc, by = "barcode")
+  }
+
+  meta <- meta %>%
+    mutate(
+      copykat_call = ifelse(is.na(copykat_call), "Unknown", as.character(copykat_call)),
+      numbat_compartment = ifelse(!"numbat_compartment" %in% names(.), NA_character_, as.character(numbat_compartment)),
+      clone = ifelse(!"clone" %in% names(.), NA_character_, as.character(clone)),
+      malignant_call = case_when(
+        !is.na(numbat_compartment) & str_detect(tolower(numbat_compartment), "tumou|tumor|malig|leuk|aneu") ~ "Numbat_malignant",
+        !is.na(numbat_compartment) & str_detect(tolower(numbat_compartment), "normal|diploid") ~ "Numbat_normal",
+        str_detect(tolower(copykat_call), "aneu|tumou|tumor|malig") ~ "CopyKAT_malignant",
+        str_detect(tolower(copykat_call), "diploid|normal") ~ "CopyKAT_normal",
+        TRUE ~ "Unknown"
+      )
+    )
+
+  rownames(meta) <- meta$barcode
+  meta$barcode <- NULL
+  seu@meta.data <- meta[colnames(seu), , drop = FALSE]
+  seu
+}
+
+score_aml_signatures <- function(seu, signatures) {
+  if (is.null(seu) || !HAS_SEURAT) return(NULL)
+  if ("RNA" %in% names(seu@assays)) Seurat::DefaultAssay(seu) <- "RNA"
+
+  for (sig in names(signatures)) {
+    score_col <- paste0(sig, "_score")
+    if (score_col %in% colnames(seu@meta.data)) next
+    genes_use <- intersect(signatures[[sig]], rownames(seu))
+    if (length(genes_use) >= 3) {
+      old_cols <- colnames(seu@meta.data)
+      seu <- Seurat::AddModuleScore(seu, features = list(genes_use), name = paste0(sig, "_"))
+      new_col <- setdiff(colnames(seu@meta.data), old_cols)[1]
+      colnames(seu@meta.data)[colnames(seu@meta.data) == new_col] <- score_col
+    }
+  }
+  seu
+}
+
+if (!is.null(seu)) {
+  seu <- add_metadata_to_seurat(seu, annot_meta, copykat_tbl, clone_post)
+  seu <- score_aml_signatures(seu, aml_signatures)
+}
+
+subset_donor_seurat <- function(seu) {
+  if (is.null(seu)) return(NULL)
+  md <- seu@meta.data
+  if ("sample_name" %in% names(md)) {
+    cells <- rownames(md)[md$sample_name == DONOR]
+  } else if (length(donor_barcodes) > 0) {
+    cells <- intersect(colnames(seu), donor_barcodes)
+  } else {
+    cells <- colnames(seu)
+  }
+  if (length(cells) == 0) return(NULL)
+  subset(seu, cells = cells)
+}
+
+donor_seu <- subset_donor_seurat(seu)
+```
+
+# Overview
+
+```{r overview}
+overview <- tibble(
+  Field = c("Run ID", "Sample", "Donor / patient", "Report generated", "Seurat object", "Numbat final dir"),
+  Value = c(params$run_id, SAMPLE, DONOR, as.character(Sys.time()),
+            ifelse(is.null(seu), "Not found/read", SEURAT_PATH),
+            ifelse(is.na(numbat_final_dir), "Not found", numbat_final_dir))
+)
+DT::datatable(overview, options = list(dom = 't'), rownames = FALSE)
+```
+
+# Cell filtering funnel for this donor
+
+```{r donor-funnel}
+demux_donor_bc <- if (!is.null(demux_meta) && "sample_name" %in% names(demux_meta)) {
+  demux_meta %>% filter(sample_name == DONOR) %>% pull(barcode)
+} else donor_barcodes
+
+scdbl_bc <- if (!is.null(scdbl_meta)) scdbl_meta$barcode else character(0)
+
+n_annotated_donor <- if (!is.null(annot_meta) && "sample_name" %in% names(annot_meta)) {
+  sum(annot_meta$sample_name == DONOR, na.rm = TRUE)
+} else NA_integer_
+
+n_pass_qc_donor <- if (!is.null(annot_meta) && all(c("sample_name", "mapping_error_QC") %in% names(annot_meta))) {
+  sum(annot_meta$sample_name == DONOR & annot_meta$mapping_error_QC == "Pass", na.rm = TRUE)
+} else NA_integer_
+
+donor_funnel <- tibble(
+  step = c("EmptyDrops cells/barcodes (whole sample)",
+           "scDblFinder singlets (whole sample)",
+           "HTO+Vireo demux singlets (this donor)",
+           "Annotated (this donor)",
+           "Annotated & mapping QC pass (this donor)"),
+  n_cells = c(length(ed_bc), length(scdbl_bc), length(demux_donor_bc), n_annotated_donor, n_pass_qc_donor)
+)
+
+DT::datatable(donor_funnel %>% mutate(n_cells = comma(n_cells)), rownames = FALSE, options = list(dom = 't'))
+```
+
+```{r donor-funnel-plot, fig.height=4}
+donor_funnel %>%
+  filter(!grepl("whole sample", step)) %>%
+  mutate(step = factor(step, levels = step)) %>%
+  ggplot(aes(x = step, y = n_cells)) +
+  geom_col(fill = "steelblue", width = 0.55) +
+  geom_text(aes(label = comma(n_cells)), vjust = -0.4) +
+  theme(axis.text.x = element_text(angle = 20, hjust = 1)) +
+  labs(title = paste0(DONOR, " - cell counts through filtering"), x = "", y = "Number of cells")
+```
+
+# What cell types were lost, and their gene/UMI counts
+
+```{r donor-loss, fig.height=5}
+lost_annot <- if (!is.null(annot_meta)) {
+  setdiff(demux_donor_bc, annot_meta$barcode[annot_meta$sample_name == DONOR])
+} else character(0)
+
+celltype_ref <- if (!is.null(annot_meta)) {
+  annot_meta %>% select(any_of(c("barcode", "predicted_CellType_Broad", "nCount_RNA", "nFeature_RNA")))
+} else tibble()
+
+lost_annot_annotated <- tibble(barcode = lost_annot) %>%
+  left_join(celltype_ref, by = "barcode") %>%
+  mutate(step = "Lost: demux singlets -> annotated (this donor)")
+
+if (nrow(lost_annot_annotated) == 0) {
+  cat("_No demux-to-annotation losses detected, or insufficient metadata._\n")
+} else {
+  if ("predicted_CellType_Broad" %in% names(lost_annot_annotated) && any(!is.na(lost_annot_annotated$predicted_CellType_Broad))) {
+    print(
+      lost_annot_annotated %>%
+        filter(!is.na(predicted_CellType_Broad)) %>%
+        count(predicted_CellType_Broad) %>%
+        ggplot(aes(x = reorder(predicted_CellType_Broad, -n), y = n)) +
+        geom_col(fill = "tomato") +
+        theme(axis.text.x = element_text(angle = 60, hjust = 1)) +
+        labs(title = "Cell types lost between demux singlets and final annotation", x = "", y = "Cells lost")
+    )
+  }
+
+  if (all(c("nCount_RNA", "nFeature_RNA") %in% names(lost_annot_annotated)) && any(!is.na(lost_annot_annotated$nCount_RNA))) {
+    print(
+      lost_annot_annotated %>%
+        filter(!is.na(nCount_RNA)) %>%
+        pivot_longer(c(nCount_RNA, nFeature_RNA), names_to = "metric", values_to = "value") %>%
+        ggplot(aes(x = metric, y = value)) +
+        geom_violin(fill = "grey80") +
+        scale_y_log10(labels = comma) +
+        labs(title = "UMI / gene counts of lost cells", x = "", y = "Value (log scale)")
+    )
+  }
+}
+```
+
+# Numbat vs CopyKAT: CNV / clonal calls
+
+```{r numbat-copykat, fig.height=5}
+if (is.na(numbat_final_dir)) {
+  cat("_Numbat has not completed a `numbat_final` run for this donor yet — showing CopyKAT only where available._\n\n")
+}
+
+if (!is.null(copykat_tbl) && "copykat_call" %in% names(copykat_tbl)) {
+  print(
+    copykat_tbl %>%
+      count(copykat_call) %>%
+      ggplot(aes(x = copykat_call, y = n, fill = copykat_call)) +
+      geom_col() +
+      labs(title = paste0(DONOR, " - CopyKAT calls"), x = "", y = "Number of cells") +
+      theme(legend.position = "none")
+  )
+
+  if ("predicted_CellType_Broad" %in% names(copykat_tbl)) {
+    print(
+      copykat_tbl %>%
+        count(predicted_CellType_Broad, copykat_call) %>%
+        ggplot(aes(x = predicted_CellType_Broad, y = n, fill = copykat_call)) +
+        geom_col(position = "fill") +
+        coord_flip() +
+        scale_y_continuous(labels = percent_format()) +
+        labs(title = "CopyKAT call by cell type", x = "", y = "Proportion", fill = "CopyKAT call")
+    )
+  }
+
+  DT::datatable(copykat_tbl %>% count(copykat_call, across(any_of("predicted_CellType_Broad"))), rownames = FALSE)
+} else {
+  cat("_CopyKAT table not found or `copykat_call` column unavailable._\n")
+}
+
+if (!is.null(clone_post) && !is.null(copykat_tbl)) {
+  merged <- clone_post %>% inner_join(copykat_tbl, by = "barcode", suffix = c(".numbat", ".copykat"))
+  comp_col <- intersect(c("compartment", "compartment_opt", "numbat_compartment"), names(merged))[1]
+  if (!is.na(comp_col) && "copykat_call" %in% names(merged)) {
+    cross_tab <- merged %>% count(.data[[comp_col]], copykat_call)
+    DT::datatable(cross_tab, rownames = FALSE)
+
+    print(
+      ggplot(cross_tab, aes(x = .data[[comp_col]], y = copykat_call, fill = n)) +
+        geom_tile(color = "white") +
+        geom_text(aes(label = n)) +
+        scale_fill_gradient(low = "white", high = "firebrick3") +
+        labs(title = "Numbat compartment vs CopyKAT call", x = "Numbat compartment", y = "CopyKAT call")
+    )
+  }
+}
+```
+
+# UMAP visualizations
+
+## BoneMarrowMap projected UMAP
+
+```{r umap-projected-pdf, results='asis'}
+proj_fig <- file.path(RUN_DIR, "08_annotate", SAMPLE, "projectionFigures",
+                      paste0(DONOR, "density_", DONOR, "_projectedUMAP.pdf"))
+if (file.exists(proj_fig)) {
+  cat("Projected density UMAP for this donor:\n\n")
+  embed_pdf_figure(proj_fig, dpi = 130)
+} else {
+  cat("_Per-donor projected UMAP figure not found at expected path._\n\n")
+}
+```
+
+```{r umap-scatter, fig.height=6}
+if (!is.null(query_proj) && !is.null(annot_meta)) {
+  donor_bc_final <- annot_meta$barcode[annot_meta$sample_name == DONOR]
+  query_proj2 <- query_proj %>% mutate(is_donor = barcode %in% donor_bc_final)
+
+  if (all(c("UMAP1_projected", "UMAP2_projected") %in% names(query_proj2))) {
+    ggplot(query_proj2, aes(x = UMAP1_projected, y = UMAP2_projected)) +
+      geom_point(data = ~filter(.x, !is_donor), color = "grey85", size = 0.3) +
+      geom_point(data = ~filter(.x, is_donor), aes(color = predicted_CellType_Broad), size = 0.5) +
+      labs(title = paste0(DONOR, " highlighted on BoneMarrowMap projection"),
+           x = "UMAP1", y = "UMAP2", color = "Cell type") +
+      guides(color = guide_legend(override.aes = list(size = 3)))
+  }
+} else {
+  cat("_Projected UMAP coordinate table not found._\n")
+}
+```
+
+## Mapping QC by cell type
+
+```{r mapping-qc-celltype, fig.height=5}
+if (!is.null(annot_meta) && all(c("sample_name", "predicted_CellType_Broad", "mapping_error_QC") %in% names(annot_meta))) {
+  donor_meta <- annot_meta %>% filter(sample_name == DONOR)
+  ggplot(donor_meta, aes(x = predicted_CellType_Broad, fill = mapping_error_QC)) +
+    geom_bar(position = "fill") +
+    coord_flip() +
+    scale_y_continuous(labels = percent_format()) +
+    labs(title = paste0(DONOR, " - mapping QC pass rate by cell type"),
+         x = "", y = "Proportion", fill = "Mapping QC")
+} else {
+  cat("_Mapping QC metadata not available._\n")
+}
+```
+
+# AML signature scoring
+
+The signatures below are compact reporting modules derived from recurrent themes in the AML single-cell literature: stemness, quiescent relapse-like LIC biology, monocytic differentiation, inflammatory/interferon biology, OXPHOS/metabolic resistance, BCL2/MCL1 survival, CXCR4/niche adhesion, and therapeutic targetability.
+
+```{r signature-genes}
+sig_tbl <- enframe(aml_signatures, name = "signature", value = "genes") %>%
+  mutate(genes = map_chr(genes, ~paste(.x, collapse = ", ")))
+DT::datatable(sig_tbl, rownames = FALSE, options = list(pageLength = 8))
+```
+
+## RNA-only signature UMAPs
+
+```{r signature-umaps, fig.height=12}
+if (is.null(donor_seu)) {
+  cat("_Seurat object not available; skipping signature UMAPs._\n")
+} else if (!HAS_PATCH) {
+  cat("_patchwork is not installed; skipping combined UMAP panel._\n")
+} else {
+  sig_cols <- intersect(aml_signature_score_cols, colnames(donor_seu@meta.data))
+  if (length(sig_cols) == 0) {
+    cat("_No signature scores available. Check that RNA assay genes overlap signature genes._\n")
+  } else {
+    plots <- lapply(sig_cols, function(sig) {
+      Seurat::FeaturePlot(
+        donor_seu,
+        features = sig,
+        reduction = "umap",
+        min.cutoff = "q05",
+        max.cutoff = "q95"
+      ) + ggtitle(str_remove(sig, "_score$"))
+    })
+    patchwork::wrap_plots(plots, ncol = 2)
+  }
+}
+```
+
+## Signature × annotated state heatmap
+
+```{r signature-state-heatmap, fig.height=7}
+if (is.null(donor_seu)) {
+  cat("_Seurat object not available; skipping state signature heatmap._\n")
+} else {
+  meta_sig <- donor_seu@meta.data %>% rownames_to_column("barcode")
+  sig_cols <- intersect(aml_signature_score_cols, names(meta_sig))
+
+  if (!"predicted_CellType_Broad" %in% names(meta_sig)) {
+    cat("_No predicted_CellType_Broad column available._\n")
+  } else if (length(sig_cols) == 0) {
+    cat("_No signature score columns available._\n")
+  } else {
+    sig_by_state <- meta_sig %>%
+      filter(!is.na(predicted_CellType_Broad)) %>%
+      group_by(predicted_CellType_Broad) %>%
+      summarise(n_cells = n(), across(all_of(sig_cols), ~median(.x, na.rm = TRUE)), .groups = "drop") %>%
+      filter(n_cells >= MIN_N) %>%
+      pivot_longer(all_of(sig_cols), names_to = "signature", values_to = "median_score") %>%
+      mutate(signature = str_remove(signature, "_score$"))
+
+    ggplot(sig_by_state, aes(x = signature, y = predicted_CellType_Broad, fill = median_score)) +
+      geom_tile(color = "white") +
+      scale_fill_gradient2(low = "navy", mid = "white", high = "firebrick3") +
+      theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+      labs(title = paste0(DONOR, " - AML signatures by cell state"),
+           x = "", y = "", fill = "Median score")
+  }
+}
+```
+
+# Clone-aware AML biology
+
+## Malignant-call UMAP
+
+```{r malignant-call-umap, fig.height=6}
+if (is.null(donor_seu)) {
+  cat("_Seurat object not available._\n")
+} else if ("malignant_call" %in% names(donor_seu@meta.data)) {
+  Seurat::DimPlot(donor_seu, reduction = "umap", group.by = "malignant_call", pt.size = 0.4) +
+    ggtitle(paste0(DONOR, " - malignant/normal calls"))
+} else {
+  cat("_No malignant_call column available._\n")
+}
+```
+
+## Clone UMAP
+
+```{r clone-umap, fig.height=6}
+if (is.null(donor_seu)) {
+  cat("_Seurat object not available._\n")
+} else if ("clone" %in% names(donor_seu@meta.data) && any(!is.na(donor_seu$clone))) {
+  Seurat::DimPlot(donor_seu, reduction = "umap", group.by = "clone", pt.size = 0.4) +
+    ggtitle(paste0(DONOR, " - Numbat clone"))
+} else {
+  cat("_No Numbat clone column available._\n")
+}
+```
+
+## Signature × state × malignant-call heatmap
+
+```{r signature-state-malignant-heatmap, fig.height=9}
+if (is.null(donor_seu)) {
+  cat("_Seurat object not available; skipping clone-aware heatmap._\n")
+} else {
+  meta_sig <- donor_seu@meta.data %>% rownames_to_column("barcode")
+  sig_cols <- intersect(aml_signature_score_cols, names(meta_sig))
+
+  if (!all(c("predicted_CellType_Broad", "malignant_call") %in% names(meta_sig))) {
+    cat("_Need predicted_CellType_Broad and malignant_call columns for clone-aware heatmap._\n")
+  } else if (length(sig_cols) == 0) {
+    cat("_No signature score columns available._\n")
+  } else {
+    sig_clone_state <- meta_sig %>%
+      filter(!is.na(predicted_CellType_Broad)) %>%
+      mutate(
+        malignant_call = ifelse(is.na(malignant_call), "Unknown", malignant_call),
+        state_call = paste(predicted_CellType_Broad, malignant_call, sep = " | ")
+      ) %>%
+      group_by(state_call) %>%
+      summarise(n_cells = n(), across(all_of(sig_cols), ~median(.x, na.rm = TRUE)), .groups = "drop") %>%
+      filter(n_cells >= MIN_N) %>%
+      pivot_longer(all_of(sig_cols), names_to = "signature", values_to = "median_score") %>%
+      mutate(signature = str_remove(signature, "_score$"))
+
+    ggplot(sig_clone_state, aes(x = signature, y = state_call, fill = median_score)) +
+      geom_tile(color = "white") +
+      scale_fill_gradient2(low = "navy", mid = "white", high = "firebrick3") +
+      theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+      labs(title = paste0(DONOR, " - clone-aware AML signature map"),
+           x = "", y = "", fill = "Median score")
+  }
+}
+```
+
+## Signature × state × Numbat clone heatmap
+
+```{r signature-state-clone-heatmap, fig.height=10}
+if (is.null(donor_seu)) {
+  cat("_Seurat object not available; skipping clone heatmap._\n")
+} else {
+  meta_sig <- donor_seu@meta.data %>% rownames_to_column("barcode")
+  sig_cols <- intersect(aml_signature_score_cols, names(meta_sig))
+
+  if (!all(c("predicted_CellType_Broad", "clone") %in% names(meta_sig)) || all(is.na(meta_sig$clone))) {
+    cat("_Need predicted_CellType_Broad and Numbat clone columns for clone heatmap._\n")
+  } else if (length(sig_cols) == 0) {
+    cat("_No signature score columns available._\n")
+  } else {
+    sig_clone_state <- meta_sig %>%
+      filter(!is.na(predicted_CellType_Broad), !is.na(clone)) %>%
+      mutate(state_clone = paste(predicted_CellType_Broad, paste0("clone_", clone), sep = " | ")) %>%
+      group_by(state_clone) %>%
+      summarise(n_cells = n(), across(all_of(sig_cols), ~median(.x, na.rm = TRUE)), .groups = "drop") %>%
+      filter(n_cells >= MIN_N) %>%
+      pivot_longer(all_of(sig_cols), names_to = "signature", values_to = "median_score") %>%
+      mutate(signature = str_remove(signature, "_score$"))
+
+    ggplot(sig_clone_state, aes(x = signature, y = state_clone, fill = median_score)) +
+      geom_tile(color = "white") +
+      scale_fill_gradient2(low = "navy", mid = "white", high = "firebrick3") +
+      theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+      labs(title = paste0(DONOR, " - AML signature map by Numbat clone"),
+           x = "", y = "", fill = "Median score")
+  }
+}
+```
+
+# Candidate targetability table
+
+```{r target-table}
+if (is.null(donor_seu)) {
+  cat("_Seurat object not available; skipping target table._\n")
+} else {
+  genes_use <- intersect(target_genes, rownames(donor_seu))
+  if (length(genes_use) == 0) {
+    cat("_None of the target genes were found in the RNA assay._\n")
+  } else {
+    expr <- Seurat::FetchData(donor_seu, vars = genes_use)
+
+    target_tbl <- expr %>%
+      rownames_to_column("barcode") %>%
+      pivot_longer(-barcode, names_to = "gene", values_to = "expr") %>%
+      left_join(
+        donor_seu@meta.data %>%
+          rownames_to_column("barcode") %>%
+          select(any_of(c("barcode", "predicted_CellType_Broad", "malignant_call", "clone"))),
+        by = "barcode"
+      ) %>%
+      mutate(
+        predicted_CellType_Broad = ifelse(is.na(predicted_CellType_Broad), "Unknown", predicted_CellType_Broad),
+        malignant_call = ifelse(is.na(malignant_call), "Unknown", malignant_call),
+        clone = ifelse(is.na(clone), "Unknown", as.character(clone))
+      ) %>%
+      group_by(gene, predicted_CellType_Broad, malignant_call, clone) %>%
+      summarise(
+        n_cells = n(),
+        mean_expr = mean(expr, na.rm = TRUE),
+        median_expr = median(expr, na.rm = TRUE),
+        pct_detected = mean(expr > 0, na.rm = TRUE) * 100,
+        .groups = "drop"
+      ) %>%
+      filter(n_cells >= MIN_N) %>%
+      arrange(gene, desc(mean_expr))
+
+    DT::datatable(target_tbl, rownames = FALSE, options = list(pageLength = 25))
+  }
+}
+```
+
+# CITE / ADT targetability table, if available
+
+```{r adt-target-table}
+if (is.null(donor_seu)) {
+  cat("_Seurat object not available._\n")
+} else {
+  adt_assays <- intersect(c("CITE_DSB", "ADT", "Protein", "HTO_ADT"), names(donor_seu@assays))
+  if (length(adt_assays) == 0) {
+    cat("_No ADT/CITE assay detected in Seurat object._\n")
+  } else {
+    adt_assay <- adt_assays[1]
+    adt_features <- rownames(donor_seu[[adt_assay]])
+    target_regex <- paste(target_genes, collapse = "|")
+    adt_targets <- adt_features[str_detect(toupper(adt_features), toupper(target_regex))]
+
+    if (length(adt_targets) == 0) {
+      cat("_No ADT features matched target genes/names._\n")
+    } else {
+      old_assay <- Seurat::DefaultAssay(donor_seu)
+      Seurat::DefaultAssay(donor_seu) <- adt_assay
+      adt_expr <- Seurat::FetchData(donor_seu, vars = adt_targets)
+      Seurat::DefaultAssay(donor_seu) <- old_assay
+
+      adt_tbl <- adt_expr %>%
+        rownames_to_column("barcode") %>%
+        pivot_longer(-barcode, names_to = "adt", values_to = "value") %>%
+        left_join(
+          donor_seu@meta.data %>%
+            rownames_to_column("barcode") %>%
+            select(any_of(c("barcode", "predicted_CellType_Broad", "malignant_call", "clone"))),
+          by = "barcode"
+        ) %>%
+        mutate(
+          predicted_CellType_Broad = ifelse(is.na(predicted_CellType_Broad), "Unknown", predicted_CellType_Broad),
+          malignant_call = ifelse(is.na(malignant_call), "Unknown", malignant_call),
+          clone = ifelse(is.na(clone), "Unknown", as.character(clone))
+        ) %>%
+        group_by(adt, predicted_CellType_Broad, malignant_call, clone) %>%
+        summarise(
+          n_cells = n(),
+          mean_value = mean(value, na.rm = TRUE),
+          median_value = median(value, na.rm = TRUE),
+          pct_positive_gt0 = mean(value > 0, na.rm = TRUE) * 100,
+          .groups = "drop"
+        ) %>%
+        filter(n_cells >= MIN_N) %>%
+        arrange(adt, desc(mean_value))
+
+      DT::datatable(adt_tbl, rownames = FALSE, options = list(pageLength = 25))
+    }
+  }
+}
+```
+
+# Patient-level interpretation template
+
+```{r interpretation-table}
+if (is.null(donor_seu)) {
+  cat("_Seurat object not available; interpretation summary unavailable._\n")
+} else {
+  meta_sig <- donor_seu@meta.data %>% rownames_to_column("barcode")
+  sig_cols <- intersect(aml_signature_score_cols, names(meta_sig))
+
+  if (length(sig_cols) > 0) {
+    interp <- meta_sig %>%
+      summarise(across(all_of(sig_cols), ~median(.x, na.rm = TRUE))) %>%
+      pivot_longer(everything(), names_to = "signature", values_to = "patient_median_score") %>%
+      mutate(signature = str_remove(signature, "_score$")) %>%
+      arrange(desc(patient_median_score))
+
+    DT::datatable(interp, rownames = FALSE, options = list(dom = 't'))
+  }
+}
+```
+
+**Suggested narrative:**  
+This donor should be interpreted primarily from the clone-aware heatmap, not from UMAPs alone. Signatures enriched in `Numbat_malignant` or `CopyKAT_malignant` compartments are more likely to reflect leukemia-intrinsic biology. Signatures enriched only in `normal` or `unknown` compartments should be treated cautiously, especially for monocytic, inflammatory, interferon, and OXPHOS programmes.
+
+---
+
+*Report generated by `22.patient_biology_qc_report.Rmd`.*
+
+```r
+rmarkdown::render(
+  "22.patient_biology_qc_report.Rmd",
+  params = list(
+    run_id = "260528_VH01624_464_222K7VKNX",
+    sample_name = "LK2-GEX",
+    donor_id = "HBDN498-TP53",
+    results_dir = "../results_nf",
+    seurat_path = NA,
+    min_cells_group = 10
+  ),
+  output_file = "HBDN498-TP53_patient_biology_qc_report.html"
+)
+```

@@ -1,0 +1,356 @@
+---
+title: "WEHI proteomics against our RNA, CITE-seq and SPAT scores"
+subtitle: "Do WEHI's significant proteins and surface labels agree with what we see?"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  # WEHI's DE table, our RNA and CITE-seq DE (with SPAT), and the app's gene table.
+  wehi_de: "../proteome/WEHI/DE_proteomics_batch1_2026-11-06.csv"
+  our_de: "../results/report_261009/tables/script50_DE_RNA_CITE_SPAT.csv"
+  genes: "../results/candidate_app/genes.rds"
+  # A gene counts as present in RNA when at least this % of a group's cells have
+  # >= 1 count: a descriptive cut-off, chosen here, not a tested threshold.
+  rna_present_pct: 10
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE, dpi = 150)
+
+# Packages: tables, plots, and repelled gene labels on the scatter plots.
+suppressPackageStartupMessages({
+  library(readr); library(dplyr); library(tidyr); library(stringr); library(purrr)
+  library(ggplot2); library(ggrepel); library(knitr)
+})
+
+# Numbered legends; figures and tables are counted separately.
+fig_n <- 0; tab_n <- 0
+figcap <- function(...) { fig_n <<- fig_n + 1; sprintf("**Figure %d.** %s", fig_n, paste0(...)) }
+tabcap <- function(...) { tab_n <<- tab_n + 1; sprintf("**Table %d.** %s", tab_n, paste0(...)) }
+
+# Fixed colours: up in AML, down in AML, and everything else.
+COL_DIR <- c(`up in AML` = "#D95F02", `down in AML` = "#2166AC", `not in WEHI's list` = "#9E9E9E")
+theme_set(theme_minimal(base_size = 11) + theme(panel.grid.minor = element_blank(), strip.text = element_text(face = "bold"), legend.position = "top"))
+```
+
+# Aim
+
+- Do proteins that WEHI calls significant change the same way in our RNA and CITE-seq?
+- Are those proteins present in our RNA?
+- Does WEHI's cell surface label agree with Bordeleau's SPAT score?
+
+# Conclusions
+
+- **WEHI's list is short and mostly down in AML.** 117 significant proteins for FLT3 (11 up)
+  and 361 for TP53 (40 up), 444 distinct. The 34 proteins significant in both comparisons all
+  change in the same direction. Of these lists, only 8 (FLT3) and 9 (TP53) proteins have a
+  CITE-seq antibody, and 24 and 28 have SPAT >= 8 (Figures 1-2).
+- **WEHI's surface label and SPAT are not completely off, but they do not mean the same
+  thing.** WEHI's "Yes" proteins are enriched for SPAT >= 8 (17.7%, against 2.7% of "No"
+  and 9.7% of unlisted genes; odds ratio 7.8), yet agreement is poor (48.6%, kappa 0.12).
+  The disagreement runs one way: 195 proteins WEHI-only, 4 SPAT-only (Tables 7-9).
+- **WEHI's "Yes" looks far closer to detection in Bordeleau's surface mass spec** (92.0%
+  of "Yes" against 20.7% of "No"), and it includes haemoglobins and nuclear proteins such
+  as HBB, RBM25 and SMCHD1 (Table 10). This is an inference: the file does not say how the
+  label was made, so we should ask WEHI. Until then I would not read "Yes" as evidence of
+  surface location, or use the WEHI surface slider for ranking.
+- **DE agrees well in only one of three comparisons.** FLT3 vs FLT3 HSC: 77.5% same
+  direction, rho 0.47, and all 24 RNA-significant proteins agree. FLT3 vs FLT3 GMP (45.5%,
+  rho 0.11) and TP53 vs TP53 HSC (55.9%, rho 0.15) are close to chance (Table 2).
+- **CITE-seq neither supports nor refutes WEHI.** 13 proteins have an antibody; 15 of the 25
+  protein-contrast rows agree in direction and none is significant in CITE-seq (Table 4).
+  At each protein's best-matching contrast, rho is 0.69 for FLT3 (n = 8, p = 0.058) and 0.70
+  for TP53 (n = 9, p = 0.036), but only 10 of the 17 points agree in direction (Figure 5).
+  These rhos come from few proteins, and the best-match choice favours them.
+- **CITE-seq and RNA agree moderately across the whole antibody panel.** rho is 0.47 to 0.58 in
+  the four contrasts, 66% to 79% of antibodies agree in direction, and 29 of the 32
+  antibody-contrast rows significant in CITE-seq agree with RNA (Figure 6). This shows the
+  CITE-seq signal is sound in the same annotated cells, so the WEHI gap is not simply a CITE-seq failure.
+- **Protein presence or absence cannot be compared yet**, because WEHI's folder has no
+  intensities. In RNA, most of WEHI's up proteins that we tested are present (9 of 11 FLT3
+  in FLT3 HSC, 14 of 18 TP53 in TP53 HSC; Table 5). We need WEHI's full table with intensities.
+- **Short list:** 9 proteins are up in WEHI and called surface by both WEHI and SPAT. STAB1
+  (rank 19) and GGT5 (rank 46) also rank highly in the explorer (Table 11).
+
+# 1. What can be compared
+
+```{r load}
+# Read the three tables. RNA and CITE-seq are kept apart: their effects are on
+# different scales (log2FC vs difference in DSB).
+wehi <- read.csv(params$wehi_de, stringsAsFactors = FALSE) %>% mutate(Transmembrane = na_if(Transmembrane, ""))
+ours <- read_csv(params$our_de, show_col_types = FALSE)
+rna  <- ours %>% filter(data_type == "RNA")
+cite <- ours %>% filter(data_type != "RNA")
+genes <- readRDS(params$genes)
+stopifnot(all(wehi$FDR <= 0.05), !anyDuplicated(wehi[c("comparison", "gene")]))
+
+# WEHI comparison -> our contrasts of the same genotype. Populations differ:
+# WEHI uses total samples, we use annotated HSC or GMP cells from single-cell data.
+PAIRS <- tribble(~comparison, ~our_comparison, ~our_group,
+  "FLT3 vs normal", "FLT3 HSC vs normal HSC", "FLT3_HSC",
+  "FLT3 vs normal", "FLT3 GMP vs normal GMP", "FLT3_GMP",
+  "TP53 vs normal", "TP53 HSC vs normal HSC", "TP53_HSC")
+
+# One row per WEHI protein and matching RNA contrast; NA = not tested in that contrast.
+m_rna <- wehi %>% select(comparison, gene, wehi_log2FC = effect, wehi_FDR = FDR, direction, cellSurface) %>%
+  inner_join(PAIRS, by = "comparison", relationship = "many-to-many") %>%
+  left_join(rna %>% transmute(our_comparison = comparison, gene, rna_log2FC = effect, rna_t = t, rna_FDR = FDR, rna_sig = significant),
+            by = c("our_comparison", "gene")) %>%
+  mutate(pair = paste0(comparison, " / ", our_comparison))
+RNA_RULE <- unique(rna$significance_rule); CITE_RULE <- unique(cite$significance_rule)
+stopifnot(length(RNA_RULE) == 1)
+
+tab1 <- tibble(
+  dataset = c("WEHI proteomics", "Our RNA", "Our CITE-seq", "Bordeleau SPAT"),
+  measures = c("protein, total samples", "RNA pseudobulk, HSC or GMP cells", "175-antibody surface panel, HSC or GMP cells", "predicted surface localisation, 0-10"),
+  features = c(n_distinct(wehi$gene), n_distinct(rna$gene), n_distinct(cite$feature), sum(!is.na(genes$SPAT))),
+  all_tested_available = c("no: significant proteins only", "yes", "yes", "recorded only if >= 8 or detected by Bordeleau's MS"),
+  abundance_available = c("no", "yes (% cells)", "yes (DSB)", "not applicable"))
+kable(tab1, caption = tabcap("Only WEHI's significant proteins can be compared, and there are no WEHI intensities. One row per dataset; features = distinct genes or antibodies. Sources: ", basename(params$wehi_de), "; ", basename(params$our_de), "; ", basename(params$genes), "."))
+```
+
+WEHI's folder holds no intensity table, so true protein presence or absence cannot be
+tested. A protein in the list was measured, but an unlisted protein may be unchanged or
+undetected. Section 5 therefore asks only whether listed proteins are present in our RNA.
+
+# 2. What WEHI's list contains
+
+```{r wehi_counts_data}
+# Per WEHI protein: tested in a matching RNA contrast, has a CITE-seq antibody,
+# has SPAT >= 8, and its direction in the other WEHI comparison (NA = not listed there).
+spat8 <- genes$gene[!is.na(genes$SPAT) & genes$SPAT >= 8]
+other <- wehi %>% transmute(comparison = ifelse(comparison == "FLT3 vs normal", "TP53 vs normal", "FLT3 vs normal"), gene, other_direction = direction)
+wc <- wehi %>% left_join(PAIRS %>% group_by(comparison) %>% summarise(contrasts = list(our_comparison)), by = "comparison") %>%
+  mutate(rna_tested = map2_lgl(gene, contrasts, ~ .x %in% rna$gene[rna$comparison %in% .y]),
+         has_antibody = gene %in% cite$gene, spat_8 = gene %in% spat8, tm = !is.na(Transmembrane)) %>%
+  left_join(other, by = c("comparison", "gene"))
+
+# Counts quoted in the conclusions; the render stops if the file changes.
+stopifnot(identical(as.integer(table(wehi$comparison)), c(117L, 361L)), n_distinct(wehi$gene) == 444,
+          sum(!is.na(wc$other_direction)) == 68, all(wc$other_direction == wc$direction, na.rm = TRUE),
+          identical(as.integer(tapply(wc$has_antibody, wc$comparison, sum)), c(8L, 9L)),
+          identical(as.integer(tapply(wc$spat_8, wc$comparison, sum)), c(24L, 28L)))
+```
+
+```{r wehi_dir, fig.width = 9, fig.height = 2.8, fig.cap = figcap("WEHI's significant proteins per comparison, by direction and WEHI's surface label. One bar segment per direction and label; down in AML drawn to the left. Bar ends: total proteins (of which WEHI surface: Yes); segments under 15 are not labelled inside. WEHI: limma, FDR <= 0.05, 7 FLT3 or 1 TP53 AML vs 3 normal donors, total samples; the file lists significant proteins only. Surface label as given in WEHI's table (method not stated; see Section 6). Source: ", basename(params$wehi_de), ".")}
+# Diverging bars: down counts negative, up positive, split by WEHI's surface label.
+d <- wehi %>% count(comparison, direction, surface = paste("surface:", cellSurface)) %>%
+  mutate(x = ifelse(direction == "down in AML", -n, n))
+# Totals at each bar end, so small segments need no label inside.
+tot <- d %>% group_by(comparison, direction) %>% summarise(label = sprintf("%d (%d Yes)", sum(n), sum(n[surface == "surface: Yes"])), x = sum(x), .groups = "drop")
+ggplot(d, aes(x, comparison, fill = surface)) +
+  geom_col(width = 0.65, colour = "white", linewidth = 0.5) +
+  geom_text(aes(label = ifelse(n >= 15, n, "")), position = position_stack(vjust = 0.5), colour = "white", fontface = "bold", size = 3.3) +
+  geom_text(data = tot, aes(x = x, y = comparison, label = label, hjust = ifelse(x < 0, 1.1, -0.1)), inherit.aes = FALSE, size = 3.3, colour = "grey20") +
+  geom_vline(xintercept = 0, colour = "grey30") +
+  annotate("text", x = c(-Inf, Inf), y = 2.55, label = c("down in AML", "up in AML"), hjust = c(-0.1, 1.1), colour = "grey30", size = 3.5) +
+  scale_fill_manual(values = c(`surface: Yes` = "#3F3D8F", `surface: No` = "#9C98CC"), name = "WEHI label") +
+  scale_x_continuous(labels = abs, expand = expansion(mult = 0.15)) + scale_y_discrete(limits = rev, expand = expansion(add = c(0.6, 0.9))) +
+  labs(x = "significant proteins", y = NULL)
+```
+
+```{r wehi_comparable, fig.width = 9, fig.height = 3.8, fig.cap = figcap("How many of WEHI's significant proteins each part of this report can use. One bar per property and WEHI comparison; each protein counted once per comparison. Transmembrane: domain recorded in WEHI's table. Tested in our RNA: in any matching pseudobulk contrast (FLT3: HSC or GMP; TP53: HSC). CITE-seq antibody: on the 175-antibody panel. SPAT >= 8: Bordeleau score, the explorer's surface rule. Shared: also significant in the other WEHI comparison, all in the same direction. Sources: ", basename(params$wehi_de), "; ", basename(params$our_de), "; ", basename(params$genes), ".")}
+# One count per property; bars ordered as in the legend, numbers at the bar ends.
+props <- c(`significant in WEHI` = "all", `transmembrane (WEHI)` = "tm", `tested in our RNA` = "rna_tested",
+           `CITE-seq antibody` = "has_antibody", `SPAT >= 8` = "spat_8", `also significant in the other comparison` = "shared")
+cc <- wc %>% mutate(all = TRUE, shared = !is.na(other_direction)) %>% group_by(comparison) %>%
+  summarise(across(all_of(unname(props)), sum), .groups = "drop") %>%
+  pivot_longer(-comparison, names_to = "key", values_to = "n") %>%
+  mutate(property = factor(names(props)[match(key, props)], rev(names(props))))
+ggplot(cc, aes(n, property)) +
+  geom_col(width = 0.65, fill = "#3F3D8F") +
+  geom_text(aes(label = n), hjust = -0.2, size = 3.3, colour = "grey20") +
+  facet_wrap(~ comparison) + scale_x_continuous(expand = expansion(mult = c(0, 0.15))) +
+  labs(x = "proteins", y = NULL)
+```
+
+# 3. WEHI's DE against our RNA
+
+```{r rna_tab}
+# Agreement per pair, on the proteins tested in both. Spearman is reported with
+# its n because the WEHI side holds significant proteins only.
+agree <- m_rna %>% group_by(pair) %>% summarise(
+  WEHI_proteins = n(), tested_in_RNA = sum(!is.na(rna_log2FC)),
+  same_direction_pct = round(100 * mean(sign(wehi_log2FC[!is.na(rna_log2FC)]) == sign(rna_log2FC[!is.na(rna_log2FC)])), 1),
+  spearman_rho = round(cor(wehi_log2FC, rna_log2FC, method = "spearman", use = "complete.obs"), 2),
+  spearman_p = format(signif(cor.test(wehi_log2FC, rna_log2FC, method = "spearman", exact = FALSE)$p.value, 2), scientific = 3),
+  RNA_significant = sum(rna_sig %in% TRUE),
+  RNA_significant_same_direction = sum(rna_sig %in% TRUE & sign(wehi_log2FC) == sign(rna_log2FC)), .groups = "drop")
+kable(agree, caption = tabcap("Direction agreement between WEHI's significant proteins and our RNA. One row per WEHI comparison and RNA contrast. Same direction = same sign of log2FC among proteins tested in both. RNA significant: ", RNA_RULE, ". WEHI: limma, FDR <= 0.05, 7 FLT3 or 1 TP53 vs 3 normal donors, total samples. RNA: pseudobulk limma-voom, 3 TP53 HSC, 4 FLT3 HSC or 2 FLT3 GMP vs 4 normal donors."))
+```
+
+```{r rna_scatter, fig.width = 10, fig.height = 4.6, fig.cap = figcap("WEHI protein change against RNA change. One point per WEHI significant protein tested in the RNA contrast; x = WEHI log2FC, y = RNA log2FC, both AML / normal. Dashed lines mark zero: the top-right and bottom-left quadrants agree. Colour = WEHI direction; filled = also significant in RNA (", RNA_RULE, "). Labels: RNA-significant proteins with the largest |RNA log2FC|. Cohorts as in Table 2.")}
+# Points that agree fall in the top-right and bottom-left quadrants.
+d <- m_rna %>% filter(!is.na(rna_log2FC))
+lab <- d %>% filter(rna_sig) %>% group_by(pair) %>% slice_max(abs(rna_log2FC), n = 6) %>% ungroup()
+ggplot(d, aes(wehi_log2FC, rna_log2FC, colour = direction)) +
+  geom_hline(yintercept = 0, linetype = 2, colour = "grey60") + geom_vline(xintercept = 0, linetype = 2, colour = "grey60") +
+  geom_point(aes(shape = rna_sig), size = 2) +
+  geom_text_repel(data = lab, aes(label = gene), size = 3, colour = "grey20", max.overlaps = Inf, min.segment.length = 0) +
+  scale_colour_manual(values = COL_DIR, name = "WEHI") + scale_shape_manual(values = c(`TRUE` = 16, `FALSE` = 1), name = "significant in RNA") +
+  facet_wrap(~ pair, scales = "free_y", labeller = label_wrap_gen(30)) + labs(x = "WEHI log2FC (AML / normal)", y = "RNA log2FC (AML / normal)")
+```
+
+```{r rna_bg, fig.width = 10, fig.height = 4.2, fig.cap = figcap("RNA t statistics of WEHI's up and down proteins against all other tested genes. One box per group; middle line = median, box = interquartile range, whiskers = 1.5 x IQR, outliers hidden. If the platforms agree, up should sit above the grey box and down below it. n per box and Wilcoxon p in Table 3. Cohorts as in Table 2.")}
+# Background: every gene tested in the same RNA contrast and absent from WEHI's
+# list for that comparison.
+bg <- PAIRS %>% mutate(pair = paste0(comparison, " / ", our_comparison)) %>% pmap_dfr(function(comparison, our_comparison, our_group, pair) {
+  listed <- wehi %>% filter(comparison == !!comparison) %>% select(gene, direction)
+  rna %>% filter(comparison == our_comparison) %>% transmute(gene, t, pair = pair) %>% left_join(listed, by = "gene") %>%
+    mutate(group = coalesce(direction, "not in WEHI's list")) })
+bg$group <- factor(bg$group, levels = names(COL_DIR))
+ggplot(bg, aes(group, t, fill = group)) + geom_hline(yintercept = 0, linetype = 2, colour = "grey60") + geom_boxplot(outlier.shape = NA, width = 0.6, colour = "grey25") +
+  scale_fill_manual(values = COL_DIR, guide = "none") + coord_cartesian(ylim = quantile(bg$t, c(0.005, 0.995), na.rm = TRUE)) +
+  facet_wrap(~ pair, labeller = label_wrap_gen(30)) + labs(x = NULL, y = "RNA moderated t (AML vs normal)")
+```
+
+```{r rna_bg_tab}
+# Median t per group, with a Wilcoxon test of each WEHI direction against the rest.
+bg_tab <- bg %>% group_by(pair) %>% group_modify(~ {
+  rest <- .x$t[.x$group == "not in WEHI's list"]
+  map_dfr(c("up in AML", "down in AML"), function(g) { v <- .x$t[.x$group == g]
+    tibble(WEHI_group = g, n = length(v), median_t = round(median(v), 2), median_t_others = round(median(rest), 2),
+           wilcoxon_p = format(signif(wilcox.test(v, rest)$p.value, 2), scientific = 3))}) }) %>% ungroup()
+kable(bg_tab, caption = tabcap("WEHI's proteins against all other tested genes in RNA. One row per pair and WEHI direction. n = WEHI proteins tested in the contrast; others = every other tested gene. Two-sided Wilcoxon rank-sum test, not corrected for the six tests. Cohorts as in Table 2."))
+```
+
+# 4. WEHI's DE against our CITE-seq
+
+CITE-seq is the closest comparison: it also measures protein, though only on the cell
+surface and in HSC or GMP cells.
+
+```{r cite_tab}
+# WEHI proteins that have a CITE-seq antibody, in the matching contrasts. Sorted
+# so the proteins significant in CITE-seq come first.
+m_cite <- wehi %>% select(comparison, gene, WEHI_log2FC = effect, WEHI_FDR = FDR, WEHI_surface = cellSurface) %>%
+  inner_join(PAIRS %>% select(-our_group), by = "comparison", relationship = "many-to-many") %>%
+  inner_join(cite %>% transmute(our_comparison = comparison, gene, antibody = feature, CITE_diff = effect, CITE_t = t, CITE_p = p_value, CITE_significant = significant),
+             by = c("our_comparison", "gene"), relationship = "many-to-many") %>%
+  mutate(same_direction = sign(WEHI_log2FC) == sign(CITE_diff))
+cite_sum <- m_cite %>% summarise(rows = n(), proteins = n_distinct(gene), same = sum(same_direction), sig = sum(CITE_significant), sig_same = sum(CITE_significant & same_direction))
+kable(m_cite %>% arrange(desc(CITE_significant), CITE_p) %>% transmute(gene, antibody, comparison, our_comparison, WEHI_log2FC = round(WEHI_log2FC, 2), WEHI_FDR = signif(WEHI_FDR, 2), CITE_diff = round(CITE_diff, 2), CITE_p = signif(CITE_p, 2), CITE_significant, same_direction, WEHI_surface),
+      caption = tabcap("WEHI's significant proteins with a CITE-seq antibody. One row per protein, antibody and contrast. CITE diff = difference in donor median joint DSB, limma on donor medians; CITE significant: ", CITE_RULE, ", so these are weaker calls than FDR. Cohorts as in Table 2; contrasts with too few donors are absent."))
+```
+
+```{r cite_helpers}
+# Panel titles carrying n and Spearman rho, so each panel states its own correlation.
+rho_label <- function(df, x, y, title) df %>% group_by({{ title }}) %>% mutate(panel = sprintf("%s\nn = %d, rho = %.2f, p = %s", {{ title }}, n(),
+  cor({{ x }}, {{ y }}, method = "spearman"), format(signif(cor.test({{ x }}, {{ y }}, method = "spearman", exact = FALSE)$p.value, 2), scientific = 3))) %>% ungroup()
+```
+
+```{r cite_wehi, fig.width = 9, fig.height = 4.6, fig.cap = figcap("WEHI protein change against CITE-seq surface protein change, best-matching contrast. One point per WEHI significant protein with an antibody, within each WEHI comparison; x = WEHI log2FC, y = difference in donor median joint DSB (AML - normal). A protein with several possible contrasts (FLT3 HSC or FLT3 GMP) uses the one with the largest |CITE-seq t|, which favours stronger signals, so treat rho as generous. Dashed lines mark zero: the top-right and bottom-left quadrants agree. Colour = WEHI direction. Spearman rho in each panel title. WEHI's list holds significant proteins only. Cohorts as in Tables 2 and 4.")}
+# Best match: for each WEHI protein, the same-genotype contrast with the largest
+# |CITE t|. FLT3 has two candidates, TP53 only one.
+best <- m_cite %>% group_by(comparison, gene) %>% slice_max(abs(CITE_t), n = 1, with_ties = FALSE) %>% ungroup() %>%
+  mutate(direction = ifelse(WEHI_log2FC > 0, "up in AML", "down in AML")) %>% rho_label(WEHI_log2FC, CITE_diff, comparison)
+ggplot(best, aes(WEHI_log2FC, CITE_diff, colour = direction)) +
+  geom_hline(yintercept = 0, linetype = 2, colour = "grey60") + geom_vline(xintercept = 0, linetype = 2, colour = "grey60") +
+  geom_point(size = 2.5) + geom_text_repel(aes(label = antibody), size = 3, colour = "grey20", max.overlaps = Inf, min.segment.length = 0) +
+  scale_colour_manual(values = COL_DIR, name = "WEHI") + facet_wrap(~ panel) +
+  labs(x = "WEHI log2FC (AML / normal)", y = "CITE-seq difference in joint DSB (AML - normal)")
+```
+
+```{r cite_rna, fig.width = 10, fig.height = 8, fig.cap = figcap("CITE-seq surface protein change against RNA change, for every antibody on the panel. One point per antibody with a tested RNA gene, per contrast; x = RNA log2FC, y = difference in donor median joint DSB, both AML vs normal in the same HSC or GMP cells, so this is the fairest platform comparison here. Orange = significant in CITE-seq (", CITE_RULE, "). Labels: the antibodies significant in CITE-seq. Spearman rho in each panel title. RNA: pseudobulk limma-voom; CITE-seq: limma on donor medians. Donors per contrast as used in each analysis. Source: ", basename(params$our_de), ".")}
+# All antibodies, not just WEHI's: each is paired with its own gene in the same contrast.
+c_r <- cite %>% transmute(comparison, gene, antibody = feature, CITE_diff = effect, CITE_t = t, CITE_sig = significant) %>%
+  inner_join(rna %>% transmute(comparison, gene, RNA_log2FC = effect), by = c("comparison", "gene")) %>% rho_label(RNA_log2FC, CITE_diff, comparison)
+ggplot(c_r, aes(RNA_log2FC, CITE_diff)) +
+  geom_hline(yintercept = 0, linetype = 2, colour = "grey60") + geom_vline(xintercept = 0, linetype = 2, colour = "grey60") +
+  geom_point(aes(colour = CITE_sig), size = 2) +
+  geom_text_repel(data = c_r %>% filter(CITE_sig), aes(label = antibody), size = 3, colour = "grey20", max.overlaps = Inf, min.segment.length = 0) +
+  scale_colour_manual(values = c(`TRUE` = "#D95F02", `FALSE` = "#9E9E9E"), name = "significant in CITE-seq") + facet_wrap(~ panel, scales = "free") +
+  labs(x = "RNA log2FC (AML / normal)", y = "CITE-seq difference in joint DSB (AML - normal)")
+# The conclusions quote these counts, so stop the render if the data no longer gives them.
+stopifnot(nrow(best) == 17, sum(sign(best$WEHI_log2FC) == sign(best$CITE_diff)) == 10,
+          sum(c_r$CITE_sig) == 32, sum(c_r$CITE_sig & sign(c_r$RNA_log2FC) == sign(c_r$CITE_diff)) == 29)
+```
+
+# 5. Are WEHI's proteins present in our RNA?
+
+```{r presence}
+# % of a group's cells with >= 1 count, from the app's gene table (all groups at
+# k = 1). The matching groups mirror PAIRS, plus the normal references.
+pres_cols <- c(`FLT3 HSC` = "pct_FLT3_HSC", `FLT3 GMP` = "pct_FLT3_GMP", `TP53 HSC` = "pct_TP53_HSC", `normal HSC` = "pct_normal_HSC", `normal GMP` = "pct_normal_GMP")
+pres <- wehi %>% select(comparison, gene, direction) %>% left_join(genes %>% select(gene, all_of(unname(pres_cols))), by = "gene")
+stopifnot(all(unname(pres_cols) %in% names(genes)))
+pres_tab <- pres %>% group_by(comparison, direction) %>% summarise(proteins = n(), in_scored_genes = sum(!is.na(pct_normal_HSC)),
+  across(all_of(unname(pres_cols)), ~ sum(.x >= params$rna_present_pct, na.rm = TRUE), .names = "{.col}_present"), .groups = "drop") %>% rename_with(~ str_remove(str_replace(.x, "pct_", ""), "_present$"), ends_with("_present"))
+kable(pres_tab, caption = tabcap("WEHI's proteins present in our RNA. Cells: proteins with >= ", params$rna_present_pct, "% of the group's cells at >= 1 count (descriptive cut-off, set in the parameters). % cells as defined in the candidate explorer. In scored genes = tested in the pseudobulk RNA DE; the rest cannot be assessed here. Source: ", basename(params$genes), "."))
+
+# Listed proteins missing from the scored genes, per WEHI direction.
+miss <- wehi %>% filter(!gene %in% genes$gene) %>% group_by(gene) %>% summarise(comparisons = paste(unique(comparison), collapse = "; "), direction = paste(unique(direction), collapse = "; "), WEHI_surface = first(cellSurface), .groups = "drop")
+kable(miss %>% group_by(direction) %>% summarise(proteins = n(), examples = paste(head(sort(gene), 25), collapse = ", ")),
+      caption = tabcap("WEHI's proteins with no result in our scored genes. Proteins not tested in the pseudobulk RNA DE, so absent from the explorer. Examples: first 25 alphabetically. Source: ", basename(params$wehi_de), "."))
+```
+
+# 6. WEHI's surface label against SPAT
+
+```{r spat_fig, fig.width = 9, fig.height = 3.6, fig.cap = figcap("SPAT scores of WEHI's surface and non-surface proteins against all other scored genes. One bar per group, each adding to 100%. SPAT >= 8 is the explorer's surface rule. No SPAT recorded = below 8 and not detected by Bordeleau's mass spec, so it is not the same as 0. WEHI groups: its significant proteins among the scored genes, each counted once. Sources: ", basename(params$wehi_de), "; Bordeleau 2024 Table S4.")}
+# Each scored gene gets one WEHI label, or "not in WEHI's list".
+ann <- wehi %>% distinct(gene, WEHI_surface = cellSurface, WEHI_TM = !is.na(Transmembrane))
+stopifnot(!anyDuplicated(ann$gene))
+s <- genes %>% select(gene, SPAT, CSPA_category, bordeleau_ms_detected) %>% left_join(ann, by = "gene") %>%
+  mutate(group = factor(case_when(WEHI_surface == "Yes" ~ "WEHI surface: Yes", WEHI_surface == "No" ~ "WEHI surface: No", TRUE ~ "not in WEHI's list"), levels = c("WEHI surface: Yes", "WEHI surface: No", "not in WEHI's list")),
+         spat_bin = factor(case_when(is.na(SPAT) ~ "no SPAT recorded", SPAT <= 3 ~ "0-3", SPAT <= 7 ~ "4-7", TRUE ~ "8-10"), levels = c("8-10", "4-7", "0-3", "no SPAT recorded")),
+         SPAT_8 = !is.na(SPAT) & SPAT >= 8)
+# One sequential hue from high to low SPAT, then grey for no score.
+ggplot(s %>% count(group, spat_bin) %>% group_by(group) %>% mutate(pct = 100 * n / sum(n)), aes(pct, group, fill = spat_bin)) +
+  geom_col(colour = "white", linewidth = 0.5) + scale_fill_manual(values = c(`8-10` = "#D95F02", `4-7` = "#F3A26B", `0-3` = "#FBD9C2", `no SPAT recorded` = "#D0D0D0"), name = "SPAT") +
+  scale_y_discrete(limits = rev) + labs(x = "% of proteins", y = NULL)
+```
+
+```{r spat_tab}
+# Agreement with SPAT >= 8, plus independent evidence: CSPA, a transmembrane
+# domain in WEHI's own table, and detection in Bordeleau's surface mass spec.
+sp_tab <- s %>% group_by(group) %>% summarise(genes = n(), SPAT_8_or_more = sum(SPAT_8), SPAT_8_pct = round(100 * mean(SPAT_8), 1),
+  CSPA_high_conf_pct = round(100 * mean(CSPA_category %in% "high_confidence"), 1), Bordeleau_MS_pct = round(100 * mean(bordeleau_ms_detected %in% TRUE), 1),
+  WEHI_TM_pct = ifelse(first(group) == "not in WEHI's list", NA, round(100 * mean(WEHI_TM %in% TRUE), 1)), .groups = "drop")
+kable(sp_tab, caption = tabcap("WEHI's surface label against SPAT and independent surface evidence. One row per group; each protein once. CSPA high confidence: Cell Surface Protein Atlas. Bordeleau MS: detected by their surface mass spectrometry on AML. WEHI TM: transmembrane domain recorded in WEHI's table. Scored genes only. Sources: ", basename(params$wehi_de), "; ", basename(params$genes), "."))
+
+# The 2 x 2 test, on WEHI's listed proteins only.
+listed <- s %>% filter(group != "not in WEHI's list") %>% mutate(WEHI_yes = WEHI_surface == "Yes")
+ft <- fisher.test(table(listed$WEHI_yes, listed$SPAT_8))
+po <- mean(listed$WEHI_yes == listed$SPAT_8); pe <- mean(listed$WEHI_yes) * mean(listed$SPAT_8) + mean(!listed$WEHI_yes) * mean(!listed$SPAT_8)
+kappa <- (po - pe) / (1 - pe)
+kable(tibble(measure = c("proteins", "both label surface", "WEHI only", "SPAT only", "neither", "overall agreement %", "Cohen's kappa", "odds ratio", "Fisher p"),
+             value = as.character(c(nrow(listed), sum(listed$WEHI_yes & listed$SPAT_8), sum(listed$WEHI_yes & !listed$SPAT_8), sum(!listed$WEHI_yes & listed$SPAT_8), sum(!listed$WEHI_yes & !listed$SPAT_8),
+                       round(100 * po, 1), round(kappa, 2), round(ft$estimate, 1), signif(ft$p.value, 2)))),
+      caption = tabcap("Agreement between WEHI's surface label and SPAT >= 8. WEHI's significant proteins among the scored genes. Kappa corrects agreement for chance; two-sided Fisher's exact test. Sources as in Table 7."))
+```
+
+```{r disagree}
+# The two kinds of disagreement, with the evidence for each. For WEHI-only, the
+# largest changes come first because they would matter most in a score.
+ev <- wehi %>% group_by(gene) %>% summarise(WEHI = paste(sprintf("%s %s (%.2f)", str_remove(comparison, " vs normal"), str_remove(direction, " in AML"), effect), collapse = "; "), max_abs = max(abs(effect)), .groups = "drop")
+tbl <- s %>% left_join(ev, by = "gene") %>% left_join(genes %>% select(gene, rank), by = "gene")
+kable(tbl %>% filter(group == "WEHI surface: No", SPAT_8) %>% transmute(gene, SPAT, CSPA_category, bordeleau_ms_detected, WEHI, explorer_rank = rank),
+      caption = tabcap("Proteins SPAT calls surface and WEHI does not. All of them; WEHI column = comparison, direction and log2FC. Sources as in Table 7."))
+kable(tbl %>% filter(group == "WEHI surface: Yes", !SPAT_8) %>% arrange(desc(max_abs)) %>% slice_head(n = 25) %>% transmute(gene, SPAT, CSPA_category, bordeleau_ms_detected, WEHI_TM, WEHI, explorer_rank = rank),
+      caption = tabcap("Proteins WEHI calls surface and SPAT does not: the 25 with the largest |log2FC| of ", sum(tbl$group == "WEHI surface: Yes" & !tbl$SPAT_8), ". SPAT NA = none recorded. Sources as in Table 7."))
+```
+
+# 7. Proteins all sources agree on
+
+```{r agree_all}
+# Up in WEHI, labelled surface by both WEHI and SPAT. RNA is shown, not required.
+up <- wehi %>% filter(direction == "up in AML") %>% transmute(gene, comparison, WEHI_log2FC = round(effect, 2), WEHI_FDR = signif(FDR, 2))
+kable(up %>% inner_join(s %>% filter(WEHI_surface == "Yes", SPAT_8) %>% select(gene, SPAT, CSPA_category), by = "gene") %>%
+        left_join(genes %>% transmute(gene, max_RNA_t = round(max_t, 1), best_contrast, explorer_rank = rank), by = "gene") %>% arrange(explorer_rank),
+      caption = tabcap("Proteins up in WEHI's AML samples and called surface by both WEHI and SPAT >= 8. One row per protein and comparison; max RNA t = best of our four contrasts. Explorer rank at default weights (script 61). Sources as in Table 7."))
+```
+
+# Limitations
+
+- WEHI's table holds significant proteins only. Every comparison here is conditioned on
+  that, so agreement cannot be estimated across all measured proteins.
+- There are no WEHI intensities, so protein presence or absence is untested.
+- WEHI uses total samples and we use HSC or GMP cells, so differences may reflect cell
+  composition, not regulation in the same cells.
+- TP53 vs normal rests on one patient, whose sample is on-treatment peripheral blood,
+  against bone marrow normals.
+- The WEHI file does not say how its cell surface label was assigned.
+- `APOP619`, one of WEHI's three normals, is unresolved (see `61.2.1.donor_matches_proteomics_vs_RNA.html`).

@@ -1,0 +1,199 @@
+---
+title: "Lineage groups for reports 62.M, 62.T and 62.B"
+subtitle: "Which BoneMarrowMap cell types go into the myeloid/DC, T/NK and B reports; LK1-LK6, 19 donors (5 normals, 14 AML)"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  dsb_cache: "../results/DSB_normalisation/cache"
+  onco_dir: "../results/oncoprint"
+  out_dir: "../results/lineage_groups"
+  # The project's four never-used samples (script 50): B-ALL donor, AWEI486
+  # (removed from the cohort), cell line, CD34-depleted normal.
+  exclude_donors: !r c("HBDN498-TP53", "AWEI486", "MOLM13", "normal-CD34-01")
+  expected_normals: !r c("normal-01", "normal-02", "HBDN557", "HBDN619", "HBDN601")
+---
+
+```{r setup, include=FALSE}
+# Tables only; nothing is plotted.
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE)
+suppressPackageStartupMessages({
+  library(dplyr); library(tidyr); library(tibble); library(readxl); library(knitr)
+})
+
+# Output folder for the CSV copies of the tables (for slides).
+TAB_DIR <- file.path(params$out_dir, "tables")
+dir.create(TAB_DIR, recursive = TRUE, showWarnings = FALSE)
+
+# Numbered legends (same scheme as report 53): each entry is the one-line
+# finding, then the method. tabcap() numbers them in document order and
+# stops if the order drifts from TAB_ORDER.
+TAB_ORDER <- c("groups", "excluded")
+EXCL <- "HBDN498-TP53 (B-ALL), AWEI486 (removed from cohort), MOLM13 (cell line) and normal-CD34-01 (CD34-depleted) excluded"
+LEG <- list(
+  groups = c("The three reports cover T/NK cells, the B lineage from pro-B to plasma cells, and DCs plus non-classical monocytes.",
+    paste0("One row per BoneMarrowMap fine cell type (predicted_CellType) assigned to a report, with its broad label",
+           " (predicted_CellType_Broad). T/NK = broad Naive T, CD4 Memory T, CD8 Memory T and NK; B = broad Pro-B, Pre-B, B and",
+           " Plasma Cell; myeloid/DC = broad cDC and pDC plus fine CD16 Mono. Role: 'core' = mature population;",
+           " 'precursor (flagged)' = DC precursors, kept but reported separately because AML blasts with a DC-like profile",
+           " fall in them; 'proxy' = CD16 Mono, used as the closest population to macrophages (BoneMarrowMap has no",
+           " macrophage label). Analysis group = the unit each 62 report compares AML with normal in (memory subsets,",
+           " cycling cells, pre-B sizes and cDC subtypes pooled). Cells = annotated cells in LK1-LK6 from the 19 retained donors (", EXCL, ");",
+           " donors = donors with >= 1 cell of the type. Source: per-run metadata caches of report 36.")),
+  excluded = c("Monocytes, pro-monocytes, progenitors and erythroid cells are left out of all three reports; there are no macrophage or mature neutrophil labels.",
+    paste0("Every other fine cell type in the cohort, with its broad label and the reason it is not in a 62 report.",
+           " CD14 Mono and pro-monocytes are left out because monocytic AML blasts are labelled as monocytes;",
+           " stem/progenitor and erythroid types are outside the scope (stem/progenitor is covered by report 50).",
+           " The only neutrophil label is GMP-Neut, a neutrophil-committed progenitor inside Late GMP. Same cells,",
+           " donors and source as ", "Table 1", "."))
+)
+.tab_n <- 0
+tabcap <- function(key) {
+  .tab_n <<- .tab_n + 1
+  if (!identical(TAB_ORDER[.tab_n], key)) stop("Table order drifted: expected '", TAB_ORDER[.tab_n], "', got '", key, "'")
+  sprintf("**Table %d.** %s %s", .tab_n, LEG[[key]][1], LEG[[key]][2])
+}
+```
+
+# Aim
+
+Fix which cell types go into each of the three lineage reports, which replace the
+HSC/progenitor groups of report 50:
+
+- **62.T:** T cells and NK cells.
+- **62.B:** B lineage from pro-B to plasma cells.
+- **62.M:** dendritic cells, plus CD16 (non-classical) monocytes as the closest available
+  population to macrophages. CD14 monocytes and pro-monocytes are left out because
+  monocytic AML blasts are annotated as monocytes.
+
+# Conclusions
+
+- BoneMarrowMap has no macrophage label and no mature neutrophil label in any run. The
+  only neutrophil label is GMP-Neut, a Late GMP progenitor.
+- The myeloid report therefore holds DCs and CD16 monocytes.
+
+# Cell types per report
+
+```{r cells}
+# Per-cell metadata of all six runs (report 36's caches, as script 50), the
+# donor category from the newest oncoprint table, and the cohort filters of
+# script 50.
+RUNS <- paste0("LK", 1:6)
+md <- bind_rows(lapply(RUNS, function(r) readRDS(file.path(params$dsb_cache, paste0("slim_", r, ".rds")))$md))
+onco_files <- sort(list.files(params$onco_dir, pattern = "^AML_cohort_oncoprint_table_.*\\.xlsx$", full.names = TRUE))
+onco <- as.data.frame(read_excel(tail(onco_files, 1), sheet = 1))
+donors <- onco %>% filter(!Donor_ID %in% params$exclude_donors) %>% transmute(donor = Donor_ID, category = Sample_category)
+md <- md %>% filter(sample_name %in% donors$donor, !is.na(predicted_CellType)) %>%
+  transmute(cell, donor = sample_name, broad = predicted_CellType_Broad, fine = predicted_CellType) %>%
+  left_join(donors, by = "donor")
+
+# Hard checks as in script 50: exactly the five normals, no cell line.
+stopifnot(setequal(unique(md$donor[md$category == "Normal"]), params$expected_normals),
+          !any(md$category == "Cell line"), all(md$category %in% c("Normal", "Cancer")))
+```
+
+```{r assign}
+# Report assignment: by broad label, except CD16 Mono (a fine label inside
+# broad Monocyte). The DC precursors are kept but flagged.
+T_BROAD <- c("Naive T", "CD4 Memory T", "CD8 Memory T", "NK")
+B_BROAD <- c("Pro-B", "Pre-B", "B", "Plasma Cell")
+M_BROAD <- c("cDC", "pDC")
+DC_PRECURSORS <- c("Pre-cDC", "Pre-pDC", "Pre-pDC Cycling")
+md <- md %>% mutate(
+  report = case_when(broad %in% T_BROAD ~ "62.T  T / NK",
+                     broad %in% B_BROAD ~ "62.B  B lineage",
+                     broad %in% M_BROAD | fine == "CD16 Mono" ~ "62.M  myeloid / DC"),
+  role = case_when(fine == "CD16 Mono" ~ "proxy (macrophage-like)",
+                   fine %in% DC_PRECURSORS ~ "precursor (flagged)",
+                   !is.na(report) ~ "core"))
+
+# Analysis groups: the units the 62 reports compare AML with normal in
+# (markers, pseudobulk DE, CITE-seq tests, isoforms). Fine types are pooled
+# where they are one population at different states (memory subsets, cycling
+# cells, pre-B sizes); listed in the order the reports show them. Every fine
+# type assigned to a report must be in this table, or the render stops.
+ANALYSIS_GROUPS <- tribble(
+  ~fine,                        ~analysis_group,
+  "CD4 Naive",                  "CD4 Naive",
+  "CD4 Central Memory",         "CD4 Memory",
+  "CD4 Effector Memory",        "CD4 Memory",
+  "CD4 Regulatory",             "Treg",
+  "CD8 Naive",                  "CD8 Naive",
+  "CD8 Central Memory",         "CD8 Memory",
+  "CD8 Effector Memory 1",      "CD8 Memory",
+  "CD8 Effector Memory 2",      "CD8 Memory",
+  "CD8 Tissue Resident Memory", "CD8 Memory",
+  "T Proliferating",            "T Proliferating",
+  "NK",                         "NK",
+  "NK Proliferating",           "NK",
+  "NK CD56high",                "NK CD56high",
+  "Pro-B VDJ",                  "Pro-B",
+  "Pro-B Cycling",              "Pro-B",
+  "Large Pre-B",                "Pre-B",
+  "Small Pre-B",                "Pre-B",
+  "Immature B",                 "Immature B",
+  "Mature B",                   "Mature B",
+  "Plasma Cell",                "Plasma Cell",
+  "cDC1",                       "cDC",
+  "cDC2",                       "cDC",
+  "ASDC",                       "cDC",
+  "Pre-cDC",                    "Pre-cDC",
+  "pDC",                        "pDC",
+  "Pre-pDC",                    "Pre-pDC",
+  "Pre-pDC Cycling",            "Pre-pDC",
+  "CD16 Mono",                  "CD16 Mono")
+md <- md %>% left_join(ANALYSIS_GROUPS, by = "fine")
+unmapped <- md %>% filter(!is.na(report), is.na(analysis_group)) %>% distinct(fine) %>% pull()
+if (length(unmapped)) stop("Fine cell types in a 62 report without an analysis group: ", paste(unmapped, collapse = ", "))
+
+# One row per fine cell type: cells and donors, AML vs normal.
+summarise_types <- function(d) d %>% group_by(across(any_of(c("report", "analysis_group", "role"))), broad, fine) %>%
+  summarise(cells = n(), AML_cells = sum(category == "Cancer"), normal_cells = sum(category == "Normal"),
+            AML_donors = n_distinct(donor[category == "Cancer"]), normal_donors = n_distinct(donor[category == "Normal"]),
+            .groups = "drop")
+grp_tab <- md %>% filter(!is.na(report)) %>% summarise_types() %>%
+  mutate(analysis_group = factor(analysis_group, levels = unique(ANALYSIS_GROUPS$analysis_group))) %>%
+  arrange(report, analysis_group, desc(cells)) %>% mutate(analysis_group = as.character(analysis_group))
+write.csv(grp_tab, file.path(TAB_DIR, "lineage_groups_62.csv"), row.names = FALSE)
+```
+
+```{r groups}
+# Report totals as the first row of each block, so the slide can show both.
+tot <- grp_tab %>% group_by(report) %>%
+  summarise(across(c(cells, AML_cells, normal_cells), sum), .groups = "drop") %>%
+  left_join(md %>% filter(!is.na(report)) %>% group_by(report) %>%
+              summarise(AML_donors = n_distinct(donor[category == "Cancer"]), normal_donors = n_distinct(donor[category == "Normal"]), .groups = "drop"),
+            by = "report") %>%
+  mutate(analysis_group = "", role = "", broad = "**all**", fine = "**total**")
+kable(bind_rows(grp_tab, tot) %>%
+        mutate(report = factor(report, levels = sort(unique(grp_tab$report))), is_tot = fine == "**total**") %>%
+        arrange(report, desc(is_tot)) %>% select(-is_tot) %>%
+        rename(`analysis group` = analysis_group, `broad label` = broad, `fine label` = fine, `AML cells` = AML_cells, `normal cells` = normal_cells,
+               `AML donors` = AML_donors, `normal donors` = normal_donors),
+      format.args = list(big.mark = ","), caption = tabcap("groups"))
+```
+
+# Cell types not in any 62 report
+
+```{r excluded}
+# Everything else, with the reason it is left out.
+exc <- md %>% filter(is.na(report)) %>% summarise_types() %>%
+  mutate(reason = case_when(fine == "CD14 Mono" | broad == "Pro-Monocyte" ~ "monocytic AML blasts annotated here",
+                            fine == "GMP-Neut" ~ "neutrophil progenitor (Late GMP), not mature neutrophils",
+                            broad %in% c("Early Erythroid", "Late Erythroid") ~ "erythroid, out of scope",
+                            broad == "Stromal" ~ "non-haematopoietic",
+                            TRUE ~ "stem / progenitor (report 50)")) %>%
+  arrange(reason, desc(cells))
+write.csv(exc, file.path(TAB_DIR, "lineage_groups_62_excluded.csv"), row.names = FALSE)
+kable(exc %>% select(reason, `broad label` = broad, `fine label` = fine, cells, `AML cells` = AML_cells, `normal cells` = normal_cells,
+                     `AML donors` = AML_donors, `normal donors` = normal_donors),
+      format.args = list(big.mark = ","), caption = tabcap("excluded"))
+```
+
+```{r session}
+sessionInfo()
+```

@@ -1,0 +1,677 @@
+---
+title: "AWEI501: one sample, three runs"
+subtitle: "CITE-seq agreement between the LK1, LK5 and LK8 copies of AWEI501's 3/11/2025 sample, under raw counts, CLR, per-run DSB and anchored DSB"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+    self_contained: true
+params:
+  results_nf: "../results_nf"
+  out_dir: "../results/AWEI501_replicate_CITE"
+  annot_dir: "../annotation"
+  # Anchor coefficients (offset a, gain b per run x protein) fitted in 36.1.
+  anchor_csv: "../results/DSB_normalisation_LK1-8/tables/anchor_coefficients_run_protein.csv"
+  # The three copies of the same sample. LK5 is the copy kept in the cohort;
+  # in LK1 the sample was called HBDN501-KMT2A.
+  copies: !r list(c(run = "LK1", donor = "HBDN501-KMT2A", run_folder = "260522_VH01624_461_222JLJVNX"),
+                  c(run = "LK5", donor = "AWEI501",       run_folder = "260825_VH01624_486_222LJKFNX"),
+                  c(run = "LK8", donor = "AWEI501",       run_folder = "261126_VH01624_526_222MGKGNX_LK8"))
+  # A cell type is compared only if it has at least this many cells in every copy.
+  min_cells: 50
+  # DSB value above which a cell counts as positive (both DSB versions).
+  dsb_positive: 3
+  # Neighbours per cell for the mixing metric.
+  knn_k: 30
+  # Cells per cell type per copy in the composition-matched subsample.
+  max_cells_per_type: 300
+  # Key markers and the cell type each is judged in.
+  key_markers: !r c("CD34" = "HSC MPP", "c-Kit" = "LMPP", "CD123" = "LMPP", "CD33" = "Pro-Monocyte",
+                    "CD14" = "Monocyte", "HLA-DR" = "Monocyte", "CD3" = "CD4 Memory T", "CD19" = "B",
+                    "CD45" = "NK", "biotin" = "Monocyte")
+  rebuild: FALSE
+---
+
+```{r setup, include=FALSE}
+# Report-wide options, libraries and output folders.
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 11, fig.height = 7, dev = "png", dpi = 150)
+
+suppressPackageStartupMessages({
+  library(Seurat); library(SeuratObject); library(Matrix); library(matrixStats)
+  library(dplyr); library(tidyr); library(tibble); library(stringr); library(purrr)
+  library(ggplot2); library(ggridges); library(ggrepel); library(patchwork); library(scales)
+  library(RANN); library(uwot)
+})
+
+set.seed(1234)
+theme_set(theme_bw(base_size = 12))
+
+# Output tree; nothing is written under scripts/.
+OUT_DIR   <- params$out_dir
+CACHE_DIR <- file.path(OUT_DIR, "cache")
+FIG_DIR   <- file.path(OUT_DIR, "figures")
+TAB_DIR   <- file.path(OUT_DIR, "tables")
+for (d in c(OUT_DIR, CACHE_DIR, FIG_DIR, TAB_DIR)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+# The project's cell-type palette, Stromal in grey; B drawn green as in 36.1.
+PALETTE_PATH <- file.path(params$annot_dir, "celltype_color_palette.rds")
+celltype_palette <- if (file.exists(PALETTE_PATH)) readRDS(PALETTE_PATH) else list()
+celltype_cols  <- c(celltype_palette$celltype_cols, "Stromal" = "grey25")
+celltype_cols["B"] <- "#33A02C"
+celltype_order <- unique(c(celltype_palette$celltype_order, "Stromal"))
+
+# The copies, in run order, and one clearly distinct colour each.
+COPIES <- bind_rows(lapply(params$copies, as.list))
+COPY_LEVELS <- COPIES$run
+copy_cols <- setNames(c("#D95F02", "#1F78B4", "#6A3D9A"), COPY_LEVELS)
+PAIRS <- list(c("LK1", "LK5"), c("LK8", "LK5"), c("LK1", "LK8"))
+PAIR_LEVELS <- vapply(PAIRS, paste, character(1), collapse = " vs ")
+
+# The four normalisations compared throughout, in this order.
+NORM_LEVELS <- c("Raw (log1p counts)", "CLR", "DSB (per run)", "DSB anchored")
+norm_cols <- setNames(c("grey55", "#E6AB02", "#7570B3", "#1B9E77"), NORM_LEVELS)
+```
+
+# Aim
+
+AWEI501's 3/11/2025 peripheral-blood sample was sequenced three times: in LK1
+(under the name HBDN501-KMT2A), in LK5 and in LK8. The cells come from the same
+tube of the same donor, so any difference between the copies is technical: the
+run (staining, antibody lot, sequencing depth, DSB background) plus sampling
+noise. This report uses the three copies to ask:
+
+- How similar are the three copies at the protein level, before any
+  normalisation, after CLR, after per-run DSB, and after the anchored DSB
+  rescale (method B in 36.1) that the downstream scripts use?
+- Where they differ, is it a shift (offset), a stretch (gain), or a change in
+  the shape of the distribution?
+- Which proteins can be trusted to compare across runs, and which cannot?
+
+Only the LK5 copy is in the cohort; the LK1 and LK8 copies appear only here.
+Joint DSB across all runs (the method chosen in October for LK1-6) has not
+been built for LK1-8, so it is not compared here.
+
+# Conclusions
+
+*To be written once the report has been reviewed.*
+
+# Data
+
+```{r build-cache}
+# Read each copy's cells from its run's final object once and cache only what
+# is needed: raw ADT counts, per-run DSB and a few metadata columns.
+CACHE_PATH <- file.path(CACHE_DIR, "AWEI501_copies.rds")
+KEEP_MD <- c("sample_name", "predicted_CellType_Broad", "predicted_CellType", "nCount_ADT_raw", "nCount_RNA")
+if (!file.exists(CACHE_PATH) || params$rebuild) {
+  copies <- lapply(seq_len(nrow(COPIES)), function(i) {
+    r <- COPIES$run[i]
+    path <- file.path(params$results_nf, COPIES$run_folder[i], "rds", "11_final", paste0(r, "-GEX"), "rds", paste0(r, "_final.rds"))
+    o <- readRDS(path)
+    md <- o@meta.data
+    cells <- rownames(md)[md$sample_name == COPIES$donor[i]]
+    stopifnot(length(cells) > 0)
+    dsb <- as.matrix(LayerData(o, assay = "CITE_DSB", layer = "data")[, cells, drop = FALSE])
+    adt <- LayerData(o, assay = "ADT_raw", layer = "counts")
+    stopifnot(all(rownames(dsb) %in% rownames(adt)))
+    adt <- adt[rownames(dsb), cells, drop = FALSE]
+    md  <- md[cells, intersect(KEEP_MD, colnames(md)), drop = FALSE]
+    md$copy <- r
+    md$cell <- paste0(r, "_", cells)
+    colnames(dsb) <- colnames(adt) <- md$cell
+    rm(o); gc(verbose = FALSE)
+    list(adt = adt, dsb = dsb, md = md)
+  })
+  names(copies) <- COPIES$run
+  saveRDS(copies, CACHE_PATH)
+}
+copies <- readRDS(CACHE_PATH)
+
+# One protein panel for all three copies, in the same order.
+panel <- rownames(copies[[1]]$dsb)
+stopifnot(all(vapply(copies, function(x) identical(rownames(x$dsb), panel) && identical(rownames(x$adt), panel), logical(1))))
+isotypes <- grep("^(Mouse|Rat|Armenian-Hamster)-Ig", panel, value = TRUE)
+proteins <- setdiff(panel, isotypes)
+```
+
+```{r normalise}
+# All cells of the three copies with a broad cell-type call, and the four
+# versions of the protein matrix (proteins x cells) for them.
+md <- bind_rows(lapply(copies, `[[`, "md")) %>%
+  filter(!is.na(predicted_CellType_Broad)) %>%
+  mutate(copy = factor(copy, levels = COPY_LEVELS),
+         celltype = predicted_CellType_Broad)
+counts <- do.call(cbind, lapply(copies, `[[`, "adt"))[, md$cell]
+dsb    <- do.call(cbind, lapply(copies, `[[`, "dsb"))[, md$cell]
+
+# CLR across proteins within each cell, as Seurat does it (margin = 2):
+# log1p(count / geometric-mean-like term of that cell).
+clr_cells <- function(x) {
+  g <- exp(Matrix::colSums(log1p(x)) / nrow(x))
+  as.matrix(log1p(t(t(as.matrix(x)) / g)))
+}
+
+# Anchored DSB: undo each run's fitted line, (DSB - a) / b, per protein.
+anchor <- read.csv(params$anchor_csv)
+anchored <- dsb
+for (r in COPY_LEVELS) {
+  cf <- anchor %>% filter(run == r)
+  stopifnot(setequal(cf$protein, panel))
+  cf <- cf[match(panel, cf$protein), ]
+  j <- which(md$copy == r)
+  anchored[, j] <- (dsb[, j, drop = FALSE] - cf$a) / cf$b
+}
+
+norms <- list(`Raw (log1p counts)` = as.matrix(log1p(counts)), CLR = clr_cells(counts),
+              `DSB (per run)` = dsb, `DSB anchored` = anchored)
+rm(counts, anchored); gc(verbose = FALSE)
+
+# Cell types present with at least min_cells cells in every copy.
+ct_counts <- md %>% count(celltype, copy) %>% complete(celltype, copy, fill = list(n = 0))
+shared_types <- ct_counts %>% group_by(celltype) %>% filter(all(n >= params$min_cells)) %>% pull(celltype) %>% unique()
+shared_types <- intersect(celltype_order, shared_types)
+```
+
+## 1. What is in each copy
+
+Before comparing protein levels, the copies have to contain comparable cells.
+If one copy had, say, more monocytes, its bulk protein profile would differ for
+biological reasons. Everything below is therefore compared within cell types.
+
+```{r composition, fig.height=6, fig.width=13}
+# Left: cell-type make-up of each copy. Right: ADT counts per cell (depth),
+# which differs between runs and is the first thing normalisation has to fix.
+comp <- md %>% count(copy, celltype) %>% group_by(copy) %>% mutate(frac = n / sum(n)) %>% ungroup() %>%
+  mutate(celltype = factor(celltype, levels = intersect(celltype_order, unique(celltype))))
+p_comp <- ggplot(comp, aes(copy, frac, fill = celltype)) +
+  geom_col(width = 0.7) +
+  geom_text(data = md %>% count(copy), aes(copy, 1.03, label = comma(n)), inherit.aes = FALSE, size = 3.5) +
+  scale_fill_manual(values = celltype_cols, drop = TRUE) + scale_y_continuous(labels = percent) +
+  labs(x = NULL, y = "fraction of cells", fill = "Cell type", title = "Cell types per copy")
+p_depth <- ggplot(md, aes(copy, nCount_ADT_raw, fill = copy)) +
+  geom_violin(scale = "width", colour = NA, alpha = 0.8) + geom_boxplot(width = 0.12, outlier.shape = NA, fill = "white") +
+  scale_y_log10(labels = comma) + scale_fill_manual(values = copy_cols, guide = "none") +
+  labs(x = NULL, y = "ADT counts per cell (log scale)", title = "ADT depth per cell")
+p_comp + p_depth + plot_layout(widths = c(1.6, 1))
+```
+
+**Figure 1.** Left: broad cell-type composition of each copy of AWEI501's
+3/11/2025 sample (LK1, named HBDN501-KMT2A there; LK5; LK8), with the number of
+cells above each bar. Right: raw ADT counts per cell. One donor, three runs,
+`r comma(nrow(md))` cells with a cell-type call. Cell types: BoneMarrowMap
+`predicted_CellType_Broad`. Source: pipeline `11_final` objects, cached in
+`results/AWEI501_replicate_CITE/cache`.
+
+```{r composition-table}
+# Cells per cell type and copy; the cell types used from here on are flagged.
+ct_tab <- ct_counts %>% pivot_wider(names_from = copy, values_from = n) %>%
+  mutate(compared = celltype %in% shared_types) %>%
+  arrange(match(celltype, celltype_order))
+write.csv(ct_tab, file.path(TAB_DIR, "cells_per_celltype_copy.csv"), row.names = FALSE)
+knitr::kable(ct_tab, format.args = list(big.mark = ","))
+```
+
+**Table 1.** Cells per broad cell type in each copy. "compared" marks the
+`r length(shared_types)` cell types with at least `r params$min_cells` cells in
+all three copies, which are the only ones used below. One donor (AWEI501),
+three runs. Source: `tables/cells_per_celltype_copy.csv`.
+
+## 2. How well do the copies agree, protein by protein?
+
+For each cell type, each protein gets one number per copy: its mean level in
+that copy's cells. Two copies agree perfectly when those numbers are identical
+for every protein. Lin's concordance correlation coefficient (CCC) measures
+exactly that: 1 = identical, and it drops for any shift or stretch between the
+copies as well as for scatter. (A Pearson correlation would stay at 1 even if
+one copy were uniformly 2 units higher.)
+
+```{r ccc}
+# Mean of each protein per copy x cell type, under every normalisation.
+ccc <- function(x, y) 2 * cov(x, y) / (var(x) + var(y) + (mean(x) - mean(y))^2)
+ct_cells <- lapply(setNames(shared_types, shared_types), function(ct)
+  lapply(setNames(COPY_LEVELS, COPY_LEVELS), function(cp) md$cell[md$celltype == ct & md$copy == cp]))
+means <- imap_dfr(norms, function(M, nm) {
+  map_dfr(shared_types, function(ct) {
+    map_dfr(COPY_LEVELS, function(cp) tibble(norm = nm, celltype = ct, copy = cp, protein = proteins,
+                                             mean = rowMeans(M[proteins, ct_cells[[ct]][[cp]], drop = FALSE])))
+  })
+})
+means_w <- means %>% pivot_wider(names_from = copy, values_from = mean)
+
+# CCC and Pearson r for every normalisation x cell type x pair.
+agree <- map_dfr(PAIRS, function(pr) {
+  means_w %>% group_by(norm, celltype) %>%
+    summarise(pair = paste(pr, collapse = " vs "), ccc = ccc(.data[[pr[1]]], .data[[pr[2]]]),
+              pearson = cor(.data[[pr[1]]], .data[[pr[2]]]), .groups = "drop")
+}) %>% mutate(norm = factor(norm, levels = NORM_LEVELS), pair = factor(pair, levels = PAIR_LEVELS),
+              celltype = factor(celltype, levels = rev(shared_types)))
+write.csv(agree, file.path(TAB_DIR, "ccc_by_norm_celltype_pair.csv"), row.names = FALSE)
+```
+
+```{r ccc-heatmap, fig.height=7, fig.width=13}
+# One tile per cell type x normalisation, one panel per pair of copies.
+ggplot(agree, aes(norm, celltype, fill = ccc)) +
+  geom_tile(colour = "white") +
+  # White text on the dark (low-agreement) tiles so every value stays readable.
+  geom_text(aes(label = sprintf("%.2f", ccc), colour = ccc < 0.7), size = 3, show.legend = FALSE) +
+  scale_colour_manual(values = c(`TRUE` = "white", `FALSE` = "black")) +
+  facet_wrap(~ pair) +
+  scale_fill_viridis_c(option = "magma", limits = c(min(agree$ccc, 0.5), 1), oob = squish, name = "Lin's CCC") +
+  labs(x = NULL, y = NULL, title = "Agreement between copies of the same sample (1 = identical)") +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1), panel.grid = element_blank())
+```
+
+**Figure 2.** Lin's concordance correlation coefficient between two copies of
+AWEI501's sample, computed over the `r length(proteins)` proteins (isotype
+controls excluded) from each protein's mean level in one cell type. Columns:
+normalisation; rows: cell types with at least `r params$min_cells` cells in all
+copies; panels: pairs of copies (LK1 = HBDN501-KMT2A). One donor, three runs.
+Source: `tables/ccc_by_norm_celltype_pair.csv`.
+
+```{r ccc-table}
+# The same as a summary: median and worst cell type per normalisation and pair.
+knitr::kable(agree %>% group_by(norm, pair) %>%
+               summarise(median_ccc = median(ccc), worst_ccc = min(ccc),
+                         worst_celltype = as.character(celltype[which.min(ccc)]),
+                         median_pearson = median(pearson), .groups = "drop") %>%
+               pivot_wider(names_from = pair, values_from = c(median_ccc, worst_ccc, worst_celltype, median_pearson)),
+             digits = 3)
+```
+
+**Table 2.** Median and lowest CCC across the `r length(shared_types)` compared
+cell types per normalisation and pair of copies, with the cell type where
+agreement is worst, and the median Pearson r for comparison. A Pearson r close
+to 1 next to a lower CCC means the copies differ by a shift or stretch rather
+than by noise. Source: `tables/ccc_by_norm_celltype_pair.csv`.
+
+## 3. Shift or stretch?
+
+For each pair of copies and cell type, a line is fitted through the protein
+means (one copy against the other, symmetric in both). A slope of 1 and an
+intercept of 0 means no difference. An intercept away from 0 is a shift that
+applies to every protein (an offset); a slope away from 1 is a stretch (a
+gain): strongly expressed proteins differ more than weakly expressed ones.
+
+```{r offset-gain}
+# Orthogonal (total least squares) line y = a + b x through the protein means,
+# so that neither copy is treated as the reference.
+tls <- function(x, y) {
+  v <- eigen(cov(cbind(x, y)))$vectors[, 1]
+  b <- v[2] / v[1]
+  c(intercept = mean(y) - b * mean(x), slope = b)
+}
+og <- map_dfr(PAIRS, function(pr) {
+  means_w %>% group_by(norm, celltype) %>%
+    summarise(pair = paste(pr, collapse = " vs "),
+              intercept = tls(.data[[pr[2]]], .data[[pr[1]]])[["intercept"]],
+              slope = tls(.data[[pr[2]]], .data[[pr[1]]])[["slope"]], .groups = "drop")
+}) %>% mutate(norm = factor(norm, levels = NORM_LEVELS), pair = factor(pair, levels = PAIR_LEVELS),
+              celltype = factor(celltype, levels = rev(shared_types)))
+write.csv(og, file.path(TAB_DIR, "offset_gain_by_norm_celltype_pair.csv"), row.names = FALSE)
+```
+
+```{r offset-gain-plot, fig.height=8, fig.width=13}
+# Slope (top) and intercept (bottom) per cell type; the grey line marks no
+# difference. Each normalisation is a colour.
+p_slope <- ggplot(og, aes(slope, celltype, colour = norm)) +
+  geom_vline(xintercept = 1, colour = "grey50") +
+  geom_point(size = 2.2, position = position_dodge(width = 0.6)) +
+  facet_wrap(~ pair) + scale_colour_manual(values = norm_cols) +
+  labs(x = "slope (1 = same scale)", y = NULL, colour = NULL, title = "Stretch between copies (gain)")
+p_int <- ggplot(og, aes(intercept, celltype, colour = norm)) +
+  geom_vline(xintercept = 0, colour = "grey50") +
+  geom_point(size = 2.2, position = position_dodge(width = 0.6)) +
+  facet_wrap(~ pair) + scale_colour_manual(values = norm_cols) +
+  labs(x = "intercept (0 = no shift; in each normalisation's own units)", y = NULL, colour = NULL,
+       title = "Shift between copies (offset)")
+(p_slope / p_int) + plot_layout(guides = "collect")
+```
+
+**Figure 3.** Slope (top) and intercept (bottom) of the orthogonal regression
+line between two copies of AWEI501's sample, fitted over the
+`r length(proteins)` protein means within each cell type; first copy of the
+pair on the y axis. Colour: normalisation. Intercepts are in each
+normalisation's own units, so compare their distance from 0 within a colour,
+not across colours. One donor, three runs, `r length(shared_types)` cell types.
+Source: `tables/offset_gain_by_norm_celltype_pair.csv`.
+
+```{r bland-altman, fig.height=12, fig.width=13}
+# Bland-Altman for the cell type with the most cells in every copy: for each
+# protein, the difference between two copies against their average. Bias
+# (solid) and 95% limits of agreement (dashed); the four most different
+# proteins are named.
+top_ct <- ct_counts %>% filter(celltype %in% shared_types) %>% group_by(celltype) %>%
+  summarise(min_n = min(n)) %>% slice_max(min_n, n = 1, with_ties = FALSE) %>% pull(celltype)
+ba <- map_dfr(PAIRS, function(pr) {
+  means_w %>% filter(celltype == top_ct) %>%
+    transmute(norm, protein, pair = paste(pr, collapse = " vs "),
+              avg = (.data[[pr[1]]] + .data[[pr[2]]]) / 2, diff = .data[[pr[1]]] - .data[[pr[2]]])
+}) %>% mutate(norm = factor(norm, levels = NORM_LEVELS), pair = factor(pair, levels = PAIR_LEVELS))
+ba_lines <- ba %>% group_by(norm, pair) %>% summarise(bias = mean(diff), sd = sd(diff), .groups = "drop")
+ba_lab <- ba %>% group_by(norm, pair) %>% slice_max(abs(diff), n = 4) %>% ungroup()
+ggplot(ba, aes(avg, diff)) +
+  geom_hline(yintercept = 0, colour = "grey70") +
+  geom_point(aes(colour = norm), size = 1, alpha = 0.7, show.legend = FALSE) +
+  geom_hline(data = ba_lines, aes(yintercept = bias)) +
+  geom_hline(data = ba_lines, aes(yintercept = bias + 1.96 * sd), linetype = 2) +
+  geom_hline(data = ba_lines, aes(yintercept = bias - 1.96 * sd), linetype = 2) +
+  geom_text_repel(data = ba_lab, aes(label = protein), size = 2.8, max.overlaps = Inf, min.segment.length = 0) +
+  facet_grid(norm ~ pair, scales = "free") + scale_colour_manual(values = norm_cols) +
+  labs(x = "average of the two copies (mean per protein)", y = "difference (first minus second copy)",
+       title = sprintf("Bland-Altman, %s cells", top_ct))
+```
+
+**Figure 4.** Bland-Altman plots for `r top_ct` cells, the cell type with the
+most cells in every copy of AWEI501's sample: per protein, the difference in
+mean level between two copies (first minus second of the pair) against their
+average. Solid line: mean difference (bias); dashed: bias ± 1.96 SD (95% limits
+of agreement); grey: 0. Rows: normalisation (axes free, own units); columns:
+pairs of copies. The four most different proteins per panel are named. One
+donor, three runs, `r length(proteins)` proteins (isotype controls excluded).
+Source: `tables/ccc_by_norm_celltype_pair.csv` inputs.
+
+## 4. Whole distributions, not just means
+
+Means can agree while distributions do not, for example when one copy has a
+smaller positive population. Here the key markers are shown in the cell type
+where they matter, with the three copies overlaid.
+
+```{r key-ridges, fig.height=16, fig.width=13}
+# For each key marker, its cells in the cell type it is judged in, under each
+# normalisation; one ridge per copy. Every panel has its own x range, since
+# markers differ several-fold in range. Markers whose cell type is not shared
+# by all copies are dropped.
+km <- params$key_markers[params$key_markers %in% shared_types & names(params$key_markers) %in% panel]
+ridge_df <- imap_dfr(norms, function(M, nm) {
+  imap_dfr(km, function(ct, mk) {
+    cs <- md %>% filter(celltype == ct)
+    tibble(norm = nm, marker = sprintf("%s (%s)", mk, ct), copy = cs$copy, value = M[mk, cs$cell])
+  })
+}) %>% mutate(norm = factor(norm, levels = NORM_LEVELS),
+              marker = factor(marker, levels = unique(sprintf("%s (%s)", names(km), km))))
+ggplot(ridge_df, aes(value, copy, fill = copy)) +
+  geom_density_ridges(alpha = 0.75, scale = 1.6, rel_min_height = 0.005, colour = "white", linewidth = 0.2) +
+  facet_wrap(~ marker + norm, ncol = 4, scales = "free_x", labeller = function(l) label_value(l, multi_line = FALSE)) +
+  scale_fill_manual(values = copy_cols) +
+  labs(x = "level (each normalisation in its own units)", y = NULL, fill = "Copy",
+       title = "Key markers in their cell type, three copies overlaid") +
+  theme(legend.position = "top", strip.text = element_text(size = 9))
+```
+
+**Figure 5.** Distribution of `r length(km)` key markers in the cell type
+where each is informative (in brackets), for the three copies of AWEI501's
+sample (LK1 = HBDN501-KMT2A, LK5, LK8), under each normalisation (columns, in
+the order raw, CLR, per-run DSB, anchored DSB; every panel has its own x axis,
+in that normalisation's units). One donor, three runs. Source: cache
+in `results/AWEI501_replicate_CITE/cache`.
+
+To put a number on distribution differences for every protein, the
+Kolmogorov-Smirnov distance D is used: the largest gap between the two copies'
+cumulative distributions (0 = identical, 1 = no overlap). It does not depend on
+the units, so it can be compared across normalisations. Because even two random
+halves of the same copy differ a little, the same distance between random
+halves of each copy is shown as the noise floor.
+
+```{r ks}
+# KS distance for every protein x cell type x pair x normalisation, plus the
+# noise floor: two random halves of the same copy.
+ks_d <- function(x, y) unname(suppressWarnings(ks.test(x, y, exact = FALSE)$statistic))
+KS_PATH <- file.path(CACHE_DIR, "ks_distances.rds")
+if (!file.exists(KS_PATH) || params$rebuild) {
+  set.seed(1234)
+  halves <- lapply(ct_cells, function(l) lapply(l, function(cs) { h <- sample(rep(1:2, length.out = length(cs))); split(cs, h) }))
+  ks_all <- imap_dfr(norms, function(M, nm) {
+    map_dfr(shared_types, function(ct) {
+      between <- map_dfr(PAIRS, function(pr) {
+        tibble(protein = proteins, D = vapply(proteins, function(p)
+          ks_d(M[p, ct_cells[[ct]][[pr[1]]]], M[p, ct_cells[[ct]][[pr[2]]]]), numeric(1)),
+          pair = paste(pr, collapse = " vs "))
+      })
+      within <- map_dfr(COPY_LEVELS, function(cp) {
+        h <- halves[[ct]][[cp]]
+        tibble(protein = proteins, D = vapply(proteins, function(p) ks_d(M[p, h[[1]]], M[p, h[[2]]]), numeric(1)),
+               pair = "within copy (random halves)")
+      })
+      bind_rows(between, within) %>% mutate(norm = nm, celltype = ct)
+    })
+  })
+  saveRDS(ks_all, KS_PATH)
+}
+ks_all <- readRDS(KS_PATH) %>%
+  mutate(norm = factor(norm, levels = NORM_LEVELS),
+         pair = factor(pair, levels = c(PAIR_LEVELS, "within copy (random halves)")))
+write.csv(ks_all, file.path(TAB_DIR, "ks_distance_by_protein_celltype_pair.csv"), row.names = FALSE)
+```
+
+```{r ks-plot, fig.height=6, fig.width=13}
+# Distribution of KS distances over all proteins and cell types, per
+# normalisation; grey = the within-copy noise floor.
+ggplot(ks_all, aes(norm, D, fill = pair)) +
+  geom_boxplot(outlier.size = 0.3, outlier.alpha = 0.3, position = position_dodge(width = 0.85)) +
+  scale_fill_manual(values = c(setNames(c("#FDB863", "#80B1D3", "#BC80BD"), PAIR_LEVELS),
+                               `within copy (random halves)` = "grey85")) +
+  labs(x = NULL, y = "KS distance D (0 = identical distributions)", fill = NULL,
+       title = "How different are the distributions? All proteins x cell types") +
+  theme(legend.position = "top")
+```
+
+**Figure 6.** Kolmogorov-Smirnov distance between two copies of AWEI501's
+sample for every protein (`r length(proteins)`, isotype controls excluded) in
+every compared cell type (`r length(shared_types)`), per normalisation and pair
+of copies (LK1 = HBDN501-KMT2A). Grey: distance between two random halves of
+the same copy, i.e. what sampling noise alone produces. One donor, three runs.
+Source: `tables/ks_distance_by_protein_celltype_pair.csv`.
+
+```{r ks-table}
+# Median KS distance per normalisation and pair, and how far above the noise
+# floor it is.
+ks_summ <- ks_all %>% group_by(norm, pair) %>% summarise(median_D = median(D), .groups = "drop") %>%
+  pivot_wider(names_from = pair, values_from = median_D)
+knitr::kable(ks_summ, digits = 3)
+```
+
+**Table 3.** Median KS distance over all proteins and compared cell types, per
+normalisation and pair of copies of AWEI501's sample; the last column is the
+within-copy noise floor. Source: `tables/ks_distance_by_protein_celltype_pair.csv`.
+
+## 5. Positive calls
+
+For gating-style use the question is simpler: is the same fraction of cells
+called positive in each copy? This is shown only for the two DSB versions,
+where a fixed cut-off (DSB > `r params$dsb_positive`) has a meaning; raw counts
+and CLR have no shared threshold.
+
+```{r positive, fig.height=6, fig.width=12}
+# % of cells above the DSB cut-off per key marker (in its cell type) and copy.
+pos <- imap_dfr(norms[c("DSB (per run)", "DSB anchored")], function(M, nm) {
+  imap_dfr(km, function(ct, mk) {
+    md %>% filter(celltype == ct) %>% mutate(v = M[mk, cell]) %>% group_by(copy) %>%
+      summarise(pct_pos = 100 * mean(v > params$dsb_positive), n = n(), .groups = "drop") %>%
+      mutate(norm = nm, marker = sprintf("%s (%s)", mk, ct))
+  })
+}) %>% mutate(norm = factor(norm, levels = NORM_LEVELS[3:4]),
+              marker = factor(marker, levels = rev(unique(sprintf("%s (%s)", names(km), km)))))
+write.csv(pos, file.path(TAB_DIR, "percent_positive_key_markers.csv"), row.names = FALSE)
+ggplot(pos, aes(pct_pos, marker)) +
+  geom_line(aes(group = marker), colour = "grey70") +
+  geom_point(aes(colour = copy), size = 3) +
+  facet_wrap(~ norm) + scale_colour_manual(values = copy_cols) +
+  labs(x = sprintf("%% of cells with DSB > %s", params$dsb_positive), y = NULL, colour = "Copy",
+       title = "Same sample, same cut-off: % positive per copy")
+```
+
+**Figure 7.** Percentage of cells above DSB `r params$dsb_positive` for each
+key marker in its cell type (in brackets), per copy of AWEI501's sample (LK1 =
+HBDN501-KMT2A, LK5, LK8), under per-run DSB (left) and anchored DSB (right).
+The grey line spans the three copies: the shorter it is, the better they agree.
+One donor, three runs. Source: `tables/percent_positive_key_markers.csv`.
+
+```{r positive-all}
+# Across all proteins and compared cell types: the spread (max - min) of the
+# % positive between copies, for the proteins where it is largest.
+pos_all <- imap_dfr(norms[c("DSB (per run)", "DSB anchored")], function(M, nm) {
+  map_dfr(shared_types, function(ct) {
+    map_dfr(COPY_LEVELS, function(cp) tibble(norm = nm, celltype = ct, copy = cp, protein = proteins,
+      pct_pos = 100 * rowMeans(M[proteins, ct_cells[[ct]][[cp]], drop = FALSE] > params$dsb_positive)))
+  })
+})
+write.csv(pos_all, file.path(TAB_DIR, "percent_positive_all_proteins.csv"), row.names = FALSE)
+pos_spread <- pos_all %>% group_by(norm, celltype, protein) %>%
+  summarise(spread = max(pct_pos) - min(pct_pos), .groups = "drop")
+knitr::kable(pos_spread %>% group_by(norm) %>%
+               summarise(`median spread (% points)` = median(spread),
+                         `protein x cell types with spread > 10 points` = sum(spread > 10),
+                         `of` = n(), .groups = "drop"), digits = 2)
+```
+
+**Table 4.** Spread of the % positive (DSB > `r params$dsb_positive`) between
+the three copies of AWEI501's sample, over all `r length(proteins)` proteins
+in all `r length(shared_types)` compared cell types: median spread, and the
+number of protein x cell-type combinations where the copies differ by more
+than 10 percentage points. Source: `tables/percent_positive_all_proteins.csv`.
+
+## 6. Do the copies separate in protein space?
+
+If the normalisation works, cells from the three copies should mix completely
+in a protein embedding, the way cells from one copy would. To make that a fair
+test, each copy contributes the same number of cells of each cell type
+(composition-matched). Mixing is measured as the fraction of each cell's
+`r params$knn_k` nearest neighbours (in protein PCA space) that come from the
+same copy: one third means perfect mixing, 1 means the copies are separate.
+
+```{r embeddings}
+# Composition-matched subsample: per cell type the same number of cells from
+# each copy (the smallest copy's count, capped). Then per normalisation:
+# scaled proteins -> 20 PCs -> UMAP, and the same-copy neighbour fraction.
+set.seed(1234)
+n_take <- ct_counts %>% filter(celltype %in% shared_types) %>% group_by(celltype) %>%
+  summarise(n_take = min(min(n), params$max_cells_per_type), .groups = "drop")
+sub <- md %>% filter(celltype %in% shared_types) %>% left_join(n_take, by = "celltype") %>%
+  group_by(celltype, copy) %>% group_modify(~ .x[sample.int(nrow(.x), .x$n_take[1]), ]) %>% ungroup() %>%
+  select(-n_take) %>% mutate(copy = factor(copy, levels = COPY_LEVELS))
+EMB_PATH <- file.path(CACHE_DIR, "embeddings.rds")
+if (!file.exists(EMB_PATH) || params$rebuild) {
+  emb <- imap(norms, function(M, nm) {
+    X <- scale(t(M[proteins, sub$cell])); X[!is.finite(X)] <- 0
+    pcs <- prcomp(X, rank. = 20)$x
+    nn <- RANN::nn2(pcs, k = params$knn_k + 1)$nn.idx[, -1, drop = FALSE]
+    same <- rowMeans(matrix(as.character(sub$copy)[nn], nrow = nrow(nn)) == as.character(sub$copy))
+    um <- uwot::umap(pcs, n_neighbors = 30, min_dist = 0.3)
+    list(same = same, umap = um)
+  })
+  saveRDS(list(cells = sub$cell, emb = emb), EMB_PATH)
+}
+emb_c <- readRDS(EMB_PATH)
+stopifnot(identical(emb_c$cells, sub$cell))
+emb <- emb_c$emb
+um_df <- imap_dfr(emb, ~ sub %>% transmute(cell, copy, celltype) %>%
+                    mutate(UMAP1 = .x$umap[, 1], UMAP2 = .x$umap[, 2], same = .x$same, norm = .y)) %>%
+  mutate(norm = factor(norm, levels = NORM_LEVELS))
+um_df <- um_df[sample.int(nrow(um_df)), ]
+```
+
+```{r umap-plot, fig.height=9, fig.width=16}
+# Top row: coloured by copy (well mixed = colours interleaved). Bottom row:
+# the same cells coloured by cell type, to show the biology is kept.
+p_copy <- ggplot(um_df, aes(UMAP1, UMAP2, colour = copy)) +
+  geom_point(size = 0.35, alpha = 0.6) + facet_wrap(~ norm, nrow = 1, scales = "free") +
+  scale_colour_manual(values = copy_cols) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) + theme_void(base_size = 12) +
+  labs(colour = "Copy", title = "Protein UMAP of the composition-matched subsample, by copy")
+p_ct <- ggplot(um_df, aes(UMAP1, UMAP2, colour = celltype)) +
+  geom_point(size = 0.35, alpha = 0.6) + facet_wrap(~ norm, nrow = 1, scales = "free") +
+  scale_colour_manual(values = celltype_cols) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1), ncol = 2)) + theme_void(base_size = 12) +
+  labs(colour = "Cell type", title = "Same cells, by cell type")
+p_copy / p_ct
+```
+
+**Figure 8.** Protein-only UMAP (from 20 PCs of the scaled
+`r length(proteins)` proteins, isotype controls excluded) of a
+composition-matched subsample of AWEI501's three copies: per cell type, the
+same number of cells from each copy (at most `r params$max_cells_per_type`),
+`r comma(nrow(sub))` cells in all. Columns: normalisation; top: coloured by
+copy (LK1 = HBDN501-KMT2A, LK5, LK8); bottom: by broad cell type. One donor,
+three runs. Source: `cache/embeddings.rds`.
+
+```{r mixing-plot, fig.height=5, fig.width=12}
+# Same-copy neighbour fraction per normalisation, overall (left) and per cell
+# type (right); dashed line = perfect mixing (one third).
+mix_ct <- um_df %>% group_by(norm, celltype) %>% summarise(same = mean(same), .groups = "drop")
+mix_all <- um_df %>% group_by(norm) %>% summarise(same = mean(same), .groups = "drop")
+write.csv(mix_ct, file.path(TAB_DIR, "same_copy_neighbour_fraction.csv"), row.names = FALSE)
+p_m1 <- ggplot(mix_all, aes(norm, same, fill = norm)) + geom_col(width = 0.6) +
+  geom_hline(yintercept = 1 / 3, linetype = 2) + geom_text(aes(label = sprintf("%.2f", same)), vjust = -0.4) +
+  scale_fill_manual(values = norm_cols, guide = "none") + scale_y_continuous(limits = c(0, 1)) +
+  labs(x = NULL, y = "same-copy neighbour fraction", title = "All cells") +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+p_m2 <- ggplot(mix_ct, aes(same, factor(celltype, levels = rev(shared_types)), colour = norm)) +
+  geom_vline(xintercept = 1 / 3, linetype = 2) + geom_point(size = 2.5) +
+  scale_colour_manual(values = norm_cols) + scale_x_continuous(limits = c(0, 1)) +
+  labs(x = "same-copy neighbour fraction", y = NULL, colour = NULL, title = "Per cell type")
+p_m1 + p_m2 + plot_layout(widths = c(1, 2))
+```
+
+**Figure 9.** Fraction of each cell's `r params$knn_k` nearest neighbours (20
+protein PCs) that come from the same copy of AWEI501's sample, averaged over
+all cells (left) and within each cell type (right), per normalisation. Dashed:
+one third, i.e. perfect mixing of three equally sized copies; 1 = the copies
+are fully separate. Same `r comma(nrow(sub))`-cell composition-matched
+subsample as Figure 8. One donor, three runs. Source:
+`tables/same_copy_neighbour_fraction.csv`.
+
+## 7. Which proteins disagree?
+
+```{r worst-proteins}
+# Under anchored DSB, per protein: the median over cell types of the largest
+# difference in mean between any two copies, its median KS distance between
+# copies, and which copy is most often the odd one out.
+anch_means <- means_w %>% filter(norm == "DSB anchored")
+odd_one <- function(v) { m <- vapply(seq_along(v), function(i) abs(v[i] - mean(v[-i])), numeric(1)); COPY_LEVELS[which.max(m)] }
+worst <- anch_means %>% rowwise() %>%
+  mutate(max_diff = max(c_across(all_of(COPY_LEVELS))) - min(c_across(all_of(COPY_LEVELS))),
+         odd = odd_one(c_across(all_of(COPY_LEVELS)))) %>% ungroup() %>%
+  group_by(protein) %>%
+  summarise(median_max_diff = median(max_diff), worst_celltype = celltype[which.max(max_diff)],
+            worst_diff = max(max_diff), odd_copy = names(which.max(table(odd))), .groups = "drop") %>%
+  left_join(ks_all %>% filter(norm == "DSB anchored", pair %in% PAIR_LEVELS) %>% group_by(protein) %>%
+              summarise(median_ks = median(D), .groups = "drop"), by = "protein") %>%
+  arrange(desc(median_max_diff))
+write.csv(worst, file.path(TAB_DIR, "protein_disagreement_anchored_dsb.csv"), row.names = FALSE)
+knitr::kable(head(worst, 20), digits = 2)
+```
+
+**Table 5.** The 20 proteins whose levels differ most between the copies of
+AWEI501's sample under anchored DSB: median over the `r length(shared_types)`
+compared cell types of the largest difference in mean between any two copies
+(DSB units), the cell type and size of the largest difference, the copy most
+often furthest from the other two, and the median KS distance between copies.
+All `r length(proteins)` proteins are in the source table. One donor, three
+runs. Source: `tables/protein_disagreement_anchored_dsb.csv`.
+
+```{r isotypes, fig.height=5, fig.width=12}
+# Isotype controls carry no specific signal, so they show the background each
+# normalisation leaves behind: per cell, the mean over isotype controls.
+iso_df <- imap_dfr(norms, function(M, nm) md %>% transmute(copy, norm = nm, iso = colMeans(M[isotypes, cell, drop = FALSE]))) %>%
+  mutate(norm = factor(norm, levels = NORM_LEVELS))
+ggplot(iso_df, aes(copy, iso, fill = copy)) +
+  geom_violin(scale = "width", colour = NA, alpha = 0.8) + geom_boxplot(width = 0.12, outlier.shape = NA, fill = "white") +
+  facet_wrap(~ norm, nrow = 1, scales = "free_y") + scale_fill_manual(values = copy_cols, guide = "none") +
+  labs(x = NULL, y = "mean of isotype controls per cell", title = "Background (isotype controls) per copy")
+```
+
+**Figure 10.** Per cell, the mean level of the `r length(isotypes)` isotype
+controls, for each copy of AWEI501's sample (LK1 = HBDN501-KMT2A, LK5, LK8)
+under each normalisation (y axes free, own units). All
+`r comma(nrow(md))` cells with a cell-type call. One donor, three runs. Source:
+cache in `results/AWEI501_replicate_CITE/cache`.
+
+# Session info
+
+```{r session}
+# Package versions used for this render.
+sessionInfo()
+```

@@ -1,0 +1,576 @@
+---
+title: "Long-read isoform assay on the joint LK1-LK6 object"
+subtitle: "Hiep's merged isoform matrix matched to the report-32 cells; isoforms that differ from the canonical transcript only in the UTR are dropped"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  iso_dir: "../results/isoforms"
+  joint_cache: "../results/joint_umap/cache"
+  onco_dir: "../results/oncoprint"
+  out_dir: "../results/isoform_qc"
+  # Isoform categories (Hiep's isoform_classification.tsv, compared with the
+  # canonical transcript of the same gene) that are removed from the assay.
+  drop_categories: !r c("UTR")
+  # A gene or isoform counts as detected in a donor at this pseudobulk count.
+  min_counts: 10
+  rebuild: FALSE
+---
+
+```{r setup, include=FALSE}
+# Every figure is written twice: a PNG that the HTML embeds, and a PDF in
+# the shared figure folder so the panels can be reused without re-rendering.
+PDF_DIR <- "../results/figures/pdfs"
+dir.create(PDF_DIR, recursive = TRUE, showWarnings = FALSE)
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 6, dev = c("png", "pdf"), dpi = 150,
+                      fig.path = file.path(PDF_DIR, "46_"))
+suppressPackageStartupMessages({
+  library(Seurat); library(SeuratObject); library(Matrix); library(data.table); library(readxl)
+  library(dplyr); library(tidyr); library(tibble); library(stringr)
+  library(ggplot2); library(scales); library(DT); library(patchwork)
+})
+set.seed(1234)
+theme_set(theme_bw(base_size = 12))
+OUT_DIR <- params$out_dir; CACHE_DIR <- file.path(OUT_DIR, "cache"); TAB_DIR <- file.path(OUT_DIR, "tables")
+for (d in c(OUT_DIR, CACHE_DIR, TAB_DIR)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+run_cols <- setNames(RColorBrewer::brewer.pal(6, "Dark2"), paste0("LK", 1:6))
+```
+
+# Aim
+
+Hiep ran the long-read isoform quantification for all six runs (LK1-LK6) and
+merged the isoforms across runs into one feature set (`merged_id`), so the
+same isoform carries the same name in every run. This report takes that
+merged matrix, keeps only the cells that are in the report-32 joint object
+(the whole QC-filtered dataset; the isoform matrix also contains doublets and
+unfiltered barcodes), removes isoforms whose only difference from the
+canonical transcript is in the UTR, and stores the result as an `isoform`
+assay on the joint object. Differential isoform usage is left for a later
+report.
+
+# 1. Inputs
+
+```{r inputs}
+# Hiep's per-run summary: transcripts, novel transcripts and barcodes per run.
+batch_summary <- fread(file.path(params$iso_dir, "batch_summary.tsv"))
+# Feature table of the matrix (one row per merged isoform, in matrix row
+# order) and the barcode table (LK[1-6]_ prefix, -1 suffix stripped).
+features <- fread(file.path(params$iso_dir, "features.tsv.gz"), header = FALSE,
+                  col.names = c("merged_id", "gene_id", "n_batches"))
+barcodes <- fread(file.path(params$iso_dir, "barcodes.tsv.gz"), header = FALSE, col.names = "barcode")
+# Classification of every merged isoform against its gene's canonical transcript.
+iso_class <- fread(file.path(params$iso_dir, "isoform_classification.tsv.gz"))
+
+# The matrix header gives the dimensions; they must agree with the two tables.
+mtx_dims <- scan(pipe(sprintf("gzip -dc '%s' | grep -v '^%%' | head -1", file.path(params$iso_dir, "matrix.mtx.gz"))), quiet = TRUE)
+stopifnot(mtx_dims[1] == nrow(features), mtx_dims[2] == nrow(barcodes),
+          !anyDuplicated(features$merged_id), !anyDuplicated(barcodes$barcode),
+          setequal(features$merged_id, iso_class$merged_id))
+
+batch_summary %>% mutate(across(c(total_counts, original_total), ~ round(.x))) %>%
+  datatable(rownames = FALSE, options = list(dom = "t"),
+            caption = sprintf("Isoform matrix: %s isoforms x %s barcodes, %s non-zero entries.",
+                              comma(mtx_dims[1]), comma(mtx_dims[2]), comma(mtx_dims[3])))
+```
+
+# 2. Matching cells to the joint object
+
+```{r match_cells}
+# Joint object cell names are LK<n>_<barcode>-1; stripping the -1 gives the
+# isoform matrix barcode. The joint object is read once for its cell names and
+# donor labels (sample_name, as in report 40), and these are cached.
+JOINT_MD_PATH <- file.path(CACHE_DIR, "joint_cell_meta.rds")
+if (!file.exists(JOINT_MD_PATH) || params$rebuild) {
+  joint <- readRDS(file.path(params$joint_cache, "joint_LK1-6_harmony.rds"))
+  stopifnot("sample_name" %in% colnames(joint[[]]))
+  saveRDS(tibble(cell = colnames(joint), donor = as.character(joint$sample_name)), JOINT_MD_PATH)
+  rm(joint); gc(verbose = FALSE)
+}
+joint_md <- readRDS(JOINT_MD_PATH)
+joint_cells <- joint_md$cell
+cell_map <- joint_md %>% mutate(barcode = sub("-1$", "", cell), run = sub("_.*", "", cell),
+                                col_in = match(barcode, barcodes$barcode))
+
+match_tab <- cell_map %>% count(run, matched = !is.na(col_in)) %>%
+  pivot_wider(names_from = matched, values_from = n, values_fill = 0) %>%
+  rename(any_of(c(matched = "TRUE", unmatched = "FALSE"))) %>%
+  left_join(barcodes %>% mutate(run = sub("_.*", "", barcode)) %>% count(run, name = "isoform_barcodes"), by = "run") %>%
+  mutate(pct_of_isoform_barcodes_kept = round(100 * matched / isoform_barcodes, 1))
+datatable(match_tab, rownames = FALSE, options = list(dom = "t"),
+          caption = "Joint-object cells found in the isoform matrix, per run.")
+cell_map <- cell_map %>% filter(!is.na(col_in))
+```
+
+`r comma(nrow(cell_map))` of `r comma(length(joint_cells))` joint-object cells
+(`r round(100 * nrow(cell_map) / length(joint_cells), 2)`%) were found in the
+isoform matrix. The remaining
+`r comma(nrow(barcodes) - nrow(cell_map))` isoform barcodes are doublets and
+unfiltered droplets and are discarded.
+
+```{r donors}
+# Donor category (Normal / AML / Cell line) comes from the latest oncoprint
+# table, as in report 40. All donors are kept, including the cell line
+# (MOLM13); any donor missing from the table is labelled "Not in oncoprint".
+# Donors are ordered by category, then by run.
+onco_files <- sort(list.files(params$onco_dir, pattern = "^AML_cohort_oncoprint_table_.*\\.xlsx$", full.names = TRUE))
+stopifnot(length(onco_files) > 0)
+onco <- read_excel(tail(onco_files, 1), sheet = 1) %>%
+  transmute(donor = Donor_ID, category = Sample_category) %>% distinct(donor, .keep_all = TRUE)
+donor_meta <- cell_map %>% group_by(donor) %>%
+  summarise(run = paste(sort(unique(run)), collapse = ","), n_cells = n(), .groups = "drop") %>%
+  left_join(onco, by = "donor") %>%
+  mutate(category = factor(case_when(category == "Normal" ~ "Normal", category == "Cancer" ~ "AML",
+                                     category == "Cell line" ~ "Cell line", TRUE ~ "Not in oncoprint"),
+                           levels = c("Normal", "AML", "Cell line", "Not in oncoprint"))) %>%
+  arrange(category, run, donor) %>% mutate(donor = factor(donor, levels = donor))
+datatable(donor_meta, rownames = FALSE, options = list(dom = "t", pageLength = 50),
+          caption = "Donors (patients) in the matched cells.")
+```
+
+# 3. Building the count matrix
+
+```{r build_matrix}
+# The full matrix (385M entries) does not fit in memory alongside the joint
+# object, so it is streamed once through awk: only entries whose column is a
+# joint-object cell are written out, with the column index renumbered to the
+# new matrix. All isoforms are kept here so section 4 describes the data as
+# delivered; the UTR filter is applied afterwards in section 5. Cached.
+COUNTS_PATH <- file.path(CACHE_DIR, "isoform_counts_all.rds")
+row_map <- tibble(merged_id = features$merged_id, row_in = seq_len(nrow(features))) %>%
+  mutate(row_out = row_number())
+cell_map <- cell_map %>% arrange(col_in) %>% mutate(col_out = row_number())
+
+if (!file.exists(COUNTS_PATH) || params$rebuild) {
+  # The network mount can drop mid-read, and a dropped decompression would otherwise
+  # hand awk a silently truncated stream. So the gz is first copied to local
+  # disk (a failed copy stops here), and awk writes how many matrix entries it
+  # read, which must equal the entry count in the matrix header.
+  local_mtx <- tempfile(fileext = ".mtx.gz")
+  stopifnot(file.copy(file.path(params$iso_dir, "matrix.mtx.gz"), local_mtx),
+            file.size(local_mtx) == file.size(file.path(params$iso_dir, "matrix.mtx.gz")))
+  map_rows <- tempfile(fileext = ".tsv"); map_cols <- tempfile(fileext = ".tsv"); n_read_file <- tempfile()
+  fwrite(row_map %>% select(row_in, row_out), map_rows, sep = "\t", col.names = FALSE)
+  fwrite(cell_map %>% select(col_in, col_out), map_cols, sep = "\t", col.names = FALSE)
+  awk_cmd <- sprintf(
+    "gzip -dc '%s' | awk -v OFS='\\t' 'FILENAME==ARGV[1]{r[$1]=$2; next} FILENAME==ARGV[2]{c[$1]=$2; next} /^%%/{next} !hdr{hdr=1; next} {n++} ($1 in r) && ($2 in c){print r[$1], c[$2], $3} END{print n > \"%s\"}' '%s' '%s' -",
+    local_mtx, n_read_file, map_rows, map_cols)
+  trip <- fread(cmd = awk_cmd, header = FALSE, col.names = c("i", "j", "x"),
+                colClasses = c("integer", "integer", "double"))
+  n_read <- as.numeric(readLines(n_read_file))
+  if (n_read != mtx_dims[3]) stop(sprintf("Read %s of %s matrix entries: truncated input", n_read, mtx_dims[3]))
+  unlink(c(local_mtx, n_read_file))
+  counts_all <- sparseMatrix(i = trip$i, j = trip$j, x = trip$x,
+                             dims = c(nrow(row_map), nrow(cell_map)),
+                             dimnames = list(row_map$merged_id, cell_map$cell))
+  rm(trip); gc(verbose = FALSE)
+  saveRDS(counts_all, COUNTS_PATH)
+  unlink(c(map_rows, map_cols))
+}
+counts_all <- readRDS(COUNTS_PATH)
+stopifnot(identical(rownames(counts_all), row_map$merged_id), identical(colnames(counts_all), cell_map$cell))
+```
+
+The isoform matrix for the matched cells has `r comma(nrow(counts_all))`
+isoforms x `r comma(ncol(counts_all))` cells and
+`r comma(length(counts_all@x))` non-zero entries. Counts are fractional
+because the quantifier splits reads that are compatible with more than one
+isoform.
+
+# 4. Genes and isoforms: canonical vs novel
+
+## 4.0 Definitions
+
+```{r classes}
+# Hiep's categories are per transcript: each isoform is compared with the
+# canonical transcript of its own gene. From them every isoform gets one of
+# four classes. Known genes carry an Ensembl gene_id; novel genes are loci the
+# quantifier found outside the annotation (category novel_gene). Inside a
+# known gene an isoform is the gene's canonical transcript, another Ensembl
+# transcript, or a new transcript (novel == TRUE). A gene is novel only if all
+# of its isoforms are novel_gene.
+class_levels <- c("canonical", "annotated non-canonical", "novel isoform (known gene)", "novel gene")
+class_cols <- setNames(c("#1F78B4", "#A6CEE3", "#FB9A99", "#E31A1C"), class_levels)
+gene_cols <- c(known = "#1F78B4", novel = "#E31A1C")
+iso_class <- iso_class %>%
+  mutate(iso_type = factor(case_when(category == "novel_gene" ~ "novel gene",
+                                     novel ~ "novel isoform (known gene)",
+                                     category == "canonical" ~ "canonical",
+                                     TRUE ~ "annotated non-canonical"), levels = class_levels)) %>%
+  group_by(gene_id) %>% mutate(gene_type = ifelse(all(category == "novel_gene"), "novel", "known")) %>% ungroup()
+
+# Transcript lines of Hiep's GTF (coordinates and isoform_category), copied
+# to local disk first because of the unreliable mount. Cached.
+GTF_PATH <- file.path(CACHE_DIR, "gtf_transcripts.rds")
+if (!file.exists(GTF_PATH) || params$rebuild) {
+  local_gtf <- tempfile(fileext = ".gtf")
+  stopifnot(file.copy(file.path(params$iso_dir, "isoforms.gtf"), local_gtf),
+            file.size(local_gtf) == file.size(file.path(params$iso_dir, "isoforms.gtf")))
+  awk_gtf <- sprintf(
+    "awk -F'\\t' -v OFS='\\t' '$3==\"transcript\"{a=$9; tid=\"\"; ic=\"\"; if (match(a, /transcript_id \"[^\"]*\"/)) tid=substr(a, RSTART+15, RLENGTH-16); if (match(a, /isoform_category \"[^\"]*\"/)) ic=substr(a, RSTART+18, RLENGTH-19); print $1, $4, $5, $7, tid, ic}' '%s'",
+    local_gtf)
+  gtf_tx <- fread(cmd = awk_gtf, header = FALSE, sep = "\t",
+                  col.names = c("chr", "start", "end", "strand", "merged_id", "gtf_category"))
+  unlink(local_gtf)
+  saveRDS(gtf_tx, GTF_PATH)
+}
+gtf_tx <- readRDS(GTF_PATH)
+
+# One row per gene: name, class, isoform count, largest exon count of any of
+# its isoforms, number of runs it was found in, and genomic span from the GTF.
+gene_ann <- iso_class %>%
+  left_join(gtf_tx %>% distinct(merged_id, .keep_all = TRUE) %>% select(merged_id, chr, start, end, strand), by = "merged_id") %>%
+  group_by(gene_id) %>%
+  summarise(gene_name = first(gene_name), gene_type = first(gene_type), n_isoforms = n(),
+            max_exons = max(n_exons), n_batches = max(n_batches),
+            location = sprintf("%s:%s-%s(%s)", first(chr), comma(min(start)), comma(max(end)), first(strand)),
+            .groups = "drop")
+
+iso_class %>%
+  mutate(gene_id_source = ifelse(grepl("^ENSG", gene_id), "Ensembl", "new (Bambu)")) %>%
+  group_by(gene_type, gene_id_source, iso_type) %>%
+  summarise(isoforms = n(), genes = n_distinct(gene_id), .groups = "drop") %>%
+  datatable(rownames = FALSE, options = list(dom = "t"),
+            caption = "Isoform classes used below, with the number of isoforms and genes in each (all isoforms, before the UTR filter).")
+```
+
+| Class | Meaning |
+|---|---|
+| **known gene** | gene with an Ensembl `gene_id` |
+| **novel gene** | new locus, not in the annotation (Hiep's `novel_gene`); there is no canonical transcript to compare against |
+| canonical | the reference transcript of a known gene |
+| annotated non-canonical | another Ensembl transcript of a known gene (splicing, truncated, intron retention, UTR, ...) |
+| novel isoform (known gene) | a new transcript of a known gene (`novel == TRUE`, e.g. new junctions) |
+
+All numbers below are **pseudobulk** values: an isoform's counts are summed
+over all cells of a donor (patient), or over the whole cohort for "All
+donors". Gene counts are the sum of the gene's isoforms. A gene or isoform is
+**detected** in a donor when its pseudobulk count is at least
+`r params$min_counts`. **CPM** divides by the donor's total isoform counts,
+so donors with more cells or deeper sequencing become comparable; raw counts
+are shown alongside.
+
+```{r pseudobulk}
+# Pseudobulk matrices (isoforms x donors and genes x donors, plus an
+# "All donors" column) and long tables of raw counts and CPM for plotting.
+donor_f <- factor(cell_map$donor, levels = levels(donor_meta$donor))
+pb_iso <- as.matrix(counts_all %*% t(fac2sparse(donor_f)))
+pb_iso <- cbind(`All donors` = rowSums(pb_iso), pb_iso)
+G <- fac2sparse(factor(iso_class$gene_id[match(rownames(pb_iso), iso_class$merged_id)]))
+pb_gene <- as.matrix(G %*% pb_iso)
+cpm <- function(m) sweep(m, 2, colSums(m), "/") * 1e6
+donor_levels <- c("All donors", levels(donor_meta$donor))
+cat_of_donor <- c(`All donors` = "All", setNames(as.character(donor_meta$category), as.character(donor_meta$donor)))
+long_pb <- function(m, id) {
+  out <- as_tibble(m, rownames = id) %>% pivot_longer(-all_of(id), names_to = "donor", values_to = "counts")
+  out$cpm <- as.vector(t(cpm(m)))
+  out %>% mutate(category = factor(cat_of_donor[donor], levels = c("All", levels(donor_meta$category))),
+                 donor = factor(donor, levels = donor_levels), detected = counts >= params$min_counts)
+}
+gene_long <- long_pb(pb_gene, "gene_id") %>% left_join(gene_ann %>% select(gene_id, gene_type), by = "gene_id")
+iso_long <- long_pb(pb_iso, "merged_id") %>% left_join(iso_class %>% select(merged_id, iso_type), by = "merged_id")
+
+# Shared plot helpers: donors on x, split into All / Normal / AML panels.
+donor_axis <- list(facet_grid(~ category, scales = "free_x", space = "free_x"),
+                   theme(axis.text.x = element_text(angle = 45, hjust = 1), legend.position = "top"))
+dist_plot <- function(df, value, fill_var, cols, ylab) {
+  ggplot(df, aes(donor, .data[[value]], fill = .data[[fill_var]])) +
+    geom_violin(scale = "width", alpha = 0.5, linewidth = 0.2, position = position_dodge(0.85)) +
+    geom_boxplot(width = 0.2, outlier.shape = NA, linewidth = 0.3, position = position_dodge(0.85)) +
+    scale_y_log10(labels = comma) + scale_fill_manual(values = cols, name = NULL) +
+    labs(x = NULL, y = ylab) + donor_axis
+}
+```
+
+## 4.1 Gene level
+
+```{r gene_counts, fig.width = 13, fig.height = 9}
+# Detected genes per donor, split into known and novel, and the percentage of
+# detected genes that are novel.
+det_gene <- gene_long %>% filter(detected) %>% count(donor, category, gene_type)
+pct_gene <- det_gene %>% group_by(donor, category) %>%
+  summarise(pct_novel = 100 * sum(n[gene_type == "novel"]) / sum(n), .groups = "drop")
+p_n <- ggplot(det_gene, aes(donor, n, fill = gene_type)) + geom_col() +
+  scale_fill_manual(values = gene_cols, name = NULL) + scale_y_continuous(labels = comma) +
+  labs(x = NULL, y = sprintf("Detected genes (pseudobulk >= %d)", params$min_counts)) + donor_axis
+p_pct <- ggplot(pct_gene, aes(donor, pct_novel)) + geom_col(fill = gene_cols[["novel"]]) +
+  geom_text(aes(label = sprintf("%.1f", pct_novel)), vjust = -0.3, size = 3) +
+  labs(x = NULL, y = "% of detected genes that are novel") + donor_axis
+p_n / p_pct
+```
+
+```{r gene_dist, fig.width = 14, fig.height = 11}
+# Expression distribution of detected genes, known vs novel: raw pseudobulk
+# counts (top) and CPM (bottom), log10 y axis.
+gd <- gene_long %>% filter(detected)
+dist_plot(gd, "counts", "gene_type", gene_cols, "Pseudobulk counts per gene") /
+  dist_plot(gd, "cpm", "gene_type", gene_cols, "CPM per gene")
+```
+
+## 4.2 Isoform level
+
+```{r iso_counts, fig.width = 13, fig.height = 13}
+# Detected isoforms per donor by class, the percentage that are novel (novel
+# isoforms of known genes plus isoforms of novel genes), and the share of each
+# donor's total counts that each class carries (all isoforms, not only detected).
+det_iso <- iso_long %>% filter(detected) %>% count(donor, category, iso_type)
+pct_iso <- det_iso %>% group_by(donor, category) %>%
+  summarise(pct_novel = 100 * sum(n[iso_type %in% c("novel isoform (known gene)", "novel gene")]) / sum(n), .groups = "drop")
+share_iso <- iso_long %>% group_by(donor, category, iso_type) %>% summarise(counts = sum(counts), .groups = "drop_last") %>%
+  mutate(frac = counts / sum(counts)) %>% ungroup()
+p_n <- ggplot(det_iso, aes(donor, n, fill = iso_type)) + geom_col() +
+  scale_fill_manual(values = class_cols, name = NULL) + scale_y_continuous(labels = comma) +
+  labs(x = NULL, y = sprintf("Detected isoforms (pseudobulk >= %d)", params$min_counts)) + donor_axis
+p_pct <- ggplot(pct_iso, aes(donor, pct_novel)) + geom_col(fill = class_cols[["novel gene"]]) +
+  geom_text(aes(label = sprintf("%.1f", pct_novel)), vjust = -0.3, size = 3) +
+  labs(x = NULL, y = "% of detected isoforms that are novel") + donor_axis
+p_share <- ggplot(share_iso, aes(donor, frac, fill = iso_type)) + geom_col() +
+  scale_fill_manual(values = class_cols, name = NULL) + scale_y_continuous(labels = percent) +
+  labs(x = NULL, y = "Share of the donor's counts") + donor_axis
+p_n / p_pct / p_share
+```
+
+```{r iso_dist, fig.width = 15, fig.height = 11}
+# Expression distribution of detected isoforms by class: raw pseudobulk
+# counts (top) and CPM (bottom), log10 y axis.
+idd <- iso_long %>% filter(detected)
+dist_plot(idd, "counts", "iso_type", class_cols, "Pseudobulk counts per isoform") /
+  dist_plot(idd, "cpm", "iso_type", class_cols, "CPM per isoform")
+```
+
+```{r donor_table}
+# One row per donor with the numbers behind the plots above.
+wide_n <- function(df, var, suffix) df %>% filter(donor != "All donors") %>% mutate(donor = as.character(donor)) %>%
+  select(donor, all_of(var), n) %>% pivot_wider(names_from = all_of(var), values_from = n, values_fill = 0,
+                                                names_glue = paste0("{", var, "}", suffix))
+novel_share <- share_iso %>% filter(donor != "All donors") %>% group_by(donor = as.character(donor)) %>%
+  summarise(pct_counts_novel = round(100 * sum(frac[iso_type %in% c("novel isoform (known gene)", "novel gene")]), 2), .groups = "drop")
+donor_meta %>% mutate(donor = as.character(donor)) %>%
+  left_join(tibble(donor = colnames(pb_iso)[-1], total_counts = round(colSums(pb_iso)[-1])), by = "donor") %>%
+  left_join(wide_n(det_gene, "gene_type", " genes"), by = "donor") %>%
+  left_join(pct_gene %>% transmute(donor = as.character(donor), pct_genes_novel = round(pct_novel, 2)), by = "donor") %>%
+  left_join(wide_n(det_iso, "iso_type", " isoforms"), by = "donor") %>%
+  left_join(pct_iso %>% transmute(donor = as.character(donor), pct_isoforms_novel = round(pct_novel, 2)), by = "donor") %>%
+  left_join(novel_share, by = "donor") %>%
+  { fwrite(., file.path(TAB_DIR, "donor_gene_isoform_summary.tsv"), sep = "\t"); . } %>%
+  datatable(rownames = FALSE, extensions = "Buttons", options = list(dom = "Bt", buttons = "csv", pageLength = 50, scrollX = TRUE),
+            caption = "Per-donor summary: detected genes and isoforms (pseudobulk >= threshold), % novel, and % of counts from novel isoforms/genes.")
+```
+
+## 4.3 How expressed are the novel genes?
+
+```{r novel_expr, fig.width = 13, fig.height = 10}
+# Per gene across the whole cohort: CPM, percentage of cells in which any of
+# its isoforms has a count (computed in blocks of 10,000 cells to keep memory
+# low), number of donors in which it is detected, and whether it is
+# mono-exonic (no isoform with more than one exon), a common trait of
+# spurious novel loci.
+n_expr <- numeric(nrow(G))
+for (idx in split(seq_len(ncol(counts_all)), ceiling(seq_len(ncol(counts_all)) / 10000))) {
+  n_expr <- n_expr + rowSums((G %*% counts_all[, idx, drop = FALSE]) > 0)
+}
+gene_ann <- gene_ann %>%
+  left_join(tibble(gene_id = rownames(pb_gene), total_counts = pb_gene[, "All donors"],
+                   total_cpm = cpm(pb_gene)[, "All donors"], pct_cells = 100 * n_expr / ncol(counts_all),
+                   n_donors_detected = rowSums(pb_gene[, -1, drop = FALSE] >= params$min_counts)), by = "gene_id") %>%
+  mutate(mono_exonic = max_exons == 1)
+ge <- gene_ann %>% filter(total_counts > 0) %>% arrange(gene_type == "novel")
+p_sc <- ggplot(ge, aes(total_cpm, pct_cells, colour = gene_type)) + geom_point(size = 0.4, alpha = 0.4) +
+  scale_x_log10(labels = comma) + scale_y_log10() + scale_colour_manual(values = gene_cols, name = NULL) +
+  labs(x = "Cohort CPM", y = "% of cells expressing", title = "Expression vs breadth, every gene") +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1)))
+p_den <- ggplot(ge %>% filter(total_counts >= params$min_counts), aes(total_cpm, fill = gene_type)) +
+  geom_density(alpha = 0.5) + scale_x_log10(labels = comma) + scale_fill_manual(values = gene_cols, name = NULL) +
+  labs(x = "Cohort CPM (detected genes)", y = "Density", title = "Expression of detected genes")
+p_don <- ggplot(ge %>% filter(total_counts >= params$min_counts), aes(n_donors_detected, fill = gene_type)) +
+  geom_bar(aes(y = after_stat(prop), group = gene_type), position = "dodge") +
+  scale_fill_manual(values = gene_cols, name = NULL) + scale_y_continuous(labels = percent) +
+  labs(x = "Number of donors in which the gene is detected", y = "Share of genes", title = "Donor-specific or shared?")
+p_mono <- ge %>% filter(total_counts >= params$min_counts) %>% group_by(gene_type) %>%
+  summarise(pct_mono = 100 * mean(mono_exonic), n = n(), .groups = "drop") %>%
+  ggplot(aes(gene_type, pct_mono, fill = gene_type)) + geom_col() +
+  geom_text(aes(label = sprintf("%.1f%%\n(n = %s)", pct_mono, comma(n))), vjust = -0.2, size = 3.2) +
+  scale_fill_manual(values = gene_cols, guide = "none") + scale_y_continuous(expand = expansion(mult = c(0, 0.25))) +
+  labs(x = NULL, y = "% mono-exonic", title = "Mono-exonic detected genes")
+(p_sc | p_den) / (p_don | p_mono)
+```
+
+```{r novel_top}
+# The 50 most expressed novel genes, with location (GTF) and support.
+gene_ann %>% filter(gene_type == "novel") %>% arrange(desc(total_cpm)) %>% head(50) %>%
+  transmute(gene_id, location, n_isoforms, max_exons, n_batches, n_donors_detected,
+            total_counts = round(total_counts), cpm = signif(total_cpm, 3), pct_cells = round(pct_cells, 2)) %>%
+  datatable(rownames = FALSE, options = list(pageLength = 10, scrollX = TRUE),
+            caption = "Top 50 novel genes by cohort CPM. n_batches: number of runs (LK1-6) in which the locus was assembled.")
+fwrite(gene_ann, file.path(TAB_DIR, "gene_annotation_expression.tsv"), sep = "\t")
+rm(G, pb_iso, pb_gene, gene_long, iso_long, gd, idd); gc(verbose = FALSE)
+```
+
+`r sum(gene_ann$gene_type == "novel" & gene_ann$total_counts >= params$min_counts)`
+novel genes are detected in the cohort pseudobulk, against
+`r comma(sum(gene_ann$gene_type == "known" & gene_ann$total_counts >= params$min_counts))`
+known genes. Median cohort CPM of detected novel genes is
+`r signif(median(gene_ann$total_cpm[gene_ann$gene_type == "novel" & gene_ann$total_counts >= params$min_counts]), 3)`
+vs `r signif(median(gene_ann$total_cpm[gene_ann$gene_type == "known" & gene_ann$total_counts >= params$min_counts]), 3)`
+for known genes.
+
+## 4.4 GTF consistency check
+
+```{r gtf_check}
+# Every transcript in the GTF should be a merged isoform in the
+# classification table, with the same category, and vice versa.
+gtf_chk <- iso_class %>% select(merged_id, category) %>%
+  full_join(gtf_tx %>% distinct(merged_id, .keep_all = TRUE) %>% select(merged_id, gtf_category), by = "merged_id") %>%
+  mutate(status = case_when(is.na(gtf_category) ~ "in table, not in GTF",
+                            is.na(category) ~ "in GTF, not in table",
+                            category == gtf_category ~ "category matches",
+                            TRUE ~ "category differs"))
+gtf_chk %>% count(status) %>%
+  datatable(rownames = FALSE, options = list(dom = "t"),
+            caption = sprintf("GTF transcripts: %s lines, %s duplicated transcript_ids.",
+                              comma(nrow(gtf_tx)), comma(sum(duplicated(gtf_tx$merged_id)))))
+if (any(gtf_chk$status != "category matches"))
+  gtf_chk %>% filter(status != "category matches") %>% count(status, category, gtf_category) %>%
+    datatable(rownames = FALSE, options = list(pageLength = 10), caption = "Mismatches")
+```
+
+# 5. Isoform categories and the UTR filter
+
+```{r categories, fig.height = 5}
+# Isoforms in params$drop_categories differ from the canonical transcript only
+# in the UTR, so they add no coding-sequence information and are dropped.
+iso_class <- iso_class %>% mutate(keep = !category %in% params$drop_categories)
+cat_tab <- iso_class %>% count(category, novel, keep) %>%
+  mutate(status = ifelse(novel, "novel", "annotated"))
+ggplot(cat_tab, aes(x = reorder(category, n, sum), y = n, fill = status, alpha = keep)) +
+  geom_col() + coord_flip() +
+  scale_alpha_manual(values = c(`TRUE` = 1, `FALSE` = 0.3), labels = c(`TRUE` = "kept", `FALSE` = "dropped"), name = NULL) +
+  scale_fill_manual(values = c(annotated = "#1F78B4", novel = "#E31A1C"), name = NULL) +
+  scale_y_continuous(labels = comma) +
+  labs(x = NULL, y = "Merged isoforms", title = "Isoform categories relative to the gene's canonical transcript")
+cat_tab %>% select(-status) %>%
+  pivot_wider(names_from = novel, values_from = n, values_fill = 0, names_prefix = "novel_") %>%
+  arrange(desc(keep), category) %>%
+  datatable(rownames = FALSE, options = list(dom = "t", pageLength = 20))
+
+# The assay matrix: all isoforms minus the dropped categories.
+counts <- counts_all[iso_class$keep[match(rownames(counts_all), iso_class$merged_id)], ]
+rm(counts_all); gc(verbose = FALSE)
+```
+
+`r comma(sum(!iso_class$keep))` isoforms in the categories
+`r paste(params$drop_categories, collapse = ", ")` are dropped, leaving
+`r comma(sum(iso_class$keep))` isoforms. The filtered matrix has
+`r comma(nrow(counts))` isoforms x `r comma(ncol(counts))` cells and
+`r comma(length(counts@x))` non-zero entries.
+
+# 6. Per-cell isoform QC
+
+```{r cell_qc, fig.height = 9}
+# Isoform library size and number of detected isoforms per cell, by run, and
+# how much of each cell's isoform signal comes from each category.
+cell_qc <- tibble(cell = colnames(counts), run = sub("_.*", "", colnames(counts)),
+                  nCount_isoform = colSums(counts), nFeature_isoform = diff(counts@p))
+cat_of_row <- iso_class$category[match(rownames(counts), iso_class$merged_id)]
+cat_counts <- as.matrix(fac2sparse(factor(cat_of_row)) %*% counts)
+cat_frac <- as_tibble(t(cat_counts), rownames = "cell") %>%
+  mutate(run = sub("_.*", "", cell)) %>%
+  pivot_longer(-c(cell, run), names_to = "category", values_to = "counts") %>%
+  group_by(run, category) %>% summarise(counts = sum(counts), .groups = "drop_last") %>%
+  mutate(frac = counts / sum(counts)) %>% ungroup()
+
+p1 <- ggplot(cell_qc, aes(run, nCount_isoform, fill = run)) + geom_violin(scale = "width") +
+  geom_boxplot(width = 0.15, outlier.shape = NA, fill = "white") +
+  scale_y_log10(labels = comma) + scale_fill_manual(values = run_cols, guide = "none") +
+  labs(x = NULL, y = "Isoform counts per cell")
+p2 <- ggplot(cell_qc, aes(run, nFeature_isoform, fill = run)) + geom_violin(scale = "width") +
+  geom_boxplot(width = 0.15, outlier.shape = NA, fill = "white") +
+  scale_y_log10(labels = comma) + scale_fill_manual(values = run_cols, guide = "none") +
+  labs(x = NULL, y = "Detected isoforms per cell")
+p3 <- ggplot(cat_frac, aes(run, frac, fill = category)) + geom_col() +
+  scale_fill_brewer(palette = "Paired") + scale_y_continuous(labels = percent) +
+  labs(x = NULL, y = "Share of isoform counts", fill = "Category")
+(p1 | p2) / p3
+
+cell_qc %>% group_by(run) %>%
+  summarise(cells = n(), median_counts = round(median(nCount_isoform)),
+            median_isoforms = median(nFeature_isoform), .groups = "drop") %>%
+  datatable(rownames = FALSE, options = list(dom = "t"))
+```
+
+# 7. Isoforms per gene
+
+```{r per_gene, fig.height = 5}
+# For every gene, how many of its kept isoforms are detected (summed counts
+# >= 10 across the whole dataset). Genes with two or more detected isoforms
+# are the ones where isoform-level analysis can add something over genes.
+iso_tot <- tibble(merged_id = rownames(counts), total = rowSums(counts)) %>%
+  left_join(iso_class %>% select(merged_id, gene_id, gene_name, category, novel), by = "merged_id")
+gene_iso <- iso_tot %>% filter(total >= 10) %>% count(gene_id, name = "n_isoforms")
+ggplot(gene_iso, aes(pmin(n_isoforms, 15))) + geom_bar(fill = "#1F78B4") +
+  scale_x_continuous(breaks = 1:15, labels = c(1:14, "15+")) + scale_y_continuous(labels = comma) +
+  labs(x = "Detected isoforms per gene (total counts >= 10)", y = "Genes")
+fwrite(iso_tot, file.path(TAB_DIR, "isoform_totals.tsv"), sep = "\t")
+```
+
+`r comma(sum(iso_tot$total >= 10))` isoforms from
+`r comma(nrow(gene_iso))` genes reach at least 10 counts across the dataset;
+`r comma(sum(gene_iso$n_isoforms >= 2))` genes have two or more detected
+isoforms.
+
+# 8. Adding the isoform assay to the joint object
+
+```{r add_assay}
+# The isoform counts go into a new "isoform" assay (log-normalised in the
+# data layer); the RNA assay and all reductions are untouched. Seurat
+# features cannot contain underscores, which merged_ids do not use, so the
+# feature names match isoform_classification.tsv exactly. Isoform cell QC
+# columns are added to the cell metadata, and the per-isoform annotation is
+# stored as the assay's feature metadata.
+OBJ_PATH <- file.path(OUT_DIR, "joint_LK1-6_harmony_isoform.rds")
+if (!file.exists(OBJ_PATH) || params$rebuild) {
+  joint <- readRDS(file.path(params$joint_cache, "joint_LK1-6_harmony.rds"))
+  # Cells not in the isoform matrix (if any) get all-zero isoform columns so
+  # the assay covers the whole object.
+  missing <- setdiff(colnames(joint), colnames(counts))
+  if (length(missing)) counts <- cbind(counts, Matrix(0, nrow(counts), length(missing), sparse = TRUE,
+                                                      dimnames = list(rownames(counts), missing)))
+  counts <- counts[, colnames(joint)]
+  stopifnot(!any(grepl("_", rownames(counts))))
+  joint[["isoform"]] <- CreateAssay5Object(counts = counts)
+  joint <- NormalizeData(joint, assay = "isoform", verbose = FALSE)
+  joint$nCount_isoform <- colSums(counts); joint$nFeature_isoform <- diff(counts@p)
+  feat_md <- iso_class %>% filter(keep) %>% select(-keep) %>%
+    column_to_rownames("merged_id")
+  joint[["isoform"]] <- AddMetaData(joint[["isoform"]], metadata = feat_md[rownames(joint[["isoform"]]), ])
+  DefaultAssay(joint) <- "RNA"
+  saveRDS(joint, OBJ_PATH)
+} else {
+  joint <- readRDS(OBJ_PATH)
+}
+joint
+```
+
+```{r umap_qc, fig.height = 5}
+# Sanity check on the stored object: isoform library size on the joint UMAP
+# should track the RNA library size rather than show run-specific patches.
+FeaturePlot(joint, features = c("nCount_isoform", "nCount_RNA"), reduction = "umap",
+            order = TRUE, raster = TRUE) & scale_colour_viridis_c(trans = "log10")
+```
+
+# Conclusions
+
+- The `isoform` assay is in
+  `r file.path(OUT_DIR, "joint_LK1-6_harmony_isoform.rds")`: counts in the
+  `counts` layer, log-normalised values in `data`, isoform annotation
+  (gene, canonical transcript, category, novel flag) as feature metadata.
+- Isoforms whose only difference from the canonical transcript is in the UTR
+  are excluded; differential isoform analysis is for a follow-up report.
+
+```{r session}
+sessionInfo()
+```

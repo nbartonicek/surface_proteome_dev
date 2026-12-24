@@ -1,0 +1,10 @@
+# The build context is the whole amgen project (tens of GB). Send only what
+# the image needs: everything is ignored, then the app and the exported data
+# files are let back in (the export's cache/ subfolder stays out).
+*
+!scripts/apps/candidate_explorer/app.R
+!results/candidate_app/*.rds
+!results/candidate_app/*.h5
+# macOS writes "._<name>" sidecar files on the SMB share; they would match
+# *.rds above, so they are ignored again (later lines win).
+**/._*

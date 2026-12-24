@@ -1,0 +1,70 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "shinycell-chat.fullname" . }}
+  labels: {{- include "shinycell-chat.labels" . | nindent 4 }}
+spec:
+  type: {{ .Values.service.type }}
+  ports:
+    - port: {{ .Values.service.port }}
+      targetPort: http
+      protocol: TCP
+      name: http
+  selector: {{- include "shinycell-chat.selectorLabels" . | nindent 4 }}
+---
+{{- if .Values.route.enabled }}
+# OpenShift/OKD Route. Shiny needs sticky sessions: each browser session holds a
+# websocket to one pod, so round-robin across replicas breaks the app.
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: {{ include "shinycell-chat.fullname" . }}
+  labels: {{- include "shinycell-chat.labels" . | nindent 4 }}
+  annotations:
+    haproxy.router.openshift.io/timeout: 1h          # long-lived websockets
+    haproxy.router.openshift.io/balance: source
+    haproxy.router.openshift.io/disable_cookies: "false"
+spec:
+  {{- if .Values.route.host }}
+  host: {{ .Values.route.host }}
+  {{- end }}
+  to:
+    kind: Service
+    name: {{ include "shinycell-chat.fullname" . }}
+  port:
+    targetPort: http
+  {{- with .Values.route.tls }}
+  tls: {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}
+---
+{{- if .Values.ingress.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "shinycell-chat.fullname" . }}
+  labels: {{- include "shinycell-chat.labels" . | nindent 4 }}
+  annotations:
+    nginx.ingress.kubernetes.io/affinity: cookie
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    {{- with .Values.ingress.annotations }}{{- toYaml . | nindent 4 }}{{- end }}
+spec:
+  {{- with .Values.ingress.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  {{- with .Values.ingress.tls }}
+  tls: {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    - host: {{ .Values.ingress.host }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "shinycell-chat.fullname" . }}
+                port:
+                  number: {{ .Values.service.port }}
+{{- end }}

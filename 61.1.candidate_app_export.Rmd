@@ -1,0 +1,484 @@
+---
+title: "Candidate explorer: data export for the Shiny app"
+subtitle: "Precomputed gene, CITE-seq and isoform summaries behind apps/candidate_explorer (script 61's score, interactive)"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  # Script 61's per-gene table (components, raw values, controls) and the
+  # inputs it was built from.
+  s61_table: "../results/candidate_prioritisation/tables/candidate_ranking_all_genes.csv"
+  r50_dir: "../results/report_261009"
+  slim_dir: "../results/joint_umap/cache"
+  runs: !r paste0("LK", 1:6)
+  # BoneMarrowMap projected UMAP (umap_projected of the per-run objects),
+  # cached by script 40 for every cell.
+  proj_coords: "../results/cohort_biotin_tp53/cache/projected_umap_coords.rds"
+  # Joint DSB (all runs normalised together, no clipping; script 55), the
+  # adopted CITE normalisation.
+  joint_dsb: "../results/joint_dsb_noclip/joint_dsb_noclip_matrix.rds"
+  annot_dir: "../annotation"
+  gtf: "../annotation/refdata-gex-GRCh38-2024-A/genes/genes.gtf.gz"
+  # Isoforms: script 46's full matrix and classification; script 51's
+  # AML-only novel isoforms.
+  iso_dir: "../results/isoforms"
+  iso_cache: "../results/isoform_qc/cache"
+  iso_table: "../results/novel_isoforms_surface/tables/aml_only_novel_isoforms.csv"
+  out_dir: "../results/candidate_app"
+  exclude_donors: !r c("HBDN498-TP53", "AWEI486", "MOLM13", "normal-CD34-01")
+  expected_normals: !r c("normal-01", "normal-02", "HBDN557", "HBDN619", "HBDN601")
+  biotin_failed_runs: !r c("LK1", "LK2")
+  # Cells kept per cell for the app's UMAPs (fixed random subsample, so the
+  # per-cell file stays small): stem/progenitor cells (script 50's UMAP) and
+  # other cohort cells (projected UMAP only).
+  n_sp_display: 30000
+  n_other_display: 30000
+  # Detection thresholds offered by the app: a cell "expresses" a gene at
+  # >= k counts (UMIs). k = 1 is script 61's rule. Penetrance, absence and
+  # the dot plot sizes are precomputed for each k.
+  detect_k: !r c(1, 2, 3, 5)
+  # Same floors as script 61: a donor x AML group needs pb_min_cells for the
+  # penetrance; a normal mature cell type needs mature_min_cells (pooled).
+  pb_min_cells: 10
+  mature_min_cells: 20
+  # A donor x cell type gets a dot from this many cells (script 50.1).
+  dot_min_cells: 10
+  rebuild: FALSE
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE, fig.width = 10, fig.height = 7, dpi = 150)
+
+# Packages: Seurat/SeuratObject to read the slim objects' counts layer;
+# Matrix for sparse sums; rhdf5 (new in this project) to write the per-cell
+# counts as one compressed file the app reads one gene at a time.
+suppressPackageStartupMessages({
+  library(Seurat); library(SeuratObject); library(Matrix); library(rhdf5)
+  library(dplyr); library(tidyr); library(tibble); library(purrr); library(stringr)
+  library(data.table); library(knitr); library(scales)
+})
+set.seed(611)
+
+OUT_DIR <- params$out_dir; CACHE_DIR <- file.path(OUT_DIR, "cache")
+for (d in c(OUT_DIR, CACHE_DIR)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+source("lab_archives/7.Benchmarking-cell_type_annotation/00.celltype_palette.R")
+AML_GROUPS <- c("TP53 HSC", "FLT3 HSC", "FLT3 GMP", "KRAS GMP")
+
+# Writes an R object to the share via local disk and checks the size: the
+# bioinf_scratch mount has truncated direct writes before.
+save_checked <- function(x, name) {
+  tmp <- tempfile(fileext = ".rds"); saveRDS(x, tmp)
+  copy_checked(tmp, file.path(OUT_DIR, name)); unlink(tmp)
+}
+# Copies a local file to the share without ever leaving a broken file in
+# place: it is copied under a ".partial" name, its size checked, and only
+# then renamed over the old file (a rename on the same share is atomic). A
+# dropped mount mid-copy leaves the previous version intact for the app.
+copy_checked <- function(src, dest) {
+  part <- paste0(dest, ".partial"); unlink(part)
+  ok <- file.copy(src, part, overwrite = TRUE) && file.size(part) == file.size(src)
+  if (!ok) { unlink(part); stop("Copy to the share failed or was truncated: ", dest) }
+  stopifnot(file.rename(part, dest))
+  invisible(dest)
+}
+```
+
+```{r legends, include=FALSE}
+# Numbered table legends (no figures in this report), as in scripts 57 and 61.
+LEG <- list(); TAB_ORDER <- c("cells", "thresholds", "cite", "isoforms", "files")
+tab_n <- 0
+tabcap <- function(key) {
+  tab_n <<- tab_n + 1
+  if (!isTRUE(match(key, TAB_ORDER) == tab_n)) stop("Table order drifted at ", key)
+  sprintf("**Table %d.** %s", tab_n, paste(LEG[[key]], collapse = " "))
+}
+EXCL <- "Script 50 cohort (HBDN498-TP53, AWEI486, MOLM13 and normal-CD34-01 excluded; 19 donors, 5 normal, 14 AML)."
+```
+
+# Aim
+
+Write the data the candidate explorer app (`scripts/apps/candidate_explorer`) needs.
+The app has to start in seconds from the share, so it never opens a Seurat object or
+the isoform matrix. Everything here is precomputed:
+
+- **Gene table:** script 61's components and raw values, plus the moderated t of each
+  of script 50's four contrasts, so the app can recompute the score for any weights
+  and any subset of contrasts or groups.
+- **RNA per donor x cell type (whole marrow):** % of cells expressing and mean
+  log-normalised expression, for the dot plots (as in script 50.1 section 4).
+- **Detection thresholds:** penetrance (per AML group), absence (per normal mature cell
+  type) and dot sizes, with a cell counted as expressing at >= k counts, for k =
+  `r paste(params$detect_k, collapse = ", ")`. k = 1 is script 61's rule. The app
+  switches between them.
+- **RNA per cell** for a fixed subsample of cells, for the stem/progenitor UMAP (script
+  50) and the BoneMarrowMap projected UMAP. This is one HDF5 file, read one gene at a
+  time.
+- **CITE-seq (joint DSB):** the same per donor x cell type summaries and per-cell
+  values, for every gene with an antibody on the panel.
+- **Isoforms:** per isoform, counts and % of cells per donor x cell type, and per
+  population (AML groups and normal references) for the isoform usage plot of script
+  51.1.
+
+# Conclusions
+
+*Data export only; no conclusions.*
+
+# 1. Cohort and display cells
+
+```{r cohort}
+# Script 50's cohort, groups and donor order; hard checks on the exclusions.
+md_all <- readRDS(file.path(params$r50_dir, "cache", "cohort_cells_md.rds")) %>%
+  mutate(cell = as.character(cell), donor = as.character(donor), celltype = as.character(celltype),
+         genotype_group = as.character(genotype_group), run = as.character(run))
+dm <- readRDS(file.path(params$r50_dir, "cache", "cohort_donor_meta.rds"))
+g50 <- readRDS(file.path(params$r50_dir, "cache", "named_group_cells.rds"))$cells %>%
+  mutate(cell = as.character(cell), group = as.character(group), pb_group = as.character(pb_group))
+stopifnot(!any(md_all$donor %in% params$exclude_donors),
+          setequal(unique(md_all$donor[md_all$category == "Normal"]), params$expected_normals),
+          all(g50$cell %in% md_all$cell))
+
+# Coordinates: script 50's stem/progenitor UMAP and the projected UMAP.
+sp_um <- read.csv(file.path(params$r50_dir, "tables", "stem_progenitor_umap_cells.csv")) %>% select(cell, UMAP1, UMAP2)
+proj <- readRDS(params$proj_coords)
+stopifnot(all(md_all$cell %in% proj$cell), all(g50$cell %in% sp_um$cell))
+
+# Normal GMP reference as in scripts 50 / 50.1 / 61 (normal-donor Early/Late
+# GMP in the compartment, not normal HSC).
+g50 <- g50 %>% mutate(is_normal_gmp = category == "Normal" & celltype %in% c("Early GMP", "Late GMP") &
+                        (is.na(pb_group) | pb_group != "normal HSC"))
+
+# Per-cell table for the app: every cohort cell, with its group and both
+# coordinate sets; `display` = in the fixed subsample.
+cells <- md_all %>% select(cell, donor, run, category, genotype_group, celltype) %>%
+  left_join(g50 %>% select(cell, sp_group = group, pb_group, is_normal_gmp), by = "cell") %>%
+  left_join(sp_um, by = "cell") %>% left_join(proj, by = "cell") %>%
+  mutate(in_sp = !is.na(UMAP1))
+sp_pick <- sample(cells$cell[cells$in_sp], min(params$n_sp_display, sum(cells$in_sp)))
+other_pick <- sample(cells$cell[!cells$in_sp], min(params$n_other_display, sum(!cells$in_sp)))
+cells <- cells %>% mutate(display = cell %in% c(sp_pick, other_pick))
+
+# Donor x cell type units for the dot plots and the mature cell types (all
+# cohort cells), and donor x AML group units for the penetrance (script 50's
+# genotype-matched pb_group, as script 61).
+cells$unit <- paste(cells$donor, cells$celltype, sep = "||")
+cells$tunit <- ifelse(cells$pb_group %in% AML_GROUPS, paste(cells$pb_group, cells$donor, sep = "||"), NA_character_)
+
+LEG[["cells"]] <- c("Cells in the cohort and in the app's display subsample.",
+  sprintf("Display = %s random stem/progenitor cells (script 50 UMAP) and %s random other cohort cells (projected UMAP only), seed 611.",
+          comma(length(sp_pick)), comma(length(other_pick))),
+  "Dot plots use every cohort cell; only the UMAPs use the subsample.", EXCL)
+kable(cells %>% group_by(category, in_stem_progenitor_umap = in_sp) %>% summarise(cells = n(), display = sum(display), .groups = "drop"),
+      format.args = list(big.mark = ","), caption = tabcap("cells"))
+```
+
+# 2. Gene table
+
+```{r genes}
+# Script 61's table, plus the moderated t of every contrast (NA = not
+# tested there) so the app can rebuild the target component from any subset
+# of contrasts.
+# Script 61 already writes t_<contrast> with untested = 0 (for its pattern
+# metrics); they are replaced by the raw t with NA = untested, which the app
+# needs to tell "not tested" from "t = 0".
+genes <- read.csv(params$s61_table) %>% as_tibble() %>% select(-starts_with("t_"))
+de <- readRDS(file.path(params$r50_dir, "cache", "pseudobulk_DE_vs_normal.rds"))
+tmat <- bind_rows(de) %>% select(gene, contrast, t) %>% pivot_wider(names_from = contrast, values_from = t)
+genes <- genes %>% left_join(tmat %>% rename_with(~ paste0("t_", str_replace_all(.x, " ", "_")), -gene), by = "gene")
+GENES <- genes$gene
+cat(sprintf("%s genes in script 61's table\n", comma(length(GENES))))
+```
+
+# 3. RNA: per donor x cell type and per cell
+
+```{r rna}
+# Per run (slim object, raw counts): library size per cell over all genes;
+# for the scored genes, per unit the summed counts, cells with a count and
+# summed log-normalised expression (log1p(count / library x 1e4), Seurat's
+# LogNormalize); and the raw counts of the display cells. One run in memory
+# at a time. Cached on the gene and cell sets.
+RNA_PATH <- file.path(CACHE_DIR, "rna_parts.rds")
+rna <- if (file.exists(RNA_PATH) && !params$rebuild) readRDS(RNA_PATH) else NULL
+if (is.null(rna) || !identical(rna$genes, GENES) || !identical(rna$cells, cells$cell) || !identical(rna$k, params$detect_k)) {
+  parts <- map(params$runs, function(r) {
+    o <- readRDS(file.path(params$slim_dir, paste0("slim_", r, ".rds")))
+    cnt <- LayerData(o, assay = "RNA", layer = "counts"); rm(o); invisible(gc(verbose = FALSE))
+    colnames(cnt) <- paste(r, colnames(cnt), sep = "_")
+    cr <- cells %>% filter(cell %in% colnames(cnt))
+    cnt <- cnt[, cr$cell, drop = FALSE]
+    lib <- Matrix::colSums(cnt)
+    # The slim objects drop genes with no counts in that run (e.g. Y genes in
+    # an all-female run); those genes are added back as zero rows, as script
+    # 61 does, so every run has the same rows in the same order.
+    miss <- setdiff(GENES, rownames(cnt))
+    if (length(miss)) cnt <- rbind(cnt, Matrix::sparseMatrix(i = integer(0), j = integer(0), x = numeric(0), dims = c(length(miss), ncol(cnt)),
+                                                             dimnames = list(miss, colnames(cnt))))
+    cnt <- cnt[GENES, , drop = FALSE]
+    # Log-normalised copy: the non-zero values of each column divided by
+    # that cell's library (diff(p) = non-zeros per column).
+    ln <- cnt; ln@x <- log1p(ln@x / rep(lib, diff(ln@p)) * 1e4)
+    uf <- factor(cr$unit)
+    K <- Matrix::sparseMatrix(i = seq_along(uf), j = as.integer(uf), x = 1, dims = c(length(uf), nlevels(uf)), dimnames = list(NULL, levels(uf)))
+    # Cells with >= k counts per unit, for every detection threshold k
+    # (cnt >= k keeps the matrix sparse for k >= 1); same for the donor x
+    # AML group units, when the run has any.
+    ks <- set_names(params$detect_k, paste0("k", params$detect_k))
+    ts <- !is.na(cr$tunit)
+    Pt <- NULL; nt <- NULL
+    if (any(ts)) {
+      tf <- factor(cr$tunit[ts])
+      Kt <- Matrix::sparseMatrix(i = seq_along(tf), j = as.integer(tf), x = 1, dims = c(length(tf), nlevels(tf)), dimnames = list(NULL, levels(tf)))
+      Pt <- map(ks, ~ as.matrix(((cnt[, ts, drop = FALSE] >= .x) * 1) %*% Kt)); nt <- setNames(Matrix::colSums(Kt), colnames(Kt))
+    }
+    list(P = map(ks, ~ as.matrix(((cnt >= .x) * 1) %*% K)), Pt = Pt, nt = nt, L = as.matrix(ln %*% K), n = setNames(Matrix::colSums(K), colnames(K)),
+         lib = setNames(lib, cr$cell), disp = cnt[, cr$display, drop = FALSE])
+  })
+  # Units are donor-specific and each donor sits in one run, but units are
+  # summed across runs anyway (rowsum on the transpose) to be safe. A run
+  # without AML group cells contributes NULL, which compact() drops.
+  comb_m <- function(ms) { M <- do.call(cbind, compact(ms)); t(rowsum(t(M), colnames(M))) }
+  sum_named <- function(v) { x <- unlist(unname(compact(v))); tapply(x, names(x), sum) }
+  kn <- paste0("k", params$detect_k)
+  rna <- list(genes = GENES, cells = cells$cell, k = params$detect_k,
+              P = map(set_names(kn), function(k) comb_m(map(parts, ~ .x$P[[k]]))),
+              Pt = map(set_names(kn), function(k) comb_m(map(parts, ~ .x$Pt[[k]]))),
+              L = comb_m(map(parts, "L")), n = sum_named(map(parts, "n")), nt = sum_named(map(parts, "nt")),
+              lib = unlist(unname(map(parts, "lib"))), disp = do.call(cbind, map(parts, "disp")))
+  rm(parts); invisible(gc(verbose = FALSE))
+  saveRDS(rna, RNA_PATH)
+}
+stopifnot(identical(colnames(rna$P$k1), colnames(rna$L)), setequal(names(rna$lib), cells$cell))
+KN <- names(rna$P)
+
+# Dot plot matrices (genes x units): % cells expressing (one matrix per
+# threshold, stored as integer tenths of a % to halve the size) and mean
+# log-normalised expression, units with >= dot_min_cells cells only.
+units <- tibble(unit = colnames(rna$L), n = as.numeric(rna$n[colnames(rna$L)])) %>%
+  separate(unit, c("donor", "celltype"), sep = "\\|\\|", remove = FALSE) %>% filter(n >= params$dot_min_cells)
+pct10 <- function(P, u, n) { M <- round(sweep(P[, u, drop = FALSE], 2, n, "/") * 1000); storage.mode(M) <- "integer"; M }
+rna_dot <- list(units = units, k = params$detect_k,
+                pct10 = map(rna$P, ~ pct10(.x, units$unit, units$n)),
+                mean = round(sweep(rna$L[, units$unit, drop = FALSE], 2, units$n, "/"), 3))
+```
+
+```{r thresholds}
+# Penetrance and absence at each threshold, built exactly as script 61 does
+# at k = 1:
+# - penetrance: % of a donor x AML group unit's cells with >= k counts (units
+#   with >= pb_min_cells), median over the group's donors -> genes x groups;
+# - absence: normal-donor cells of the mature lineages (lineage_of()), pooled
+#   per cell type (types with >= mature_min_cells), % with >= k counts; the
+#   app uses the max over types.
+tu <- tibble(key = names(rna$nt), n = as.numeric(rna$nt)) %>% separate(key, c("group", "donor"), sep = "\\|\\|", remove = FALSE) %>%
+  filter(n >= params$pb_min_cells)
+mu <- tibble(key = names(rna$n), n = as.numeric(rna$n)) %>% separate(key, c("donor", "celltype"), sep = "\\|\\|", remove = FALSE) %>%
+  filter(donor %in% params$expected_normals, lineage_of(celltype) %in% c("Myeloid / DC", "Lymphoid", "Erythroid"))
+mature_types <- mu %>% group_by(celltype) %>% summarise(n = sum(n), .groups = "drop") %>% filter(n >= params$mature_min_cells) %>% pull(celltype)
+thr <- list(k = params$detect_k, groups = AML_GROUPS, mature_types = mature_types,
+  pen = map(rna$Pt, function(P) {
+    pct <- sweep(P[, tu$key, drop = FALSE], 2, tu$n, "/") * 100
+    sapply(AML_GROUPS, function(g) apply(pct[, tu$group == g, drop = FALSE], 1, median))
+  }),
+  mature_pct = map(rna$P, function(P) sapply(mature_types, function(t) { k <- mu$key[mu$celltype == t]; rowSums(P[, k, drop = FALSE]) / sum(mu$n[mu$celltype == t]) * 100 })))
+# The k = 1 values must reproduce script 61's (same cells, same rules);
+# a mismatch means the two scripts have drifted apart.
+g61 <- genes %>% select(gene, penetrance, mature_max_pct)
+chk <- tibble(gene = GENES, pen = apply(thr$pen$k1, 1, max), mat = apply(thr$mature_pct$k1, 1, max)) %>% inner_join(g61, by = "gene")
+stopifnot(max(abs(chk$pen - chk$penetrance)) < 1e-6, max(abs(chk$mat - chk$mature_max_pct)) < 1e-6)
+LEG[["thresholds"]] <- c("Genes whose penetrance and absence move with the detection threshold.",
+  sprintf("Median over genes of the best-group penetrance and of the highest %% expressing in a normal mature cell type, for a cell counted as expressing at >= k counts (k = %s). k = 1 reproduces script 61 exactly (checked).",
+          paste(params$detect_k, collapse = ", ")), EXCL)
+kable(tibble(k = params$detect_k,
+             median_penetrance = map_dbl(thr$pen, ~ round(median(apply(.x, 1, max)), 2)),
+             genes_penetrance_ge_50pct = map_int(thr$pen, ~ sum(apply(.x, 1, max) >= 50)),
+             median_mature_max_pct = map_dbl(thr$mature_pct, ~ round(median(apply(.x, 1, max)), 2)),
+             genes_mature_max_lt_1pct = map_int(thr$mature_pct, ~ sum(apply(.x, 1, max) < 1))),
+      caption = tabcap("thresholds"))
+```
+
+```{r rna-h5}
+# Per-cell counts of the display cells as one HDF5 file in compressed
+# sparse column form, one column per gene: the app reads indptr once and
+# then only the slice of indices / counts for the selected gene. Written to
+# local disk and copied with a size check.
+disp_cells <- colnames(rna$disp)
+M <- as(t(rna$disp), "CsparseMatrix")    # display cells x genes
+whole <- all(M@x == round(M@x))
+h5 <- tempfile(fileext = ".h5"); h5createFile(h5)
+h5createDataset(h5, "indices", dims = length(M@i), storage.mode = "integer", chunk = min(65536, length(M@i)), level = 6)
+h5createDataset(h5, "counts", dims = length(M@x), storage.mode = if (whole) "integer" else "double", chunk = min(65536, length(M@x)), level = 6)
+h5write(M@i, h5, "indices"); h5write(if (whole) as.integer(M@x) else M@x, h5, "counts")
+h5write(as.numeric(M@p), h5, "indptr"); h5write(colnames(M), h5, "genes"); h5write(disp_cells, h5, "cells")
+h5closeAll()
+H5_DEST <- file.path(OUT_DIR, "rna_display_counts.h5")
+copy_checked(h5, H5_DEST); unlink(h5)
+cat(sprintf("Per-cell file: %s cells x %s genes, %s non-zero values, %.0f MB\n",
+            comma(nrow(M)), comma(ncol(M)), comma(length(M@x)), file.size(H5_DEST) / 1e6))
+
+# Cell table for the app: display cells only, in the HDF5 order, with
+# library size.
+cells_app <- cells %>% filter(display) %>% slice(match(disp_cells, cell)) %>% mutate(lib = as.numeric(rna$lib[cell]))
+stopifnot(identical(cells_app$cell, disp_cells))
+```
+
+# 4. CITE-seq (joint DSB)
+
+```{r cite}
+# Antibody -> gene symbol, as in script 50.1: Ensembl IDs from the antibody
+# table, symbols from the 10x GTF. The joint DSB matrix uses the antibody
+# table's ids as they are (underscores), so no renaming is needed.
+gtf_genes <- fread(cmd = paste("gzip -dc", shQuote(params$gtf), "| awk -F'\\t' '$3 == \"gene\"'"), header = FALSE, sep = "\t", quote = "")
+ens2sym <- tibble(ensembl = sub("\\..*$", "", str_match(gtf_genes$V9, 'gene_id "([^"]+)"')[, 2]),
+                  gene = str_match(gtf_genes$V9, 'gene_name "([^"]+)"')[, 2]) %>% filter(!is.na(gene)) %>% distinct()
+rm(gtf_genes)
+fr <- read.csv(file.path(params$annot_dir, "feature_ref.csv"), fileEncoding = "UTF-8-BOM", check.names = FALSE)
+dsb <- readRDS(params$joint_dsb)
+# Isotypes and biotin are not gene targets and are left out. Biotin
+# therefore never reaches a summary, so the LK1/LK2 biotin rule
+# (biotin_failed_runs) has nothing left to remove here.
+ab_gene <- fr %>% filter(feature_type == "antibody_capture") %>% transmute(adt = id, ensembl = ensembl_id) %>%
+  separate_rows(ensembl, sep = "[;|, ]+") %>% filter(!is.na(ensembl), ensembl != "") %>%
+  left_join(ens2sym, by = "ensembl") %>% filter(!is.na(gene), adt %in% rownames(dsb$dsb_joint), !adt %in% c(dsb$isotypes, "biotin")) %>%
+  distinct(adt, gene)
+ADT <- unique(ab_gene$adt)
+
+# Per antibody x unit (all cohort cells): mean joint DSB and % of cells with
+# DSB > 0 (above the empty-droplet background), the dot plot rule of 50.1.
+X <- dsb$dsb_joint[ADT, md_all$cell, drop = FALSE]
+uf <- factor(cells$unit[match(md_all$cell, cells$cell)])
+K <- Matrix::sparseMatrix(i = seq_along(uf), j = as.integer(uf), x = 1, dims = c(length(uf), nlevels(uf)), dimnames = list(NULL, levels(uf)))
+n_u <- Matrix::colSums(K)
+cite_dot <- list(units = units,
+                 mean = round(as.matrix(X %*% K)[, units$unit, drop = FALSE] / rep(n_u[units$unit], each = length(ADT)), 3),
+                 pct = round(as.matrix(((X > 0) * 1) %*% K)[, units$unit, drop = FALSE] / rep(n_u[units$unit], each = length(ADT)) * 100, 1))
+# Per-cell DSB of the display cells, for the UMAPs.
+cite_cells <- round(dsb$dsb_joint[ADT, cells_app$cell, drop = FALSE], 2)
+rm(X, dsb); invisible(gc(verbose = FALSE))
+LEG[["cite"]] <- c(sprintf("%d antibodies map to %d genes; %d of them are scored genes.", length(ADT), n_distinct(ab_gene$gene),
+                           sum(unique(ab_gene$gene) %in% GENES)),
+  "Joint DSB (script 55, no clipping; the adopted normalisation). Isotype controls and biotin excluded. Mapping via the antibody table's Ensembl IDs and the 10x GTF.", EXCL)
+kable(ab_gene %>% group_by(gene) %>% summarise(antibodies = paste(adt, collapse = ", "), .groups = "drop") %>%
+        mutate(scored = gene %in% GENES) %>% count(scored, name = "genes"), caption = tabcap("cite"))
+```
+
+# 5. Isoforms
+
+```{r isoforms}
+# Isoforms of the scored genes (UTR-only isoforms removed, as in scripts 46
+# and 51) from script 46's full matrix, copied to local disk first (the
+# mount has dropped mid-read). The isoform library of a cell = all its
+# non-UTR isoform counts (script 51's definition). Cached.
+ISO_PATH <- file.path(CACHE_DIR, "isoform_parts.rds")
+iso_class <- fread(file.path(params$iso_dir, "isoform_classification.tsv.gz")) %>% as_tibble()
+iso_ann <- iso_class %>% filter(category != "UTR", gene_name %in% GENES) %>%
+  transmute(merged_id, gene = gene_name, category, novel, n_exons,
+            iso_type = case_when(novel ~ "novel", category == "canonical" ~ "canonical", TRUE ~ "annotated"))
+aml_only <- read.csv(params$iso_table)
+iso_ann <- iso_ann %>% mutate(aml_only = merged_id %in% aml_only$merged_id)
+
+# Populations of the usage plot (script 51.1, plus normal HSC / GMP). They
+# overlap (a normal HSC cell is also normal compartment and normal all), so
+# the indicator matrix can have several 1s per cell.
+pops <- list(`TP53 HSC` = g50$cell[g50$pb_group %in% "TP53 HSC"], `FLT3 HSC` = g50$cell[g50$pb_group %in% "FLT3 HSC"],
+             `FLT3 GMP` = g50$cell[g50$pb_group %in% "FLT3 GMP"], `KRAS GMP` = g50$cell[g50$pb_group %in% "KRAS GMP"],
+             `normal HSC` = g50$cell[g50$pb_group %in% "normal HSC"], `normal GMP` = g50$cell[g50$is_normal_gmp],
+             `normal compartment` = g50$cell[g50$category == "Normal"], `normal all cells` = md_all$cell[md_all$category == "Normal"])
+
+iso <- if (file.exists(ISO_PATH) && !params$rebuild) readRDS(ISO_PATH) else NULL
+if (is.null(iso) || !identical(iso$ids, iso_ann$merged_id) || !identical(iso$units, sort(unique(cells$unit)))) {
+  src <- file.path(params$iso_cache, "isoform_counts_all.rds"); local_rds <- tempfile(fileext = ".rds")
+  stopifnot(file.copy(src, local_rds), file.size(local_rds) == file.size(src))
+  counts_all <- readRDS(local_rds); unlink(local_rds)
+  ic <- intersect(md_all$cell, colnames(counts_all))
+  keep_all <- rownames(counts_all) %in% iso_class$merged_id[iso_class$category != "UTR"]
+  lib_iso <- Matrix::colSums(counts_all[keep_all, ic, drop = FALSE])
+  Xi <- counts_all[intersect(iso_ann$merged_id, rownames(counts_all)), ic, drop = FALSE]
+  rm(counts_all); invisible(gc(verbose = FALSE))
+  # Units (donor x cell type).
+  uf <- factor(cells$unit[match(ic, cells$cell)], levels = sort(unique(cells$unit)))
+  Ku <- Matrix::sparseMatrix(i = seq_along(uf), j = as.integer(uf), x = 1, dims = c(length(uf), nlevels(uf)), dimnames = list(NULL, levels(uf)))
+  # Populations (overlapping).
+  pm <- imap_dfr(pops, ~ tibble(i = match(intersect(.x, ic), ic), pop = .y))
+  Kp <- Matrix::sparseMatrix(i = pm$i, j = match(pm$pop, names(pops)), x = 1, dims = c(length(ic), length(pops)), dimnames = list(NULL, names(pops)))
+  # Gene totals per cell (sum of the gene's isoforms), for gene-level %
+  # expressing per population.
+  ig <- iso_ann$gene[match(rownames(Xi), iso_ann$merged_id)]
+  gf <- factor(ig)
+  A <- Matrix::sparseMatrix(i = seq_along(gf), j = as.integer(gf), x = 1, dims = c(length(gf), nlevels(gf)), dimnames = list(rownames(Xi), levels(gf)))
+  Gx <- Matrix::crossprod(A, Xi)
+  Pos <- (Xi > 0) * 1
+  iso <- list(ids = iso_ann$merged_id, units = levels(uf), found = rownames(Xi),
+              unit_S = as(Xi %*% Ku, "CsparseMatrix"), unit_P = as(Pos %*% Ku, "CsparseMatrix"),
+              unit_n = setNames(Matrix::colSums(Ku), colnames(Ku)), unit_lib = setNames(as.vector(lib_iso %*% Ku), colnames(Ku)),
+              pop_S = as.matrix(Xi %*% Kp), pop_P = as.matrix(Pos %*% Kp), pop_n = setNames(Matrix::colSums(Kp), colnames(Kp)),
+              gene_pop_P = as.matrix(((Gx > 0) * 1) %*% Kp))
+  rm(Xi, Gx, Pos); invisible(gc(verbose = FALSE))
+  saveRDS(iso, ISO_PATH)
+}
+iso_ann <- iso_ann %>% filter(merged_id %in% iso$found)
+
+# Exon structure of the exported isoforms, for the app's isoform schematics:
+# script 46's merged GTF (Ensembl transcripts + Bambu novel isoforms, same
+# ids as the count matrix). Only exon lines are read (awk) and only the
+# exported isoforms kept. Cached on the isoform set.
+EXON_PATH <- file.path(CACHE_DIR, "isoform_exons.rds")
+exons <- if (file.exists(EXON_PATH) && !params$rebuild) readRDS(EXON_PATH) else NULL
+if (is.null(exons) || !identical(attr(exons, "ids"), iso_ann$merged_id)) {
+  gx <- fread(cmd = paste("awk -F'\\t' '$3 == \"exon\"'", shQuote(file.path(params$iso_dir, "isoforms.gtf"))), header = FALSE, sep = "\t", quote = "")
+  exons <- tibble(merged_id = str_match(gx$V9, 'transcript_id "([^"]+)"')[, 2], chr = gx$V1, start = gx$V4, end = gx$V5, strand = gx$V7) %>%
+    filter(merged_id %in% iso_ann$merged_id) %>% arrange(merged_id, start)
+  rm(gx); invisible(gc(verbose = FALSE))
+  attr(exons, "ids") <- iso_ann$merged_id
+  saveRDS(exons, EXON_PATH)
+}
+cat(sprintf("Exon structure for %s of %s exported isoforms (%s exons)\n",
+            comma(n_distinct(exons$merged_id)), comma(nrow(iso_ann)), comma(nrow(exons))))
+# Nearly every isoform must have its exons; a large gap means the GTF and the
+# count matrix no longer match.
+stopifnot(n_distinct(exons$merged_id) >= 0.99 * nrow(iso_ann))
+# Units used for the isoform dot plot: same floor as RNA.
+iso_units <- units %>% filter(unit %in% iso$units)
+iso_out <- list(ann = iso_ann, units = iso_units, exons = exons,
+                unit_S = iso$unit_S[iso_ann$merged_id, iso_units$unit, drop = FALSE],
+                unit_P = iso$unit_P[iso_ann$merged_id, iso_units$unit, drop = FALSE],
+                unit_n = iso$unit_n[iso_units$unit], unit_lib = iso$unit_lib[iso_units$unit],
+                pop_S = iso$pop_S[iso_ann$merged_id, , drop = FALSE], pop_P = iso$pop_P[iso_ann$merged_id, , drop = FALSE],
+                pop_n = iso$pop_n, gene_pop_P = iso$gene_pop_P)
+LEG[["isoforms"]] <- c("Isoforms exported for the app, by class.",
+  "Isoforms of the scored genes from script 46's long-read matrix, UTR-only isoforms removed; aml_only = in script 51's AML-only novel isoform table (present in an AML group, 0 counts in every normal-donor cell).", EXCL)
+kable(iso_ann %>% count(iso_type, aml_only, name = "isoforms") %>% left_join(iso_ann %>% group_by(iso_type, aml_only) %>%
+        summarise(genes = n_distinct(gene), .groups = "drop"), by = c("iso_type", "aml_only")),
+      format.args = list(big.mark = ","), caption = tabcap("isoforms"))
+```
+
+# 6. Files written
+
+```{r write}
+# Everything the app reads besides the HDF5 file. Donor order and genotype
+# groups (rows of the dot plots) and the cell type order and palette
+# (columns) come from script 50 and the shared palette file.
+meta <- list(made = format(Sys.time()), made_by = "61.1.candidate_app_export.Rmd", params = params,
+             donor_order = dm$donor_order,
+             donor_geno = setNames(as.character(dm$donor_meta$genotype_group), as.character(dm$donor_meta$donor)),
+             celltype_levels = intersect(rev(celltype_order), unique(cells$celltype)),
+             celltype_cols = check_palette(cells$celltype), lineage = setNames(lineage_of(unique(cells$celltype)), unique(cells$celltype)),
+             aml_groups = AML_GROUPS, pops = names(pops))
+save_checked(meta, "meta.rds")
+save_checked(genes, "genes.rds")
+save_checked(rna_dot, "rna_dot.rds")
+save_checked(thr, "thresholds.rds")
+save_checked(cells_app, "cells.rds")
+save_checked(list(ab_gene = ab_gene, dot = cite_dot, cells = cite_cells), "cite.rds")
+save_checked(iso_out, "isoforms.rds")
+
+files <- list.files(OUT_DIR, pattern = "\\.(rds|h5)$", full.names = TRUE)
+LEG[["files"]] <- c("Files read by the app.", sprintf("Folder %s; total %.0f MB.", OUT_DIR, sum(file.size(files)) / 1e6))
+kable(tibble(file = basename(files), MB = round(file.size(files) / 1e6, 1)), caption = tabcap("files"))
+```
+
+```{r session}
+sessionInfo()
+```

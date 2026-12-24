@@ -1,0 +1,558 @@
+---
+title: "Draft QC filter for low-quality droplets"
+subtitle: "RNA and ADT depth relative to donor (and cell type) medians, mitochondrial share; effect on the protein UMAP and report 57's HSC cluster"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  # Report 57's caches: object metadata, harmony_cite (20 dims), the object's
+  # protein UMAP, and its resolution-0.2 protein clusters / cell groups.
+  extract57: "../results/cite_hsc_discordant/cache/extract.rds"
+  clusters57: "../results/cite_hsc_discordant/cache/cite_clusters.rds"
+  groups57: "../results/cite_hsc_discordant/tables/cell_groups.csv"
+  # Script 50's cohort (four-sample exclusion, genotype groups).
+  cohort_md: "../results/report_261009/cache/cohort_cells_md.rds"
+  out_dir: "../results/qc_filter_draft"
+  # Draft rule: a cell fails when its RNA count AND its ADT count are both
+  # below these fractions of its donor x cell-type median, OR its
+  # mitochondrial share is above mt_max (%). Chosen from the grid in section 2.
+  rna_ratio_min: 0.5
+  adt_ratio_min: 0.7
+  mt_max: 15
+  # The low-quality patch found in report 58: protein cluster 4 at
+  # resolution 0.2 (report 57's clustering).
+  patch_cluster: "4"
+  cite_resolution: 0.2
+---
+
+<!--
+# ------------------------------------------------------------------
+# 60.qc_filter_low_quality_droplets.Rmd
+#
+# Report 58 (section 7) found a patch of ~9,000 cells (protein cluster 4)
+# at the edge of the protein HSC island: low RNA, low ADT, higher mito,
+# from every run and RNA lineage. This drafts a QC filter, shows what it
+# removes per donor, run and cell type, and how the protein UMAP and report
+# 57's HSC cluster change without those cells. Nothing is written to any
+# object; harmony_cite is reused as it is (Harmony is not refitted).
+# Reads report 57's caches only; the UMAP and clustering of the kept cells
+# are cached here.
+# ------------------------------------------------------------------
+-->
+
+```{r setup, include=FALSE}
+# Chunk defaults: code folded, figures embedded as PNG.
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 6, dev = "png", dpi = 150)
+
+# Packages: Seurat for re-clustering from a plain embedding, uwot for the
+# UMAP, tidyverse for the rest.
+suppressPackageStartupMessages({
+  library(Seurat); library(Matrix)
+  library(dplyr); library(tidyr); library(tibble); library(readr); library(purrr)
+  library(ggplot2); library(scales); library(knitr); library(patchwork)
+})
+set.seed(60)
+theme_set(theme_bw(base_size = 12))
+
+OUT_DIR <- params$out_dir; CACHE_DIR <- file.path(OUT_DIR, "cache"); TAB_DIR <- file.path(OUT_DIR, "tables")
+for (d in c(CACHE_DIR, TAB_DIR)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+# Shared bespoke cell-type palette (Stromal grey) and lineage_of().
+source("lab_archives/7.Benchmarking-cell_type_annotation/00.celltype_palette.R")
+geno_cols <- c(Normal = "#2171B5", TP53 = "#B2182B", FLT3 = "#E08214", `KRAS/NRAS` = "#7B3294", Other = "grey50")
+
+# Draws points in random order so no group is systematically painted on top.
+shuffle_rows <- function(d) d[sample.int(nrow(d)), , drop = FALSE]
+```
+
+```{r legends, include=FALSE}
+# Numbered legends in document order; fr()/tr() cross-reference by key and
+# figcap()/tabcap() stop the render if the order drifts.
+LEG <- list()
+FIG_ORDER <- c("scatter", "by-type", "umap-before-after", "mature-before-after", "variants-umap", "univ-box")
+TAB_ORDER <- c("grid", "by-donor", "by-run", "hsc-before-after", "variants", "univ-table", "exclude-summary")
+fr <- function(key) paste("Figure", match(key, FIG_ORDER))
+tr <- function(key) paste("Table", match(key, TAB_ORDER))
+fig_n <- 0; tab_n <- 0
+figcap <- function(key) {
+  fig_n <<- fig_n + 1
+  if (!isTRUE(match(key, FIG_ORDER) == fig_n)) stop("Figure order drifted at ", key)
+  sprintf("**Figure %d.** %s", fig_n, paste(LEG[[key]], collapse = " "))
+}
+tabcap <- function(key) {
+  tab_n <<- tab_n + 1
+  if (!isTRUE(match(key, TAB_ORDER) == tab_n)) stop("Table order drifted at ", key)
+  sprintf("**Table %d.** %s", tab_n, paste(LEG[[key]], collapse = " "))
+}
+EXCL <- "script 50 cohort (HBDN498-TP53, AWEI486, MOLM13 and normal-CD34-01 excluded; 19 donors), cells with ADT values"
+RULE <- sprintf("fails = (RNA count < %.1f x and ADT count < %.1f x the donor x cell-type median) or mitochondrial share > %g%%",
+                params$rna_ratio_min, params$adt_ratio_min, params$mt_max)
+```
+
+**Runs:** LK1-LK6.<br>
+**Data:** report 57's caches (object metadata, `harmony_cite`, protein UMAP, protein clusters),
+script 50's cohort. No object is modified.<br>
+**Report generated:** `r Sys.Date()` by `60.qc_filter_low_quality_droplets.Rmd`.
+
+# Aim
+
+Report 58 found a patch of low-quality droplets (protein cluster `r params$patch_cluster`)
+at the edge of the protein HSC island. Here:
+
+1. draft a QC filter on RNA and ADT depth relative to the donor median, and mitochondrial
+   share, and show the trade-off of the candidate thresholds;
+2. show what the draft rule removes per donor, run and cell type;
+3. show how the protein UMAP and report 57's HSC cluster change without those cells;
+4. compare protein-specific criteria and excluding the cluster outright, test the patch against
+   universal leukocyte proteins, and write the resulting exclusion list.
+
+# Conclusions
+
+*Draft (2026-10-21); to be checked.*
+
+- **Decision: protein cluster 4 is an artefact and is excluded (9,052 cells, 8.5% of the
+  cohort).** Its cells carry no universal leukocyte protein: CD45, HLA-ABC, CD47, CD44, CD18
+  and CD11a all sit at or below empty-droplet background (median universal score -0.3, against
+  +0.4 in the HSC cluster and +1.1 elsewhere; `r tr("univ-table")`). T cells in the cluster read
+  CD45 -0.2, against +3.2 for T cells elsewhere, which no real T cell does (`r fr("univ-box")`).
+  They also have about a third of the RNA counts and about double the mitochondrial share. Every
+  RNA lineage and every run is affected the same way, the signature of a failed measurement, not
+  of biology. The exclusion list is
+  `results/qc_filter_draft/tables/cite_lowquality_exclude_cells.csv`, with its provenance
+  alongside (`r tr("exclude-summary")`). LK2 (12.6%) and LK4 (10.6%) lose most, LK1 least (4.9%).
+  Per donor the loss ranges from 3% to 21%.
+- **Why exclude the cluster, not a per-cell rule.** Excluding the cluster leaves the fewest RNA-mature
+  cells sitting among HSCs (2.0%, from 4.7% unfiltered) and costs no other cells. The depth rule
+  (2.8%, 6.9% of cells removed), the protein-lineage rule (3.0%, 3.0% removed) and the two
+  combined (2.2%, 8.9% removed) all do worse (`r tr("variants")`). The ADT-to-RNA ratio does not
+  discriminate, because these droplets are low in both. A universal-protein score per cell does
+  not either, because the universal antibodies are weak in this panel and naturally dim on HSCs
+  and erythroid cells (`r tr("univ-table")`).
+- **A depth-and-mito filter alone does not fix the protein HSC island.** The draft rule (RNA <
+  0.5x and ADT < 0.7x the donor x cell-type median, or mito > 15%) removes 6.9% of cells and
+  48% of the low-quality patch; 59% of what it removes is patch. The remaining half of the
+  patch still forms the same stripe of mature T, NK, B, monocyte and erythroid cells at the
+  edge of the HSC island after re-embedding (`r fr("mature-before-after")`). Re-clustering then
+  folds them into the HSC cluster: report 57's HSC cluster gains cells (41,754 -> 42,135), and
+  its RNA-mature T/NK/B count goes up, not down (61 -> 123). Tightening the thresholds removes
+  more of the patch only by removing many ordinary cells: 83% of the patch costs 16% of all
+  other cells.
+- **Use the cell-type median, not the donor median.** The same thresholds against a donor-wide
+  median remove mostly small cells: 34% of Pro-B, 17% of late erythroid and 13% of naive T,
+  against 7-9% with the cell-type median (`r fr("by-type")`).
+- **The burden is uneven.** LK4 loses 12.6% of its cells (HBDN267 17.7%, AWEI80 13.6%, the LK4
+  normals 9-10%), against 3-6% for most other runs (`r tr("by-run")`). So LK4 has more
+  low-quality droplets.
+- **Report 57's findings stand.** Its lineage-discordant cells in the HSC cluster (cluster 0)
+  are mostly not low quality: the filter removes few of them, and AH6248338-FLT3 (272/1,377 ->
+  301/1,420) and HBDN392-MDS (28/323 -> 26/318) barely change.
+- **Not yet done:** nothing is removed from any object. Downstream CITE analyses (report 53's
+  AML-vs-healthy protein tests in particular) should be re-run with the exclusion list, to see
+  how much the low-quality droplets had been diluting donor medians.
+
+# 1. Data
+
+```{r data}
+# Cohort cells with object metadata and report 57's protein clusters.
+# Depth is expressed two ways: relative to the donor's median (as asked)
+# and relative to the donor x RNA-cell-type median, because cell types
+# differ in size (T cells carry far fewer transcripts than monocytes).
+ex <- readRDS(params$extract57)
+cl <- readRDS(params$clusters57)
+md <- readRDS(params$cohort_md) %>% filter(cell %in% ex$cells) %>%
+  select(-any_of(setdiff(colnames(ex$meta), "cell"))) %>% left_join(ex$meta, by = "cell") %>%
+  left_join(read_csv(params$groups57, show_col_types = FALSE) %>% select(cell, group), by = "cell") %>%
+  mutate(k02 = as.character(cl[cell, grep(paste0("res.", params$cite_resolution, "$"), colnames(cl))]),
+         patch = k02 == params$patch_cluster, celltype = as.character(celltype)) %>%
+  group_by(donor) %>% mutate(rna_d = nCount_RNA / median(nCount_RNA), adt_d = nCount_ADT / median(nCount_ADT)) %>%
+  group_by(donor, celltype) %>% mutate(rna_c = nCount_RNA / median(nCount_RNA), adt_c = nCount_ADT / median(nCount_ADT)) %>% ungroup()
+cat(sprintf("%s cells, %d donors; patch (cluster %s): %s cells (%.1f%%)\n", comma(nrow(md)), n_distinct(md$donor),
+            params$patch_cluster, comma(sum(md$patch)), 100 * mean(md$patch)))
+
+# Protein-specific inputs.
+# (1) Own lineage protein of RNA-mature cells, per-run DSB from the verified
+# slim caches: the highest of the type's markers, so a monocyte low for
+# CD14 but high for CD33 or CD11b still counts as stained. Late erythroid
+# uses CD235ab, which does not separate erythroid cells in LK5 and LK6
+# (report 58, section 7), so the rule is not applied to erythroid cells of
+# those two runs. Progenitors have no lineage marker in this panel, so the
+# rule cannot judge them.
+LIN_MARKERS <- list(`Naive T` = "CD3", `CD4 Memory T` = "CD3", `CD8 Memory T` = "CD3", NK = c("NCAM", "CD16"),
+                    B = c("CD19", "CD20"), `Plasma Cell` = "CD38", Monocyte = c("CD14", "CD33", "CD11b"),
+                    `Late Erythroid` = "CD235ab")
+dsb_lin <- do.call(cbind, lapply(paste0("LK", 1:6), function(r)
+  readRDS(file.path("../results/DSB_normalisation/cache", paste0("slim_", r, ".rds")))$dsb[unique(unlist(LIN_MARKERS)), , drop = FALSE]))
+md$lin_dsb <- NA_real_
+for (ct in names(LIN_MARKERS)) {
+  i <- which(md$celltype == ct & md$cell %in% colnames(dsb_lin))
+  md$lin_dsb[i] <- apply(dsb_lin[LIN_MARKERS[[ct]], md$cell[i], drop = FALSE], 2, max)
+}
+md$lin_dsb[md$celltype == "Late Erythroid" & md$run %in% c("LK5", "LK6")] <- NA
+rm(dsb_lin); gc(verbose = FALSE)
+# Background threshold: DSB 1 = one SD above the empty-droplet mean, well
+# below the positive gate of 3; a lineage marker under 1 is indistinguishable
+# from an empty droplet.
+LIN_BG <- 1
+# (2) ADT-to-RNA ratio relative to the donor x cell-type median: a droplet
+# whose antibody capture failed while its RNA did not would read low.
+md <- md %>% mutate(adt_rna = nCount_ADT / nCount_RNA) %>% group_by(donor, celltype) %>%
+  mutate(adt_rna_c = adt_rna / median(adt_rna)) %>% ungroup()
+cat(sprintf("Patch vs other cells, median ADT/RNA (cell-type relative): %.2f vs %.2f\n",
+            median(md$adt_rna_c[md$patch]), median(md$adt_rna_c[!md$patch])))
+```
+
+# 2. Choosing thresholds
+
+There is no labelled truth for "low-quality droplet", so each candidate rule is scored
+against the patch as a proxy: how much of the patch it removes, how much of everything else
+it removes, and what share of what it removes is patch. The patch is not uniformly poor
+(a quarter of it has more than half the donor's median RNA), so no rule removes all of it
+without also removing many ordinary cells.
+
+```{r grid}
+# Candidate rules: donor-median and donor x cell-type-median versions of the
+# depth criteria, alone and combined, and mitochondrial cut-offs.
+rules <- list(
+  `donor: RNA < 0.5 or ADT < 0.5` = with(md, rna_d < 0.5 | adt_d < 0.5),
+  `donor: RNA < 0.4 and ADT < 0.6` = with(md, rna_d < 0.4 & adt_d < 0.6),
+  `donor: RNA < 0.5 and ADT < 0.7` = with(md, rna_d < 0.5 & adt_d < 0.7),
+  `cell type: RNA < 0.5` = with(md, rna_c < 0.5),
+  `cell type: RNA < 0.4 and ADT < 0.6` = with(md, rna_c < 0.4 & adt_c < 0.6),
+  `cell type: RNA < 0.5 and ADT < 0.7` = with(md, rna_c < 0.5 & adt_c < 0.7),
+  `cell type: RNA < 0.6 and ADT < 0.8` = with(md, rna_c < 0.6 & adt_c < 0.8),
+  `mito > 10%` = md$percent.mt > 10,
+  `mito > 15%` = md$percent.mt > 15,
+  `protein: RNA-mature cell, own lineage protein < DSB 1` = !is.na(md$lin_dsb) & md$lin_dsb < LIN_BG,
+  `ADT/RNA < 0.5x cell-type median` = md$adt_rna_c < 0.5,
+  `ADT/RNA > 2x cell-type median` = md$adt_rna_c > 2,
+  `exclude protein cluster 4` = md$patch,
+  `DRAFT RULE` = with(md, (rna_c < params$rna_ratio_min & adt_c < params$adt_ratio_min) | percent.mt > params$mt_max))
+grid <- imap_dfr(rules, function(rm, nm) tibble(rule = nm, `% of all cells removed` = 100 * mean(rm),
+  `% of patch removed` = 100 * mean(rm[md$patch]), `% of other cells removed` = 100 * mean(rm[!md$patch]),
+  `patch share of removed (%)` = 100 * mean(md$patch[rm]),
+  `% of T/NK/B (outside patch) removed` = 100 * mean(rm[!md$patch & lineage_of(md$celltype) == "Lymphoid"])))
+write_csv(grid, file.path(TAB_DIR, "rule_grid.csv"))
+LEG$grid <- c("Candidate QC rules and their trade-off against the low-quality patch.",
+  paste0("Per rule: % of all cohort cells removed, % of the patch (protein cluster ", params$patch_cluster, ", report 58) removed, % of all other",
+         " cells removed, the patch's share of the removed cells, and % of lymphoid cells outside the patch removed (small cells, the ones a",
+         " donor-wide median penalises). 'donor' = count / donor median; 'cell type' = count / donor x RNA broad cell type median.",
+         " Protein rule: RNA-mature cells (T, NK, B, plasma, monocyte, late erythroid) whose highest own lineage marker (CD3; NCAM/CD16;",
+         " CD19/CD20; CD38; CD14/CD33/CD11b; CD235ab, not applied in LK5/LK6) is below per-run DSB ", LIN_BG, ". ADT/RNA = nCount_ADT /",
+         " nCount_RNA over its donor x cell-type median. Draft rule: ", RULE, ". ", EXCL, "."))
+kable(grid %>% mutate(across(where(is.double), ~ round(.x, 1))), caption = tabcap("grid"))
+md$qc_fail <- rules[["DRAFT RULE"]]
+write_csv(md %>% select(cell, donor, run, celltype, k02, patch, rna_d, adt_d, rna_c, adt_c, percent.mt, qc_fail), file.path(TAB_DIR, "qc_flags.csv"))
+```
+
+```{r scatter, fig.width=13, fig.height=6, fig.cap = figcap("scatter")}
+# RNA vs ADT depth (donor x cell-type relative), patch vs all other cells,
+# with the draft thresholds. Up to 30,000 other cells drawn.
+sc <- bind_rows(md %>% filter(patch) %>% mutate(set = sprintf("patch (cluster %s, n=%s)", params$patch_cluster, comma(sum(md$patch)))),
+                md %>% filter(!patch) %>% slice_sample(n = 30000) %>% mutate(set = sprintf("all other cells (30,000 of %s)", comma(sum(!md$patch)))))
+LEG$scatter <- c("The patch sits at low RNA and low ADT depth, but overlaps the rest of the cohort.",
+  paste0("Each point a cell: RNA count (x) and ADT count (y), each divided by its donor x RNA broad cell type median (log scales), coloured",
+         " red when the cell also exceeds the mitochondrial cut-off. Dashed lines: the draft thresholds (RNA ", params$rna_ratio_min, ", ADT ",
+         params$adt_ratio_min, "); cells below both fail. ", EXCL, "."))
+ggplot(shuffle_rows(sc), aes(rna_c, adt_c, colour = percent.mt > params$mt_max)) + geom_point(size = 0.15, alpha = 0.4) +
+  geom_vline(xintercept = params$rna_ratio_min, linetype = 2) + geom_hline(yintercept = params$adt_ratio_min, linetype = 2) +
+  scale_x_log10(limits = c(0.02, 10)) + scale_y_log10(limits = c(0.05, 10)) + facet_wrap(~ set) +
+  scale_colour_manual(values = c(`FALSE` = "grey30", `TRUE` = "#E31A1C"), name = sprintf("mito > %g%%", params$mt_max)) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+  labs(x = "RNA count / donor x cell-type median", y = "ADT count / donor x cell-type median")
+```
+
+# 3. What the draft rule removes
+
+Draft rule: `r RULE`.
+
+```{r by-donor}
+# Removed cells per donor, with script 50's donor classes.
+LEG$`by-donor` <- c("Cells removed by the draft rule, per donor.",
+  paste0("n and % of the donor's cohort cells failing the draft rule (", RULE, "); share of the donor's patch cells removed. Donors with their",
+         " script 50 category and genotype group. ", EXCL, "."))
+md %>% group_by(donor, run = as.character(run), category, genotype_group = as.character(genotype_group)) %>%
+  summarise(cells = n(), removed = sum(qc_fail), `% removed` = 100 * mean(qc_fail), `patch cells` = sum(patch),
+            `% of patch removed` = 100 * mean(qc_fail[patch]), .groups = "drop") %>%
+  arrange(desc(`% removed`)) %>% mutate(across(starts_with("%"), ~ round(.x, 1))) %>% kable(caption = tabcap("by-donor"))
+```
+
+```{r by-run}
+# Removed cells per run.
+LEG$`by-run` <- c("Cells removed by the draft rule, per run.", paste0("As ", tr("by-donor"), ", per sequencing run."))
+md %>% group_by(run = as.character(run)) %>%
+  summarise(cells = n(), removed = sum(qc_fail), `% removed` = 100 * mean(qc_fail), `patch cells` = sum(patch),
+            `% of patch removed` = 100 * mean(qc_fail[patch]), .groups = "drop") %>%
+  mutate(across(starts_with("%"), ~ round(.x, 1))) %>% kable(caption = tabcap("by-run"))
+```
+
+```{r by-type, fig.width=12, fig.height=6, fig.cap = figcap("by-type")}
+# % removed per RNA broad cell type: draft rule against the donor-median
+# version of the same depth thresholds, to show which cell types a
+# donor-wide median would penalise.
+bt <- md %>% mutate(`donor-median version` = (rna_d < params$rna_ratio_min & adt_d < params$adt_ratio_min) | percent.mt > params$mt_max) %>%
+  group_by(celltype) %>% summarise(n = n(), `draft rule (cell-type median)` = 100 * mean(qc_fail),
+                                   `donor-median version` = 100 * mean(`donor-median version`), .groups = "drop") %>%
+  pivot_longer(-c(celltype, n), names_to = "rule", values_to = "pct") %>%
+  mutate(celltype = factor(celltype, levels = rev(celltype_order)))
+LEG$`by-type` <- c("Using the cell-type median spreads removal across cell types; a donor-wide median removes mostly small cells (T, NK, B, late erythroid).",
+  paste0("% of each RNA broad cell type removed by the draft rule (thresholds relative to the donor x cell-type median) and by the same",
+         " thresholds relative to the donor median. ", EXCL, "."))
+ggplot(bt, aes(celltype, pct, fill = rule)) + geom_col(position = "dodge") + coord_flip() +
+  scale_fill_manual(values = c(`draft rule (cell-type median)` = "#1B9E77", `donor-median version` = "grey60")) +
+  labs(x = NULL, y = "% of cell type removed", fill = NULL)
+```
+
+# 4. Protein UMAP and report 57's HSC cluster after filtering
+
+The kept cells are re-embedded with the same settings as report 53's protein UMAP (uwot on
+the first 20 `harmony_cite` dimensions, cosine distance, 30 neighbours, min_dist 0.3) and
+re-clustered as in report 57 (Louvain, SNN with k = 20, resolution `r params$cite_resolution`).
+Harmony itself is not refitted; the corrected embedding of each kept cell is unchanged.
+
+```{r after}
+# UMAP and clusters of the kept cells, cached.
+AFTER <- file.path(CACHE_DIR, sprintf("after_rna%.1f_adt%.1f_mt%g.rds", params$rna_ratio_min, params$adt_ratio_min, params$mt_max))
+keep <- md$cell[!md$qc_fail]
+if (!file.exists(AFTER)) {
+  emb <- ex$harmony_cite[keep, 1:20]
+  um <- uwot::umap(emb, n_neighbors = 30, min_dist = 0.3, metric = "cosine", seed = 60)
+  rownames(um) <- keep
+  g <- FindNeighbors(emb, k.param = 20, verbose = FALSE)
+  k <- FindClusters(g$snn, resolution = params$cite_resolution, verbose = FALSE)
+  saveRDS(list(umap = um, k = setNames(as.character(k[[1]]), rownames(k))), AFTER)
+}
+af <- readRDS(AFTER)
+md <- md %>% mutate(UMAP1_b = ex$adt_umap[cell, 1], UMAP2_b = ex$adt_umap[cell, 2],
+                    UMAP1_a = af$umap[match(cell, rownames(af$umap)), 1], UMAP2_a = af$umap[match(cell, rownames(af$umap)), 2],
+                    k_after = unname(af$k[cell]))
+```
+
+```{r umap-before-after, fig.width=14, fig.height=6.5, fig.cap = figcap("umap-before-after")}
+# Left: the object's protein UMAP (all cells), removed cells in red.
+# Right: UMAP of the kept cells, coloured by RNA broad cell type.
+LEG$`umap-before-after` <- c(sprintf("%.0f%% of the cells failing the draft rule lie in the low-ADT cap of the HSC island (protein cluster %s, %.1f%% of all cells); the rest are scattered.",
+                                      100 * mean(md$patch[md$qc_fail]), params$patch_cluster, 100 * mean(md$patch)),
+  paste0("Left: all ", comma(nrow(md)), " cohort cells on the object's protein UMAP (adt.umap.harmony), cells failing the draft rule in red",
+         " (n = ", comma(sum(md$qc_fail)), "). Right: the ", comma(length(keep)), " kept cells re-embedded (uwot, 20 harmony_cite dims, cosine,",
+         " 30 neighbours, min_dist 0.3), coloured by BoneMarrowMap broad cell type (bespoke palette). ", EXCL, "."))
+p1 <- ggplot(md %>% arrange(qc_fail), aes(UMAP1_b, UMAP2_b, colour = qc_fail)) + geom_point(size = 0.05) +
+  scale_colour_manual(values = c(`FALSE` = "grey85", `TRUE` = "#E31A1C"), labels = c("kept", "removed"), name = NULL) +
+  guides(colour = guide_legend(override.aes = list(size = 3))) + theme_void(base_size = 11) + labs(title = "Before: removed cells")
+ka <- md %>% filter(!qc_fail)
+p2 <- ggplot(shuffle_rows(ka), aes(UMAP1_a, UMAP2_a, colour = celltype)) + geom_point(size = 0.05) +
+  scale_colour_manual(values = check_palette(ka$celltype)) + guides(colour = guide_legend(override.aes = list(size = 3), ncol = 2)) +
+  theme_void(base_size = 11) + labs(title = "After: kept cells re-embedded", colour = NULL)
+p1 | p2
+```
+
+```{r mature-before-after, fig.width=15, fig.height=6.5, fig.cap = figcap("mature-before-after")}
+# The mature RNA types that piled into the patch, before (all cells) and
+# after (kept cells) - the check of whether the convergence goes away.
+MATURE <- c("Naive T", "CD8 Memory T", "NK", "B", "Monocyte", "Late Erythroid")
+mb <- bind_rows(md %>% transmute(celltype, x = UMAP1_b, y = UMAP2_b, when = "before (all cells)"),
+                md %>% filter(!qc_fail) %>% transmute(celltype, x = UMAP1_a, y = UMAP2_a, when = "after (kept cells)")) %>%
+  mutate(when = factor(when, levels = c("before (all cells)", "after (kept cells)")))
+hl <- mb %>% filter(celltype %in% MATURE) %>% add_count(when, celltype) %>% mutate(panel = factor(celltype, levels = MATURE))
+LEG$`mature-before-after` <- c("Does the convergence of mature cells onto the HSC island go away after filtering?",
+  paste0("Rows: the object's protein UMAP with all cells (top) and the re-embedded kept cells (bottom). Columns: RNA broad cell types that",
+         " piled into the patch; that type in its palette colour over all cells of the row in grey. Note the two UMAPs are separate",
+         " embeddings, so their layouts differ. ", EXCL, "."))
+ggplot(hl, aes(x, y)) + geom_point(data = mb %>% select(x, y, when), colour = "grey88", size = 0.03) +
+  geom_point(aes(colour = celltype), size = 0.12, alpha = 0.7, show.legend = FALSE) +
+  facet_grid(when ~ panel, scales = "free") + scale_colour_manual(values = check_palette(MATURE)) + theme_void(base_size = 11) +
+  theme(strip.text = element_text(face = "bold"))
+```
+
+```{r hsc-before-after}
+# Report 57's HSC cluster (the protein cluster with most RNA HSC MPP cells)
+# before and after filtering, and its lineage-discordant content, overall
+# and for AH6248338-FLT3 and HBDN392-MDS.
+hsc_summary <- function(d, kcol, label) {
+  hk <- d %>% filter(celltype == "HSC MPP") %>% count(.data[[kcol]], sort = TRUE) %>% slice_head(n = 1) %>% pull(1)
+  inn <- d[[kcol]] == hk
+  lin <- lineage_of(d$celltype)
+  tibble(version = label, `HSC cluster` = hk, cells = sum(inn), `% of all HSC MPP captured` = 100 * mean(inn[d$celltype == "HSC MPP"]),
+         myeloid = sum(inn & lin == "Myeloid / DC"), lymphoid = sum(inn & lin == "Lymphoid"),
+         `mature T/NK/B` = sum(inn & d$celltype %in% c("Naive T", "CD4 Memory T", "CD8 Memory T", "NK", "B", "Plasma Cell")),
+         erythroid = sum(inn & lin == "Erythroid"),
+         `AH6248338 myeloid / lymphoid` = sprintf("%d / %d", sum(inn & lin == "Myeloid / DC" & d$donor == "AH6248338-FLT3"),
+                                                   sum(inn & lin == "Lymphoid" & d$donor == "AH6248338-FLT3")),
+         `HBDN392 myeloid / lymphoid` = sprintf("%d / %d", sum(inn & lin == "Myeloid / DC" & d$donor == "HBDN392-MDS"),
+                                                 sum(inn & lin == "Lymphoid" & d$donor == "HBDN392-MDS")))
+}
+hb <- bind_rows(hsc_summary(md, "k02", "before (report 57, all cells)"), hsc_summary(md %>% filter(!qc_fail), "k_after", "after (kept cells, re-clustered)"))
+disc57 <- md %>% filter(group %in% c("HSC-cluster myeloid", "HSC-cluster lymphoid", "HSC-cluster erythroid"))
+LEG$`hsc-before-after` <- c("Report 57's HSC cluster and its lineage-discordant content before and after the draft filter.",
+  paste0("HSC cluster = the protein cluster (resolution ", params$cite_resolution, ") with most RNA HSC MPP cells: report 57's clustering of all",
+         " cells (before) and a re-clustering of the kept cells (after; cluster numbers are not comparable between rows). Lineages by",
+         " lineage_of() of the BoneMarrowMap broad call. The draft rule removes ", round(100 * mean(disc57$qc_fail), 1), "% of report 57's",
+         " lineage-discordant HSC-cluster cells (", sum(disc57$qc_fail), " of ", nrow(disc57), "), against ",
+         round(100 * mean(md$qc_fail[md$group == "HSC-cluster stem/prog"]), 1), "% of its HSC-cluster stem/prog cells. ", EXCL, "."))
+kable(hb %>% mutate(across(where(is.double), ~ round(.x, 1))), caption = tabcap("hsc-before-after"))
+```
+
+# 5. Comparing the criteria
+
+Four ways of removing the low-quality cells are compared with no filter: the draft depth
+rule, the protein rule (RNA-mature cells whose own lineage protein is at background), the two
+combined, and simply leaving out protein cluster `r params$patch_cluster`. The ADT-to-RNA ratio
+is not carried forward: the patch cells have low RNA as well as low ADT, so their ratio is
+not low (`r tr("grid")`). For each variant the kept cells are re-embedded and re-clustered as
+in section 4. The direct test of the stripe is **displacement**: the share of RNA-mature
+cells whose 30 nearest neighbours in protein space (the same 20 `harmony_cite` dimensions,
+cosine distance, among the kept cells) are mostly RNA stem/progenitor cells.
+
+```{r variants}
+# Variants, each a logical "remove" vector over md.
+VARIANTS <- list(
+  `no filter` = rep(FALSE, nrow(md)),
+  `depth rule` = md$qc_fail,
+  `protein rule` = !is.na(md$lin_dsb) & md$lin_dsb < LIN_BG,
+  `depth or protein` = md$qc_fail | (!is.na(md$lin_dsb) & md$lin_dsb < LIN_BG),
+  `exclude cluster 4` = md$patch)
+MATURE_LIN <- c("Naive T", "CD4 Memory T", "CD8 Memory T", "NK", "B", "Plasma Cell", "Monocyte", "Late Erythroid")
+# Cosine distance as Euclidean distance between L2-normalised rows.
+emb_all <- ex$harmony_cite[md$cell, 1:20]
+emb_n <- emb_all / sqrt(rowSums(emb_all^2))
+run_variant <- function(rm, nm) {
+  f <- file.path(CACHE_DIR, paste0("variant_", gsub("[^a-z0-9]+", "_", nm), ".rds"))
+  keep_i <- which(!rm)
+  if (!file.exists(f)) {
+    um <- uwot::umap(emb_all[keep_i, ], n_neighbors = 30, min_dist = 0.3, metric = "cosine", seed = 60)
+    g <- FindNeighbors(emb_all[keep_i, ], k.param = 20, verbose = FALSE)
+    k <- FindClusters(g$snn, resolution = params$cite_resolution, verbose = FALSE)[[1]]
+    nn <- RANN::nn2(emb_n[keep_i, ], k = 31)$nn.idx[, -1]
+    stem <- lineage_of(md$celltype[keep_i]) == "Stem / progenitor"
+    frac_stem <- rowMeans(matrix(stem[nn], nrow = nrow(nn)))
+    saveRDS(list(keep_i = keep_i, umap = um, k = as.character(k), frac_stem = frac_stem), f)
+  }
+  readRDS(f)
+}
+VR <- imap(VARIANTS, run_variant)
+vt <- imap_dfr(VR, function(v, nm) {
+  d <- md[v$keep_i, ] %>% mutate(k_v = v$k, frac_stem = v$frac_stem)
+  hk <- d %>% filter(celltype == "HSC MPP") %>% count(k_v, sort = TRUE) %>% slice_head(n = 1) %>% pull(k_v)
+  inn <- d$k_v == hk; lin <- lineage_of(d$celltype); mat <- d$celltype %in% MATURE_LIN
+  tibble(variant = nm, `cells removed` = nrow(md) - nrow(d), `% removed` = 100 * (1 - nrow(d) / nrow(md)),
+         `% of patch removed` = 100 * mean(VARIANTS[[nm]][md$patch]),
+         `% RNA-mature displaced` = 100 * mean(d$frac_stem[mat] > 0.5),
+         `RNA-mature displaced (n)` = sum(d$frac_stem[mat] > 0.5),
+         `HSC cluster cells` = sum(inn), `% HSC MPP captured` = 100 * mean(inn[d$celltype == "HSC MPP"]),
+         `HSC cl. myeloid` = sum(inn & lin == "Myeloid / DC"), `HSC cl. lymphoid` = sum(inn & lin == "Lymphoid"),
+         `HSC cl. mature T/NK/B` = sum(inn & d$celltype %in% MATURE_LIN[1:6]),
+         `AH6248338 my/ly` = sprintf("%d / %d", sum(inn & lin == "Myeloid / DC" & d$donor == "AH6248338-FLT3"), sum(inn & lin == "Lymphoid" & d$donor == "AH6248338-FLT3")),
+         `HBDN392 my/ly` = sprintf("%d / %d", sum(inn & lin == "Myeloid / DC" & d$donor == "HBDN392-MDS"), sum(inn & lin == "Lymphoid" & d$donor == "HBDN392-MDS")))
+})
+write_csv(vt, file.path(TAB_DIR, "variant_comparison.csv"))
+LEG$variants <- c("How each way of removing low-quality cells changes the stripe and report 57's HSC cluster.",
+  paste0("Per variant: cells removed; displacement = % of the kept RNA-mature cells (T, NK, B, plasma, monocyte, late erythroid) whose 30",
+         " nearest kept neighbours in protein space (20 harmony_cite dims, cosine) are > 50% RNA stem/progenitor; HSC cluster = the protein",
+         " cluster with most RNA HSC MPP after re-clustering the kept cells (Louvain, SNN k = 20, resolution ", params$cite_resolution, ")",
+         " and its lineage-discordant content. Depth rule: ", RULE, ". Protein rule: as in ", tr("grid"), ". ", EXCL, "."))
+kable(vt %>% mutate(across(where(is.double), ~ round(.x, 1))), caption = tabcap("variants"))
+```
+
+```{r variants-umap, fig.width=16, fig.height=4.5, fig.cap = figcap("variants-umap")}
+# Each variant's UMAP of its kept cells, RNA-mature cells coloured by
+# lineage over all kept cells in grey.
+mat_cols <- c(`T / NK` = "#2171B5", `B / plasma` = "#9ECAE1", Monocyte = "#E31A1C", `late erythroid` = "#C51B8A")
+vu <- imap_dfr(VR, function(v, nm) md[v$keep_i, ] %>% transmute(celltype, x = v$umap[, 1], y = v$umap[, 2], variant = nm)) %>%
+  mutate(variant = factor(variant, levels = names(VARIANTS)),
+         mat = case_when(celltype %in% MATURE_LIN[1:4] ~ "T / NK", celltype %in% c("B", "Plasma Cell") ~ "B / plasma",
+                         celltype == "Monocyte" ~ "Monocyte", celltype == "Late Erythroid" ~ "late erythroid"))
+LEG$`variants-umap` <- c("Where RNA-mature cells sit on the protein UMAP of each variant's kept cells.",
+  paste0("One UMAP per variant (uwot, 20 harmony_cite dims, cosine, 30 neighbours, min_dist 0.3, kept cells only; layouts are separate",
+         " embeddings and not comparable in orientation). RNA-mature cells coloured by lineage over all kept cells in grey. Displacement per",
+         " variant in ", tr("variants"), ". ", EXCL, "."))
+ggplot(vu, aes(x, y)) + geom_point(data = vu %>% filter(is.na(mat)), colour = "grey88", size = 0.02) +
+  geom_point(data = shuffle_rows(vu %>% filter(!is.na(mat))), aes(colour = mat), size = 0.05, alpha = 0.6) +
+  facet_wrap(~ variant, nrow = 1, scales = "free") + scale_colour_manual(values = mat_cols, name = NULL) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) + theme_void(base_size = 11) +
+  theme(strip.text = element_text(face = "bold"))
+```
+
+# 6. Decisive test: universal leukocyte proteins
+
+Every haematopoietic cell carries CD45, HLA-ABC, CD47, CD44, CD59, CD18, CD11a and CD99,
+stem cells included (CD45 dimmer on HSCs). A real cell of any type must show them above the
+empty-droplet background; a droplet whose antibody signal failed will not. This tests the
+protein measurement itself, independently of depth and of any lineage call.
+
+```{r univ}
+# Per-run DSB of the universal markers for every cohort cell (verified slim
+# caches); per-cell universal score = median over the eight markers.
+UNIV <- c("CD45", "HLA-ABC", "CD47", "CD44", "CD59", "CD18", "CD11a", "CD99")
+du <- do.call(cbind, lapply(paste0("LK", 1:6), function(r)
+  readRDS(file.path("../results/DSB_normalisation/cache", paste0("slim_", r, ".rds")))$dsb[UNIV, , drop = FALSE]))
+du <- du[, md$cell]
+md$univ <- apply(du, 2, median)
+md$cd45 <- du["CD45", ]
+HSC_K02 <- md %>% filter(celltype == "HSC MPP") %>% count(k02, sort = TRUE) %>% slice_head(n = 1) %>% pull(k02)
+md <- md %>% mutate(uset = case_when(patch ~ sprintf("patch (cluster %s)", params$patch_cluster),
+                                     k02 == HSC_K02 ~ sprintf("HSC cluster (cluster %s)", HSC_K02), TRUE ~ "all other cells"))
+ut <- bind_cols(md %>% select(uset), as_tibble(t(du))) %>% group_by(set = uset) %>%
+  summarise(cells = n(), across(all_of(UNIV), median), .groups = "drop") %>%
+  left_join(md %>% group_by(set = uset) %>% summarise(`universal score` = median(univ), `% universal score < 0` = 100 * mean(univ < 0)), by = "set")
+LEG$`univ-table` <- c("Patch cells sit at or below empty-droplet background for every universal leukocyte protein.",
+  paste0("Median per-run DSB (0 = empty-droplet mean, 3 = positive gate) of eight proteins carried by every haematopoietic cell, for the",
+         " patch (protein cluster ", params$patch_cluster, "), report 57's HSC cluster (", HSC_K02, ") and all other cells. Universal score = per-cell",
+         " median of the eight. Values from the verified slim caches. ", EXCL, "."))
+kable(ut %>% mutate(across(where(is.double), ~ round(.x, 2))), caption = tabcap("univ-table"))
+```
+
+```{r univ-box, fig.width=14, fig.height=6, fig.cap = figcap("univ-box")}
+# CD45 (top) and the universal score (bottom) per RNA broad cell type,
+# inside vs outside the patch: the same cell type should read the same.
+ub <- md %>% mutate(where = ifelse(patch, "in patch", "outside patch"), celltype = factor(celltype, levels = rev(celltype_order))) %>%
+  filter(!is.na(celltype)) %>% select(celltype, where, CD45 = cd45, `universal score` = univ) %>%
+  pivot_longer(c(CD45, `universal score`), names_to = "metric")
+LEG$`univ-box` <- c("Every RNA cell type in the patch, mature T cells included, loses its universal protein signal.",
+  paste0("Per-run DSB of CD45 and the universal score (median of ", paste(UNIV, collapse = ", "), ") per RNA broad cell type, for cells in",
+         " the patch (red) and outside it (grey). Boxes: median and IQR, outliers not drawn. Dashed line: 0 (empty-droplet background). ", EXCL, "."))
+ggplot(ub, aes(celltype, value, fill = where)) + geom_boxplot(outlier.shape = NA) + geom_hline(yintercept = 0, linetype = 2) +
+  facet_wrap(~ metric, ncol = 1, scales = "free_y") + coord_cartesian(ylim = c(-2, 6)) +
+  scale_fill_manual(values = c(`in patch` = "#E31A1C", `outside patch` = "grey70"), name = NULL) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) + labs(x = NULL, y = "per-run DSB")
+```
+
+# 7. Exclusion list
+
+Decision: the patch is an artefact, so its cells are excluded as a **fixed list**. Per-cell
+rules either miss half of it or remove many good cells (`r tr("grid")`), while excluding the
+cluster removes the most misplaced mature cells at no cost to other cells (`r tr("variants")`).
+The list is written once from this clustering and is to be read, not re-derived: cluster
+numbers and boundaries change with any re-clustering. No object is modified here.
+
+```{r exclude}
+# The exclusion list with provenance: cluster source file, resolution and
+# its md5, so a later change to report 57's clustering is detectable.
+EXCL_FILE <- file.path(TAB_DIR, "cite_lowquality_exclude_cells.csv")
+excl <- md %>% filter(patch) %>%
+  transmute(cell, donor, run = as.character(run), rna_celltype = celltype, protein_cluster = k02,
+            rna_count_ratio = round(rna_c, 3), adt_count_ratio = round(adt_c, 3), percent_mt = round(percent.mt, 2),
+            universal_protein_score = round(univ, 3), reason = "low-quality droplet: protein cluster 4 (no universal leukocyte protein, low RNA/ADT depth)")
+write_csv(excl, EXCL_FILE)
+prov <- tibble(item = c("exclusion list", "cells", "source clustering", "resolution", "source md5", "embedding", "written"),
+               value = c(normalizePath(EXCL_FILE), comma(nrow(excl)), normalizePath(params$clusters57), as.character(params$cite_resolution),
+                         unname(tools::md5sum(params$clusters57)), "harmony_cite, 20 dims (joint_LK1-6_harmony_CITE_v2.rds via report 57)",
+                         format(Sys.time(), "%Y-%m-%d %H:%M")))
+write_csv(prov, file.path(TAB_DIR, "cite_lowquality_exclude_provenance.csv"))
+LEG$`exclude-summary` <- c("Cells excluded per run, with the list's provenance.",
+  paste0("Cells of protein cluster ", params$patch_cluster, " (resolution ", params$cite_resolution, ", report 57's Louvain clustering of",
+         " harmony_cite) written to ", basename(EXCL_FILE), "; n and % of each run's cohort cells. Provenance written alongside. ", EXCL, "."))
+bind_rows(md %>% group_by(run = as.character(run)) %>% summarise(cells = n(), excluded = sum(patch), .groups = "drop"),
+          md %>% summarise(run = "all", cells = n(), excluded = sum(patch))) %>%
+  mutate(`% excluded` = round(100 * excluded / cells, 1)) %>% kable(caption = tabcap("exclude-summary"))
+```
+
+# Session info
+
+```{r session}
+# Package versions used for this render.
+sessionInfo()
+```

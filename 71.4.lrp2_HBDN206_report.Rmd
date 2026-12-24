@@ -1,0 +1,279 @@
+---
+title: "LRP2 search of HBDN206: are our novel isoforms seen as protein?"
+subtitle: "Long-read transcripts (Peter Mac) searched against WEHI mass spectrometry"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  lrp2_dir: "../results/lrp2"
+  run: "default_filters_HBDN206"
+  sample: "HBDN206"
+---
+
+```{r setup, include=FALSE}
+# Load packages, set the plot style, and define helpers that number the legends
+knitr::opts_chunk$set(warning = FALSE, message = FALSE, fig.width = 9, dpi = 150)
+suppressPackageStartupMessages({
+  library(data.table)
+  library(ggplot2)
+  library(knitr)
+})
+fig_n <- 0; tab_n <- 0
+figcap <- function(title, method) { fig_n <<- fig_n + 1; sprintf("**Figure %d.** **%s** %s", fig_n, title, method) }
+tabcap <- function(title, method) { tab_n <<- tab_n + 1; sprintf("**Table %d.** **%s** %s", tab_n, title, method) }
+fmt <- function(x) format(x, big.mark = ",", trim = TRUE)
+bar_blue <- "#257de0"
+theme_set(theme_minimal(base_size = 13) +
+            theme(panel.grid.major.y = element_blank(), panel.grid.minor = element_blank(),
+                  plot.title.position = "plot"))
+```
+
+```{r load}
+# Read the LRP2 outputs. Every file must exist: stop at once if one is missing
+run_dir <- file.path(params$lrp2_dir, params$run)
+s5 <- file.path(run_dir, "S5_PROTEOMICS")
+need <- function(p) { f <- Sys.glob(p); if (length(f) != 1) stop("Expected one file, found ", length(f), ": ", p); f }
+pep_lrp2 <- fread(need(file.path(s5, "M4_NOVEL_PEPTIDES", params$sample, "*.novel_peptides.tsv")))
+pep_frag <- fread(need(file.path(s5, "M3_FRAGPIPE", params$sample, "peptide.tsv")))
+prot     <- fread(need(file.path(s5, "M3_FRAGPIPE", params$sample, "protein.tsv")))
+stats    <- fread(need(file.path(s5, "M3_FRAGPIPE", params$sample, "dia-quant-output", "report.stats.tsv")))
+ids      <- fread(need(file.path(run_dir, "S2_TRANSCRIPTOME/M2_GENERATE_HASHIDS/*mapping.txt")))
+filt     <- fread(need(file.path(run_dir, "S2_TRANSCRIPTOME/M3_FILTER_TRANSCRIPTOME/*.filtered_hashids_with_cpm.txt")))
+counts   <- fread(need(file.path(params$lrp2_dir, "input/counts.lrp2.tsv")))
+# SQANTI's gene call decides what LRP2 drops: genes it names novelGene_* are removed
+sqanti   <- fread(need(file.path(run_dir, "S2_TRANSCRIPTOME/M1_SQANTI_QC/*.SQANTI_classification.txt")),
+                  select = c("isoform", "associated_gene"))
+```
+
+```{r database}
+# Read the search database: GENCODE v44 proteins plus the proteins LRP2 predicted
+# from transcripts with reads in this patient
+lines <- readLines(need(file.path(s5, "M1_BUILD_PROTEOME_REFERENCE", params$sample, "*.fasta")))
+is_h <- startsWith(lines, ">")
+db <- data.table(header = sub("^>", "", lines[is_h]),
+                 seq = vapply(split(lines[!is_h], cumsum(is_h)[!is_h]), paste, "", collapse = ""))
+db[, seq := sub("\\*$", "", seq)]
+db[, c("isoform_id", "gene_id", "splice_class", "status", "source") := tstrsplit(header, "|", fixed = TRUE)]
+cpm_col <- paste0(params$sample, "_cpm")
+db[source == "lrp", original_id := ids$original_transcript_id[match(isoform_id, ids$isoform_id)]]
+db[source == "lrp", cpm := filt[[cpm_col]][match(isoform_id, filt$isoform_id)]]
+stopifnot(!anyNA(db[source == "lrp", .(original_id, cpm)]))
+db[, group := fifelse(source == "gencode", "gencode",
+                      fifelse(startsWith(original_id, "NovelTx"), "novel", "annotated"))]
+gencode_seqs <- unique(db[group == "gencode", seq])
+```
+
+```{r digest}
+# Cut every protein in silico the way the search did: strict trypsin (after every K or R),
+# one missed cleavage, 7-35 amino acids, optional loss of the first methionine
+digest <- function(seqs) {
+  # a space after each K/R and a fixed split avoids R's odd lookbehind splitting
+  pieces <- strsplit(gsub("([KR])", "\\1 ", seqs), " ", fixed = TRUE)
+  d <- data.table(i = rep(seq_along(pieces), lengths(pieces)), p = unlist(pieces))
+  d[, first := seq_len(.N) == 1L, by = i]
+  d[, nxt := shift(p, type = "lead"), by = i]
+  out <- rbind(d[, .(i, p, first)], d[!is.na(nxt), .(i, p = paste0(p, nxt), first)])
+  out <- rbind(out[, .(i, p)], out[first & startsWith(p, "M"), .(i, p = substring(p, 2))])
+  unique(out[nchar(p) >= 7 & nchar(p) <= 35])
+}
+useq <- unique(db$seq)
+dig <- digest(useq)
+found <- unique(pep_frag$Peptide)
+# Sanity check: nearly all peptides the search found must be reproduced by this digestion
+reproduced <- mean(found %in% dig$p)
+stopifnot(reproduced > 0.97)
+```
+
+```{r novel_specific}
+# For each peptide: is it in GENCODE, in a protein from an annotated transcript, or only
+# in proteins from our novel transcripts? Expression = summed CPM of the transcripts giving it
+m <- merge(dig[, .(p, seq = useq[i])], db[, .(seq, group, isoform_id, original_id, cpm, gene_id, status)],
+           by = "seq", allow.cartesian = TRUE)
+pp <- m[, .(gencode = any(group == "gencode"), annotated = any(group == "annotated"),
+            novel = any(group == "novel"), cpm = sum(cpm, na.rm = TRUE)), by = p]
+only_novel <- pp[novel & !gencode & !annotated]
+# Also drop peptides that sit anywhere inside a known protein. Mass spec cannot tell
+# I from L, so both are treated as the same letter
+il <- function(x) gsub("I", "L", x, fixed = TRUE)
+known_text <- paste(il(unique(db[group != "novel", seq])), collapse = "#")
+# mclapply splits the text search over 4 cores; it stops below if any core failed
+inside <- unlist(parallel::mclapply(il(only_novel$p), grepl, x = known_text, fixed = TRUE, mc.cores = 4))
+stopifnot(is.logical(inside), length(inside) == nrow(only_novel))
+only_novel <- only_novel[!inside]
+only_novel[, detected := p %in% found]
+novel_prot <- db[group == "novel"]
+novel_new  <- novel_prot[!seq %in% gencode_seqs]
+testable   <- unique(m[p %in% only_novel$p & group == "novel", original_id])
+seen_novel <- unique(m[p %in% only_novel[detected == TRUE, p] & group == "novel", original_id])
+```
+
+```{r expected}
+# Is the number found surprising? Use peptides from annotated transcripts as the yardstick:
+# how often is a peptide detected at a given expression level?
+breaks <- c(0, 1, 5, 20, 100, Inf)
+labs <- c("up to 1", "1-5", "5-20", "20-100", "over 100")
+yard <- pp[annotated == TRUE]
+yard[, detected := p %in% found]
+yard[, bin := cut(cpm, breaks, labs)]
+only_novel[, bin := cut(cpm, breaks, labs)]
+rates <- yard[!is.na(bin), .(n = .N, detected = sum(detected), rate = mean(detected)), by = bin][order(bin)]
+rates[, novel_n := only_novel[, .N, by = bin][match(rates$bin, bin), N]]
+rates[is.na(novel_n), novel_n := 0L]
+rates[, expected := novel_n * rate]
+expected_total <- sum(rates$expected)
+observed_total <- sum(only_novel$detected)
+```
+
+```{r seven}
+# LRP2's own "novel" peptides: which transcripts give them, and does GENCODE contain the sequence?
+gen_text <- paste(il(gencode_seqs), collapse = "#")
+nov <- pep_lrp2[peptide_status == "novel"]
+nov[, original := vapply(strsplit(transcript_id, ","), function(x)
+  paste(ids$original_transcript_id[match(x, ids$isoform_id)], collapse = ", "), "")]
+nov[, gene := vapply(strsplit(transcript_id, ","), function(x)
+  paste(unique(ids$gene_name[match(x, ids$isoform_id)]), collapse = ", "), "")]
+nov[, in_gencode := vapply(il(Sequence), grepl, NA, x = gen_text, fixed = TRUE)]
+# expectation below 0.01 = a match this good is unlikely by chance (display cut-off only)
+nov[, strong := Expectation < 0.01]
+n_ours <- sum(grepl("NovelTx", nov$original))
+```
+
+# Aim
+
+Test whether novel isoforms found by long-read RNA sequencing are also seen as protein in
+the same patient. LRP2 predicts proteins from our transcripts, adds them to GENCODE v44 and
+searches WEHI's mass spectrometry files. This report covers one patient, `r params$sample`
+(TP53 group, run LK1), with LRP2's default filters. It is for validating isoforms and is not
+an Amgen deliverable.
+
+# Conclusions
+
+- **`r if (observed_total == 0) "No novel isoform was confirmed in this patient." else paste(length(seen_novel), "novel transcripts have a peptide of their own.")`**
+  The search identified `r fmt(uniqueN(pep_lrp2$Sequence))` peptides, and `r if (observed_total == 0) "none is" else paste(observed_total, "are")`
+  specific to our novel transcripts.
+- **LRP2 reports `r nrow(nov)` "novel" peptides; `r if (n_ours == 0) "none" else n_ours` come from our novel transcripts.**
+  `r if (n_ours == 0) "All come from transcripts already in GENCODE." else ""` `r sum(nov$in_gencode)` of the `r nrow(nov)` sequences are
+  already part of a GENCODE protein, and the other `r sum(!nov$in_gencode)` are
+  `r if (!any(nov$strong & !nov$in_gencode)) "weak matches" else "listed in the table below"`.
+- **The test had limited power.** About `r signif(expected_total, 2)` peptides would be expected if novel
+  isoforms were translated and detected like annotated ones at the same RNA level. Only
+  `r fmt(length(testable))` novel transcripts could be tested at all. Finding `r observed_total` is a little low, but one
+  patient is too little to conclude that they are not translated.
+- **Novel genes were not tested.** LRP2 removes them before the search, so this says nothing about them.
+- **Not finding a peptide does not show that an isoform is false.**
+
+# What the search found
+
+```{r tab_run}
+# Headline numbers of the search
+kable(data.table(
+  Measure = c("Peptides identified (FragPipe)", "Proteins identified (FragPipe)",
+              paste0("Precursors quantified (DIA-NN), ", sub("\\.mzML$", "", basename(stats$File.Name))),
+              "Peptides used by LRP2 for novelty calls",
+              "  known, RNA also detected", "  known, no RNA detected", "  called novel by LRP2"),
+  Number = fmt(c(uniqueN(pep_frag$Peptide), nrow(prot), stats$Precursors.Identified, uniqueN(pep_lrp2$Sequence),
+             pep_lrp2[peptide_status != "novel" & rna_detection_status == "RNA_detected", .N],
+             pep_lrp2[peptide_status != "novel" & rna_detection_status == "RNA_not_detected", .N], nrow(nov)))),
+  caption = tabcap("Nearly all peptides match known proteins.",
+    paste0("One patient, ", params$sample, ", two DIA raw files (Thermo Astral, WEHI). Searched with FragPipe ",
+           "(MSFragger, DIA-NN) run by LRP2, 1% false discovery rate, strict trypsin. The error rate covers all ",
+           "peptides together; LRP2 does not control it separately for novel ones. Source: FragPipe and LRP2 step M4 tables.")),
+  align = "lr")
+```
+
+# How many novel isoforms could be tested
+
+```{r funnel}
+# Follow our novel transcripts through each step, down to a peptide of their own
+sent <- counts[startsWith(transcript_id, "NovelTx"), transcript_id]
+stopifnot(all(sent %in% sqanti$isoform))
+known <- sqanti[isoform %in% sent & !startsWith(associated_gene, "novelGene"), isoform]
+fun <- data.table(
+  step = c("Novel transcripts given to LRP2", "In a known gene (SQANTI)", "Passed LRP2's filters",
+           "Expressed here, with a predicted protein", "Protein not in GENCODE",
+           "Has a peptide of its own", "That peptide was found"),
+  n = c(length(sent), length(known), sum(startsWith(filt$original_transcript_id, "NovelTx")),
+        uniqueN(novel_prot$original_id), uniqueN(novel_new$original_id), length(testable), length(seen_novel)))
+fun[, step := factor(step, rev(step))]
+stopifnot(!is.unsorted(rev(fun$n)))
+```
+
+```{r fig_funnel, fig.height=4.2, fig.cap=figcap("Few novel transcripts could be tested by mass spectrometry.", paste0("Bars: number of our novel transcripts (Bambu, GENCODE v44 guide, six runs LK1-LK6 pooled) left after each step; bar length is on a square-root scale so small groups stay visible. Expressed = CPM above 0 in ", params$sample, ". A peptide of its own = a tryptic peptide of 7-35 amino acids, up to one missed cleavage, found in no GENCODE protein and in no protein predicted from an annotated transcript (I and L treated as the same). Source: LRP2 run ", params$run, "."))}
+# Bar for each step; numbers are printed because the scale is not linear
+ggplot(fun, aes(n, step)) +
+  geom_col(fill = bar_blue, width = 0.6) +
+  geom_text(aes(label = fmt(n)), hjust = -0.15, colour = "grey20") +
+  scale_x_continuous(trans = "sqrt", expand = expansion(c(0, 0.14))) +
+  labs(x = "Novel transcripts (square-root scale)", y = NULL) +
+  theme(axis.text.x = element_blank(), panel.grid.major.x = element_blank())
+```
+
+LRP2 drops every transcript in a gene that GENCODE does not have. Those
+`r fmt(length(sent) - length(known))` transcripts need the modified LRP2
+([sheynkman-lab/LRP2 issue 193](https://github.com/sheynkman-lab/LRP2/issues/193)).
+
+# Is the result surprising?
+
+Mass spectrometry sees only part of the proteome, so many real proteins give no peptide. To judge
+what to expect, I measured how often peptides from *annotated* transcripts were found at each RNA level,
+and applied those rates to the `r fmt(nrow(only_novel))` peptides specific to novel transcripts.
+
+```{r fig_rates, fig.height=3.6, fig.cap=figcap("Peptides from weakly expressed transcripts are rarely found.", paste0("Bars: share of possible tryptic peptides from annotated transcripts that the search identified, by RNA level (summed CPM in ", params$sample, " of all transcripts containing the peptide). n = ", fmt(sum(rates$n)), " possible peptides. Digestion in silico as in Figure 1. Source: search database and FragPipe peptide.tsv."))}
+# Detection rate of ordinary peptides at each RNA level
+ggplot(rates, aes(rate, factor(bin, rev(labs)))) +
+  geom_col(fill = bar_blue, width = 0.6) +
+  geom_text(aes(label = sprintf("%.2f%%", 100 * rate)), hjust = -0.15, colour = "grey20") +
+  scale_x_continuous(labels = function(x) paste0(100 * x, "%"), expand = expansion(c(0, 0.14))) +
+  labs(x = "Possible peptides that were found", y = "RNA level (CPM)")
+```
+
+```{r tab_expected}
+# Expected number of novel peptides at each RNA level
+kable(rates[, .(`RNA level (CPM)` = bin, `Annotated: possible peptides` = fmt(n), `Found` = fmt(detected),
+                `Rate` = sprintf("%.2f%%", 100 * rate), `Novel: possible peptides` = fmt(novel_n),
+                `Expected to be found` = sprintf("%.1f", expected),
+                `Actually found` = vapply(bin, function(b) sum(only_novel$detected[which(only_novel$bin == b)]), 0L))],
+  caption = tabcap(sprintf("About %s novel peptides expected, %d found.", signif(expected_total, 2), observed_total),
+    paste0("Expected = novel-specific possible peptides x detection rate of annotated peptides at the same RNA level. ",
+           "This assumes novel isoforms are translated as often as annotated ones and that their predicted protein is right, ",
+           "so it is an upper guide, not a formal test. ", params$sample, " only. Source: as Figure 2.")),
+  align = "lrrrrrr")
+```
+
+# The peptides LRP2 calls novel
+
+```{r tab_seven}
+# One row per peptide LRP2 labels novel, best match first
+kable(nov[order(Expectation), .(Peptide = Sequence, Gene = gene, Transcript = original, Spectra = PSM,
+        `Expectation` = formatC(Expectation, format = "g", digits = 2),
+        `Match` = fifelse(strong, "strong", "weak"),
+        `In a GENCODE protein` = fifelse(in_gencode, "yes", "no"))],
+  caption = tabcap(sprintf("%s of the %d peptides come from our novel transcripts.", if (n_ours == 0) "None" else n_ours, nrow(nov)),
+    paste0("All peptides with LRP2 status novel in ", params$sample, ". Expectation = MSFragger's estimate of how many matches ",
+           "this good would arise by chance (lower is better; strong = below 0.01, a display cut-off). In a GENCODE protein = ",
+           "sequence occurs anywhere in a v44 protein, I and L treated as the same. Source: LRP2 step M4.")),
+  align = "lllrrll")
+```
+
+Peptides that are in GENCODE but still called novel come from a predicted protein that starts partway
+along the known one, so the cut before the peptide is not a normal trypsin site. The strong ones may mark an
+alternative start or a broken-down protein; they are not evidence for a new isoform.
+
+# Limits
+
+- One patient and two raw files. HBDN474 and HBDN557 have not been run.
+- The transcript list matches the one sent to WEHI minus transcripts without a strand.
+  WEHI was advised to remove those too; their final edited files are still to be confirmed.
+- LRP2's 1% error rate is for all peptides together. Any future novel peptide needs its own check.
+- `r sprintf("%.1f%%", 100 * reproduced)` of identified peptides are reproduced by the in-silico digestion used here.
+
+# Session
+
+```{r session}
+# Record package versions
+sessionInfo()
+```

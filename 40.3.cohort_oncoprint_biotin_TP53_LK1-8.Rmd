@@ -1,0 +1,2035 @@
+---
+title: "Cohort oncoprint, QC summary, CITE-biotin, HSC/MPP-LMPP biology and TP53-mutant AML"
+subtitle: "8 runs (LK1-LK8), 26 donors (7 normals, 19 AML): normals then AML grouped by TP53 / FLT3 / KRAS-NRAS; DSB anchored protein values"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  dsb_cache: "../results/DSB_normalisation_LK1-8/cache"
+  joint_cache: "../results/joint_umap_LK1-8/cache"
+  hsc_cache: "../results/hsc_lmpp_umap_LK1-8/cache"
+  out_dir: "../results/cohort_biotin_tp53_LK1-8"
+  annot_dir: "../annotation"
+  onco_dir: "../results/oncoprint_LK1-8"
+  longread_dir: "../results/long_read"
+  # Never used (LK1-8 cohort, 26 donors / 7 normals): HBDN498-TP53 = B-ALL;
+  # AWEI486 = removed on request; normal-CD34-01 = CD34-depleted, not whole
+  # marrow; MOLM13 = cell line; AWEI287 = LK8, 490 cells; HBDN501-KMT2A =
+  # LK1 copy of AWEI501's 3/11/2025 sample (the LK5 copy, with most cells,
+  # is kept). The LK8 copy of AWEI501 shares the name, so it is removed by
+  # run in 36.1/32.1 when the per-run caches are built.
+  exclude_donors: !r c("HBDN498-TP53", "AWEI486", "normal-CD34-01", "MOLM13", "AWEI287", "HBDN501-KMT2A")
+  # Runs whose biotin staining failed: biotin is set to NA for every cell of
+  # these runs, so no biotin figure or test uses them.
+  # LK7/LK8: stain checked in 36.1 ("Biotin stain check") and OK, so kept.
+  biotin_failed_runs: !r c("LK1", "LK2")
+  min_cells: 20
+  min_cells_donor_pb: 50
+  fdr_cutoff: 0.05
+  logfc_cutoff: 1
+  n_dims: 30
+  cluster_resolution: 0.3
+  rebuild: FALSE
+---
+
+```{r setup, include=FALSE}
+# Every figure is written twice: a PNG that the HTML embeds, and a PDF in
+# the shared figure folder so the panels can be reused in slides or a
+# manuscript without re-rendering the report.
+PDF_DIR <- "../results/figures/pdfs_LK1-8"
+dir.create(PDF_DIR, recursive = TRUE, showWarnings = FALSE)
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 7, dev = c("png", "pdf"), dpi = 150,
+                      fig.path = file.path(PDF_DIR, "40_"))
+suppressPackageStartupMessages({
+  library(Seurat); library(SeuratObject); library(Matrix); library(edgeR)
+  library(dplyr); library(tidyr); library(tibble); library(stringr); library(purrr)
+  library(ggplot2); library(scales); library(readxl); library(DT); library(patchwork); library(ggrepel)
+  library(ComplexHeatmap)
+})
+set.seed(1234)
+theme_set(theme_bw(base_size = 12))
+# AUCell, decoupleR and fgsea print text progress bars to stdout, which
+# knitr captures into the report; quiet() swallows that output while
+# leaving real errors alone.
+quiet <- function(expr) { out <- NULL; invisible(capture.output(out <- suppressMessages(expr), type = "output")); out }
+OUT_DIR <- params$out_dir; CACHE_DIR <- file.path(OUT_DIR, "cache"); FIG_DIR <- file.path(OUT_DIR, "figures"); TAB_DIR <- file.path(OUT_DIR, "tables")
+for (d in c(OUT_DIR, CACHE_DIR, FIG_DIR, TAB_DIR)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+PALETTE_PATH <- file.path(params$annot_dir, "celltype_color_palette.rds")
+celltype_palette <- if (file.exists(PALETTE_PATH)) readRDS(PALETTE_PATH) else list()
+celltype_cols  <- c(celltype_palette$celltype_cols, "Stromal" = "grey25"); celltype_cols["B"] <- "#33A02C"
+celltype_order <- unique(c(celltype_palette$celltype_order, "Stromal"))
+run_cols <- setNames(RColorBrewer::brewer.pal(8, "Dark2"), paste0("LK", 1:8))
+cat_cols <- c(Cancer = "#E31A1C", Normal = "#2171B5")
+geno_cols <- c(Normal = "#2171B5", TP53 = "#B2182B", FLT3 = "#E08214", `KRAS/NRAS` = "#7B3294", Other = "grey50")
+
+# Genes that are not annotated protein-coding symbols (Ensembl IDs, clone-
+# based lncRNA names, LINC/MIR/SNOR families) are dropped from every RNA
+# test in this report.
+UNANNOTATED <- "^(ENSG|AC[0-9]+[.]|AL[0-9]+[.]|AP[0-9]+[.]|LINC[0-9]|RP[0-9]+-|MIR[0-9]|SNOR[AD]|Z[0-9]{5}[.]|[A-Z]+[0-9]+[.][0-9]+$)"
+shuffle_rows <- function(d) d[sample.int(nrow(d)), , drop = FALSE]
+```
+
+# Aim
+
+One cohort-level report for 8 runs, LK1-LK8 (26 donors: 7 normals, 19 AML,
+after the exclusions listed under Inputs):
+
+1. an oncoprint with normals first and AML donors grouped by TP53, FLT3 and
+   KRAS/NRAS mutations - the donor order every later heatmap keeps;
+2. cohort QC for RNA, ADT and long-read sequencing: totals and per-cell counts;
+3. CITE-biotin (surface glycosylation, DSB anchored): the cohort UMAP, the
+   biotin heatmap in oncoprint order, and biotin-high vs biotin-low HSC/MPP-LMPP
+   cells by pseudobulk RNA and CITE;
+4. HSC/MPP-LMPP clusters by genotype: cluster markers, AUCell pathways,
+   DoRothEA transcription-factor activity;
+5. TP53-mutant AML in the compartment: the donor set, pathways, and CITE
+   markers higher in TP53-mutant cells (DSB anchored).
+
+# Conclusions
+
+*To be filled in once the analysis is complete.*
+
+# Inputs
+
+Removed before anything is computed; they appear in no figure or test:
+**HBDN498-TP53** (B-ALL, a different disease), **AWEI486** (removed on
+request), **normal-CD34-01** (CD34-depleted, not whole marrow), **MOLM13**
+(cell line; in the LK1-6 version it was still drawn on the cohort UMAP, here it
+is not), **AWEI287** (LK8, 490 cells), and two repeat copies of AWEI501's
+3/11/2025 sample: **HBDN501-KMT2A** (LK1) and **AWEI501 in LK8** (removed from
+the LK8 cache in 36.1/32.1); the LK5 copy of AWEI501, with the most cells, is
+kept. **HBDN533** (LK8) is in the TP53 group on a subclonal TP53 call (Ser241,
+1-3% VAF). Biotin: LK1 and LK2 failed and are left out of biotin figures and tests;
+the LK7 and LK8 stains were checked (see 36.1) and are OK, so they are kept.
+
+```{r inputs}
+# Cells, raw ADT, per-run DSB and metadata from report 36's caches; anchor
+# coefficients from the same report. Donor genotype from the oncoprint table.
+RUNS <- paste0("LK", 1:8)
+slim <- lapply(RUNS, function(r) readRDS(file.path(params$dsb_cache, paste0("slim_", r, ".rds"))))
+md  <- bind_rows(lapply(slim, `[[`, "md"))
+adt <- do.call(cbind, lapply(slim, `[[`, "adt")); dsb <- do.call(cbind, lapply(slim, `[[`, "dsb")); rm(slim); gc(verbose = FALSE)
+colnames(adt) <- colnames(dsb) <- md$cell
+
+onco_files <- sort(list.files(params$onco_dir, pattern = "^AML_cohort_oncoprint_table_.*\\.xlsx$", full.names = TRUE))
+onco <- as.data.frame(read_excel(tail(onco_files, 1), sheet = 1))
+MUT_COLS <- c("TP53", "KRAS_NRAS", "FLT3", "NPM1", "DNMT3A", "Spliceosome", "KMT2A_translocation", "Complex_karyotype")
+donor_meta <- onco %>%
+  transmute(donor = Donor_ID, run_onco = Run, category = Sample_category, disease_state = Disease_state, BM_Blast_pct,
+            cell_state_tier = Cell_state_tier, LSC17_score, FAB, ELN,
+            pct_stem = pct_lineage_Stem_progenitor, pct_myeloid = pct_lineage_Myeloid_DC,
+            pct_lymphoid = pct_lineage_Lymphoid, pct_erythroid = pct_lineage_Erythroid, pct_other = pct_lineage_Other,
+            across(all_of(MUT_COLS), ~ !is.na(.x) & .x %in% c("Mutant", "Yes")), Other_mutations) %>%
+  filter(!donor %in% params$exclude_donors) %>%
+  mutate(genotype_group = case_when(category == "Normal" ~ "Normal", TP53 ~ "TP53", FLT3 ~ "FLT3", KRAS_NRAS ~ "KRAS/NRAS", TRUE ~ "Other"),
+         genotype_group = factor(genotype_group, levels = names(geno_cols)))
+
+# Everything downstream excludes params$exclude_donors. In the LK1-6
+# version MOLM13 was kept here for the cohort UMAP; it is now excluded
+# everywhere, so md_all and md hold the same donors.
+md_all <- md %>% filter(!sample_name %in% params$exclude_donors, !is.na(predicted_CellType_Broad)) %>%
+  mutate(donor = sample_name, run = factor(run, levels = RUNS)) %>%
+  left_join(onco %>% transmute(donor = Donor_ID, category = Sample_category), by = "donor")
+
+md <- md %>% filter(!sample_name %in% params$exclude_donors, !is.na(predicted_CellType_Broad)) %>%
+  mutate(donor = sample_name, run = factor(run, levels = RUNS),
+         celltype = factor(predicted_CellType_Broad, levels = intersect(celltype_order, unique(predicted_CellType_Broad)))) %>%
+  left_join(donor_meta %>% select(donor, category, genotype_group), by = "donor")
+stopifnot(!any(is.na(md$category)))
+adt <- adt[, md$cell]; dsb <- dsb[, md$cell]
+
+# Anchored DSB for every cell (report 36 coefficients, per run x protein).
+anchor <- readRDS(file.path(params$dsb_cache, "harmonised_donor_celltype_medians.rds"))$anchor
+dsb_anch <- dsb
+for (r in RUNS) {
+  cf <- anchor %>% filter(run == r) %>% arrange(match(protein, rownames(dsb)))
+  j <- which(md$run == r); dsb_anch[, j] <- (dsb[, j, drop = FALSE] - cf$a) / cf$b
+}
+isotypes <- grep("^(Mouse|Rat|Armenian-Hamster)-Ig", rownames(dsb), value = TRUE)
+
+# The biotin stain failed in the runs listed in params$biotin_failed_runs,
+# so those values carry no information about surface glycosylation. They
+# are set to NA rather than zero: zero would be read as "no biotin", which
+# is a measurement this experiment did not make. Every biotin figure and
+# test below drops NA, which also drops those runs' donors from the
+# biotin-high/low analyses.
+biotin_na <- which(md$run %in% params$biotin_failed_runs)
+dsb_anch["biotin", md$cell[biotin_na]] <- NA_real_
+cat(sprintf("biotin set to NA for %s: %s cells of %s donors\n", paste(params$biotin_failed_runs, collapse = ", "),
+            comma(length(biotin_na)), n_distinct(md$donor[biotin_na])))
+
+# Donor order used everywhere: normals, then TP53, FLT3, KRAS/NRAS, other;
+# within a group by run then name.
+donor_order <- donor_meta %>% left_join(md %>% distinct(donor, run), by = "donor") %>%
+  arrange(genotype_group, run, donor) %>% pull(donor)
+donor_meta <- donor_meta %>% mutate(donor = factor(donor, levels = donor_order)) %>% arrange(donor)
+cat(sprintf("Excluded donors: %s\n%d cells, %d donors (%d normal, %d AML)\n", paste(params$exclude_donors, collapse = ", "),
+            ncol(dsb), length(donor_order), sum(donor_meta$category == "Normal"), sum(donor_meta$category == "Cancer")))
+
+# The report-32 joint object is read once for its UMAP coordinates and its
+# genes-per-cell (nFeature_RNA, not carried in the report-36 caches); cached.
+UMAP_PATH <- file.path(CACHE_DIR, "joint_umap_coords.rds")
+if (!file.exists(UMAP_PATH) || params$rebuild) {
+  joint <- readRDS(file.path(params$joint_cache, "joint_LK1-8_harmony.rds"))
+  saveRDS(as.data.frame(Embeddings(joint, "umap")) %>% setNames(c("UMAP1", "UMAP2")) %>% rownames_to_column("cell") %>%
+            mutate(nFeature_RNA = joint$nFeature_RNA[cell]), UMAP_PATH)
+  rm(joint); gc(verbose = FALSE)
+}
+joint_md <- readRDS(UMAP_PATH)
+md <- md %>% left_join(joint_md %>% select(cell, nFeature_RNA), by = "cell")
+```
+
+# 1. Oncoprint
+
+```{r zeng-pattern}
+# The Van Galen-style "cell state tier" carried in the oncoprint table is a
+# plain argmax over three signatures (HSC_Prog / GMP / Myeloid), with no tie
+# margin. GMP almost never wins that contest even in donors that are a third
+# GMP cells, so the tier reports no GMP donor at all once the MOLM13 cell
+# line is excluded - which is a property of the metric, not of the marrows.
+#
+# The composition-based classification used by the field is applied here
+# instead, following the project's own implementation in
+# 23.zeng_differentiation_pattern_classification.R: every cell's fine
+# BoneMarrowMap state is mapped to one of Zeng et al.'s 13 AML
+# differentiation states (supplementary table S9), each donor becomes a
+# percentage vector over those states, and the donor is assigned the
+# recurrent differentiation pattern (c01-c12) whose reference centroid its
+# vector correlates with best. One of those patterns is "c10 - GMP", so a
+# GMP-dominant donor can actually be called. This is the same logic van
+# Galen et al. use - classify cells, then describe the patient by
+# composition - rather than one signature argmax per donor.
+ZENG_XLSX <- file.path(params$annot_dir, "zeng_bonemarrowmap_atlas", "supplementary_tables_s1-s21.xlsx")
+CENTROIDS <- "../results/zeng_differentiation_patterns/zeng_reference_pattern_centroids.csv"
+ZENG_PATH <- file.path(CACHE_DIR, "zeng_pattern_per_donor.rds")
+if ((!file.exists(ZENG_PATH) || params$rebuild) && file.exists(ZENG_XLSX) && file.exists(CENTROIDS)) {
+  s9 <- read_excel(ZENG_XLSX, sheet = "S9 - AML Differentiation States") %>%
+    rename(predicted_CellType = `Cell State`, diffstate = `AML Differentiation State`) %>%
+    filter(diffstate != "Unassigned - not adequately enriched by NMF") %>%
+    mutate(diffstate_code = recode(diffstate,
+             "HSC_MPP" = "HSCMPP", "LMPP" = "LMPP", "Early_Lymphoid" = "EarlyLymphoid",
+             "Pro-B / Pre-B" = "ProBPreB", "MEP_MkP" = "MEPMkP", "EoBasoMast" = "EoBasoMast",
+             "Early_Erythroid" = "EarlyEry", "Late_Erythroid" = "LateEry", "GMP" = "GMP",
+             "ProMono" = "ProMono", "Monocyte" = "Monocyte", "cDC" = "cDC", "pDC" = "pDC"),
+           match_key = tolower(gsub("[- ]", "", predicted_CellType)))
+  cent <- read.csv(CENTROIDS, check.names = FALSE)
+  states <- setdiff(colnames(cent), "Differentiation_Pattern")
+  # Each donor's own cells through the identical mapping, so both sides of
+  # the correlation are built the same way.
+  comp <- md %>% mutate(match_key = tolower(gsub("[- ]", "", predicted_CellType))) %>%
+    inner_join(s9 %>% select(match_key, diffstate_code), by = "match_key") %>%
+    count(donor, diffstate_code) %>% group_by(donor) %>% mutate(pct = 100 * n / sum(n), mapped = sum(n)) %>% ungroup()
+  mat <- comp %>% select(donor, diffstate_code, pct) %>% pivot_wider(names_from = diffstate_code, values_from = pct, values_fill = 0)
+  for (st in setdiff(states, colnames(mat))) mat[[st]] <- 0
+  M <- as.matrix(mat[, states]); rownames(M) <- mat$donor
+  C <- as.matrix(cent[, states]); rownames(C) <- cent$Differentiation_Pattern
+  r <- cor(t(M), t(C))
+  zeng <- tibble(donor = rownames(r), zeng_pattern = colnames(r)[max.col(r)], zeng_r = apply(r, 1, max),
+                 n_mapped = comp %>% distinct(donor, mapped) %>% { .$mapped[match(rownames(r), .$donor)] }) %>%
+    left_join(as.data.frame(M) %>% rownames_to_column("donor") %>% select(donor, pct_GMP = GMP, pct_HSCMPP = HSCMPP, pct_Monocyte = Monocyte), by = "donor")
+  saveRDS(zeng, ZENG_PATH)
+}
+if (file.exists(ZENG_PATH)) {
+  zeng <- readRDS(ZENG_PATH)
+  write.csv(zeng, file.path(TAB_DIR, "zeng_differentiation_pattern_per_donor.csv"), row.names = FALSE)
+  donor_meta <- donor_meta %>% left_join(zeng %>% select(donor, zeng_pattern, zeng_r, pct_GMP), by = c("donor" = "donor"))
+  knitr::kable(zeng %>% mutate(donor = factor(donor, levels = donor_order)) %>% arrange(donor) %>%
+                 transmute(donor, zeng_pattern, correlation = round(zeng_r, 3), cells_mapped = n_mapped,
+                           `%GMP` = round(pct_GMP, 1), `%HSC/MPP` = round(pct_HSCMPP, 1), `%Monocyte` = round(pct_Monocyte, 1)),
+               caption = "Zeng differentiation pattern per donor (composition-based, nearest reference centroid)")
+} else {
+  zeng <- NULL
+  cat("Zeng supplementary tables or reference centroids not found; the composition-based pattern is skipped.\n")
+}
+```
+
+
+```{r oncoprint, fig.height=15, fig.width=14}
+# Rows: the curated driver columns of the oncoprint table plus every gene
+# named in Other_mutations. Normals are confirmed healthy and shown as WT
+# on every row; an AML donor with no call on a row is blank (not tested /
+# not called), never upgraded to WT. Columns in the fixed donor order,
+# split by genotype group.
+other_genes <- donor_meta %>% filter(!is.na(Other_mutations)) %>% pull(Other_mutations) %>% str_split(",\\s*") %>% unlist() %>% unique() %>% sort()
+# Row order mirrors the column grouping: TP53, FLT3, KRAS/NRAS first, then
+# the remaining curated drivers, then the genes from Other_mutations.
+ROW_ORDER <- c("TP53", "FLT3", "KRAS_NRAS", "NPM1", "DNMT3A", "Spliceosome", "KMT2A_translocation", "Complex_karyotype")
+row_names <- c(ROW_ORDER, other_genes)
+onco_mat <- sapply(donor_order, function(d) {
+  r <- donor_meta[donor_meta$donor == d, ]
+  others <- if (is.na(r$Other_mutations)) character(0) else str_split(r$Other_mutations, ",\\s*")[[1]]
+  vapply(row_names, function(g) {
+    hit <- if (g %in% MUT_COLS) isTRUE(r[[g]]) else g %in% others
+    if (hit) "Mutant" else if (r$category == "Normal") "WT" else ""
+  }, character(1))
+})
+# HBDN533's TP53 is subclonal (Ser241, 1-3% VAF): still counted as TP53,
+# but drawn as its own call type (half-height pink bar).
+SUBCLONAL_TP53 <- intersect("HBDN533", colnames(onco_mat))
+onco_mat["TP53", SUBCLONAL_TP53] <- "Subclonal"
+rownames(onco_mat) <- str_replace_all(row_names, "_", "/")
+write.csv(onco_mat, file.path(TAB_DIR, "oncoprint_matrix.csv"))
+
+col_fun <- c(Mutant = "firebrick3", Subclonal = "lightpink2", WT = "grey75")
+alter_fun <- c(background = function(x, y, w, h) grid::grid.rect(x, y, w, h, gp = grid::gpar(fill = "grey95", col = "white")),
+               Mutant = function(x, y, w, h) grid::grid.rect(x, y, w, h, gp = grid::gpar(fill = col_fun["Mutant"], col = "white")),
+               Subclonal = function(x, y, w, h) grid::grid.rect(x, y, w, h * 0.5, gp = grid::gpar(fill = col_fun["Subclonal"], col = "white")),
+               WT = function(x, y, w, h) grid::grid.rect(x, y, w, h, gp = grid::gpar(fill = col_fun["WT"], col = "white")))
+n_cells_donor <- md %>% count(donor) %>% { setNames(.$n, .$donor) }
+
+# Top annotation, as in the earlier oncoprint (oncoscript.Rmd): sample type,
+# disease state, blast percentage as a white-to-dark-green shade, the Van
+# Galen cell-state tier (Primitive/Intermediate -> GMP -> Mature, with
+# Normal as a category rather than a point on that scale) and LSC17.
+# Added here: the batch, the broad-lineage composition of each donor's
+# cells as a stacked bar, and the number of cells. Every track is matched
+# to donor_order, so nothing can drift out of the column order.
+tier_levels <- c("Primitive/Intermediate", "GMP", "Mature", "Normal")
+tier_cols <- setNames(c("purple4", "goldenrod2", "seagreen", "grey60"), tier_levels)
+disease_levels <- sort(unique(na.omit(donor_meta$disease_state)))
+lineage_mat <- donor_meta %>% select(pct_stem, pct_myeloid, pct_lymphoid, pct_erythroid, pct_other) %>% as.matrix()
+lineage_mat[is.na(lineage_mat)] <- 0
+colnames(lineage_mat) <- c("Stem/progenitor", "Myeloid/DC", "Lymphoid", "Erythroid", "Other")
+lineage_cols <- c(`Stem/progenitor` = "#1B9E77", `Myeloid/DC` = "#E31A1C", Lymphoid = "#2171B5", Erythroid = "#C51B8A", Other = "grey70")
+
+# The composition-based pattern and the GMP percentage sit next to the
+# signature-argmax tier, so the two can be read against each other.
+zeng_levels <- if (!is.null(zeng)) sort(unique(donor_meta$zeng_pattern)) else character(0)
+zeng_cols <- if (length(zeng_levels)) setNames(grDevices::hcl.colors(length(zeng_levels), "Dark 3"), zeng_levels) else NULL
+top_ann <- HeatmapAnnotation(
+  Sample_type     = as.character(donor_meta$category),
+  Genotype_group  = as.character(donor_meta$genotype_group),
+  Disease_state   = donor_meta$disease_state,
+  Batch           = md %>% distinct(donor, run) %>% { setNames(as.character(.$run), .$donor) } %>% .[donor_order],
+  BM_Blast_pct    = as.numeric(donor_meta$BM_Blast_pct),
+  Cell_state_tier = factor(donor_meta$cell_state_tier, levels = tier_levels),
+  Zeng_pattern    = if (!is.null(zeng)) donor_meta$zeng_pattern else NULL,
+  pct_GMP         = if (!is.null(zeng)) as.numeric(donor_meta$pct_GMP) else NULL,
+  LSC17           = as.numeric(donor_meta$LSC17_score),
+  Lineage         = anno_barplot(lineage_mat, gp = grid::gpar(fill = lineage_cols, col = NA), height = unit(1.6, "cm"), bar_width = 0.85),
+  Cells           = anno_barplot(n_cells_donor[donor_order], height = unit(1.2, "cm")),
+  col = list(
+    Sample_type     = c(Cancer = "firebrick3", Normal = "steelblue4", `Cell line` = "grey40"),
+    Genotype_group  = geno_cols,
+    Disease_state   = setNames(grDevices::rainbow(length(disease_levels), s = 0.5, v = 0.85), disease_levels),
+    Batch           = run_cols,
+    BM_Blast_pct    = circlize::colorRamp2(c(0, 100), c("white", "darkgreen")),
+    Cell_state_tier = tier_cols,
+    Zeng_pattern    = zeng_cols,
+    pct_GMP         = circlize::colorRamp2(c(0, 40), c("white", "#33A02C")),
+    LSC17           = circlize::colorRamp2(range(donor_meta$LSC17_score, na.rm = TRUE), c("white", "darkorange"))),
+  na_col = "grey90", annotation_name_side = "left", annotation_name_gp = grid::gpar(fontsize = 9),
+  gap = unit(1, "mm"))
+
+# The stacked lineage bar needs its own legend; anno_barplot does not make one.
+lineage_lgd <- Legend(labels = colnames(lineage_mat), legend_gp = grid::gpar(fill = lineage_cols), title = "Lineage (% of cells)")
+
+# show_column_names puts the donor IDs under the columns; right_annotation
+# = NULL drops oncoPrint's default per-row mutation-proportion barplot,
+# which duplicated the percentages already printed on the left.
+ht <- oncoPrint(onco_mat, alter_fun = alter_fun, col = col_fun, row_order = seq_len(nrow(onco_mat)),
+                column_order = seq_along(donor_order), column_split = donor_meta$genotype_group,
+                top_annotation = top_ann, right_annotation = NULL, show_pct = TRUE,
+                show_column_names = TRUE, column_names_gp = grid::gpar(fontsize = 9), column_names_rot = 60,
+                column_title = "AML cohort, 8 runs (LK1-LK8), 26 donors: normals, then AML by TP53 / FLT3 / KRAS-NRAS",
+                heatmap_legend_param = list(title = "Call", at = c("Mutant", "Subclonal", "WT"),
+                                            labels = c("Mutant", "Subclonal (TP53, HBDN533)", "WT (normals)")))
+draw(ht, annotation_legend_list = list(lineage_lgd), merge_legends = TRUE)
+```
+
+**Figure 1.** Oncoprint of `r length(donor_order)` donors
+(`r sum(donor_meta$category == "Normal")` normals, `r sum(donor_meta$category == "Cancer")` AML)
+across 8 runs (LK1-LK8): normals, then AML by the first of TP53, FLT3,
+KRAS/NRAS that applies. Mutations from the LK1-8 oncoprint table
+(`results/oncoprint_LK1-8`, built by 40.2 from AMGEN_project_samples_new.xlsx);
+lineage and cell counts from the 36.1 per-run caches. *Half-height pink bar:
+HBDN533 (LK8), TP53 Ser241 subclonal (1% VAF; 3% in the Jul-25 sample),
+counted in the TP53 group.* Excluded: `r paste(params$exclude_donors, collapse = ", ")`
+and the LK8 copy of AWEI501.
+
+```{r donor-table}
+knitr::kable(donor_meta %>% left_join(md %>% count(donor, run, name = "n_cells") %>% mutate(donor = factor(donor, levels = donor_order)), by = "donor") %>%
+               select(donor, run, category, genotype_group, disease_state, BM_Blast_pct, cell_state_tier, LSC17_score, n_cells, Other_mutations),
+             caption = "Donors in oncoprint order")
+```
+
+# 2. Cohort QC: RNA, ADT, long-read
+
+```{r qc-summary}
+# Cohort totals and per-cell medians, pooled over all cells of the 20
+# donors (not per run). RNA UMIs from the objects' nCount_RNA; ADT UMIs
+# summed over the 185 tags from the raw counts; genes detected per cell
+# from nFeature_RNA where present, antibodies detected = tags with >= 1 UMI.
+qc_cells <- md %>% mutate(adt_umis = colSums(adt)[cell], adt_detected = colSums(adt > 0)[cell])
+qc_tot <- tibble(
+  modality = c("RNA (short-read)", "ADT (CITE-seq)"),
+  cells = nrow(qc_cells),
+  total_UMIs = c(sum(qc_cells$nCount_RNA), sum(qc_cells$adt_umis)),
+  median_UMIs_per_cell = c(median(qc_cells$nCount_RNA), median(qc_cells$adt_umis)),
+  median_features_per_cell = c(median(qc_cells$nFeature_RNA, na.rm = TRUE), median(qc_cells$adt_detected)),
+  feature = c("genes detected", "antibodies detected (of 185)"))
+write.csv(qc_tot, file.path(TAB_DIR, "qc_cohort_totals.csv"), row.names = FALSE)
+knitr::kable(qc_tot, format.args = list(big.mark = ","), caption = "Cohort totals and per-cell medians, all 26 donors pooled")
+
+qc_donor <- qc_cells %>% group_by(donor, run, category, genotype_group) %>%
+  summarise(cells = n(), RNA_total_UMIs = sum(nCount_RNA), RNA_median_UMIs = median(nCount_RNA), RNA_median_genes = median(nFeature_RNA, na.rm = TRUE),
+            ADT_total_UMIs = sum(adt_umis), ADT_median_UMIs = median(adt_umis), ADT_median_detected = median(adt_detected), .groups = "drop") %>%
+  mutate(donor = factor(donor, levels = donor_order)) %>% arrange(donor)
+write.csv(qc_donor, file.path(TAB_DIR, "qc_per_donor.csv"), row.names = FALSE)
+DT::datatable(qc_donor, rownames = FALSE, options = list(pageLength = 25), caption = "Per donor (oncoprint order)")
+```
+
+```{r qc-plots, fig.height=8, fig.width=12}
+# Per-cell UMI distributions for RNA and ADT across the cohort, per donor in
+# oncoprint order, and the total UMIs per donor.
+qc_long <- qc_cells %>% select(donor, genotype_group, RNA = nCount_RNA, ADT = adt_umis) %>%
+  pivot_longer(c(RNA, ADT), names_to = "modality", values_to = "UMIs") %>% mutate(donor = factor(donor, levels = donor_order))
+p1 <- ggplot(qc_long, aes(x = donor, y = UMIs, fill = genotype_group)) + geom_violin(scale = "width", linewidth = 0.2) +
+  stat_summary(fun = median, geom = "point", size = 0.8) + scale_y_log10(labels = comma) + scale_fill_manual(values = geno_cols) +
+  facet_wrap(~ modality, ncol = 1, scales = "free_y") + labs(x = NULL, y = "UMIs per cell (log10)", title = "Counts per cell") +
+  theme(axis.text.x = element_text(angle = 60, hjust = 1))
+p2 <- qc_donor %>% select(donor, genotype_group, RNA = RNA_total_UMIs, ADT = ADT_total_UMIs) %>% pivot_longer(c(RNA, ADT), names_to = "modality", values_to = "total") %>%
+  ggplot(aes(x = donor, y = total, fill = genotype_group)) + geom_col() + scale_y_continuous(labels = comma) + scale_fill_manual(values = geno_cols, guide = "none") +
+  facet_wrap(~ modality, ncol = 1, scales = "free_y") + labs(x = NULL, y = "total UMIs", title = "Total counts per donor") +
+  theme(axis.text.x = element_text(angle = 60, hjust = 1))
+p1 + p2 + plot_layout(widths = c(1.3, 1))
+```
+
+```{r qc-longread}
+# Long-read (ONT) sequencing exists for LK1 and LK2 only, as run-level
+# throughput summaries; no per-cell long-read count table is available in
+# results/long_read, so only the run summary is reported here.
+lr_files <- list.files(params$longread_dir, pattern = "summary.*\\.txt$", full.names = TRUE)
+lr_runs <- list.dirs(params$longread_dir, recursive = FALSE, full.names = FALSE)
+if (length(lr_files) > 0) {
+  lr <- map_dfr(lr_files, function(f) {
+    l <- readLines(f); kv <- str_match(l, "^([A-Za-z ()-]+): (.+)$")
+    tibble(file = basename(f), metric = str_trim(kv[, 2]), value = str_trim(kv[, 3])) %>% filter(!is.na(metric))
+  })
+  write.csv(lr, file.path(TAB_DIR, "qc_longread_run_summary.csv"), row.names = FALSE)
+  knitr::kable(lr %>% distinct(metric, .keep_all = TRUE) %>% select(file, metric, value),
+               caption = sprintf("Long-read run summary (runs with long-read data: %s). Per-cell long-read counts are not tabulated.", paste(lr_runs, collapse = ", ")))
+} else cat("No long-read summary found.\n")
+```
+
+# 3. CITE-biotin (DSB anchored)
+
+## Cohort UMAP
+
+```{r umap-category, fig.height=11, fig.width=11}
+# Report 32.1's joint Harmony UMAP as three panels: every cell coloured by
+# category, then each category alone against the rest in grey.
+umap <- joint_md %>% select(cell, UMAP1, UMAP2) %>% inner_join(md %>% select(cell, run, donor, category, genotype_group, celltype), by = "cell")
+cl_cols <- c(cat_cols, `Cell line` = "grey20")
+umap_cl <- joint_md %>% select(cell, UMAP1, UMAP2) %>% inner_join(md_all %>% select(cell, donor, category), by = "cell") %>%
+  mutate(category = factor(category, levels = names(cl_cols)))
+set.seed(1234); usub_cl <- umap_cl %>% slice_sample(n = 50000) %>% shuffle_rows()
+
+# One panel: the named category in colour, everything else grey.
+panel_cat <- function(d, cat, title) {
+  ggplot() + geom_point(data = d %>% select(UMAP1, UMAP2), aes(UMAP1, UMAP2), colour = "grey88", size = 0.12) +
+    geom_point(data = d %>% filter(category == cat), aes(UMAP1, UMAP2), colour = cl_cols[[cat]], size = 0.18, alpha = 0.7) +
+    theme_void(base_size = 12) + labs(title = sprintf("%s (%s cells)", title, comma(sum(d$category == cat))))
+}
+g_all <- ggplot(usub_cl, aes(UMAP1, UMAP2, colour = category)) + geom_point(size = 0.15, alpha = 0.5) +
+  scale_colour_manual(values = cl_cols) + guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+  theme_void(base_size = 12) + theme(legend.position = "bottom") +
+  labs(title = sprintf("All donors (%s cells shown)", comma(nrow(usub_cl))))
+(g_all + panel_cat(usub_cl, "Cancer", "Cancer")) /
+  (panel_cat(usub_cl, "Normal", "Normal") + plot_spacer())
+```
+
+```{r umap-celltype, fig.height=7, fig.width=9}
+# The same embedding by broad cell type, with each population labelled at
+# its median position.
+set.seed(1234); usub <- umap %>% slice_sample(n = 50000) %>% shuffle_rows()
+ct_lab <- usub %>% group_by(celltype) %>% summarise(UMAP1 = median(UMAP1), UMAP2 = median(UMAP2), n = n(), .groups = "drop") %>% filter(n >= 200)
+ggplot(usub, aes(UMAP1, UMAP2, colour = celltype)) + geom_point(size = 0.15, alpha = 0.5) +
+  geom_text(data = ct_lab, mapping = aes(UMAP1, UMAP2, label = celltype), colour = "black", size = 3.2, fontface = "bold", inherit.aes = FALSE) +
+  scale_colour_manual(values = celltype_cols) + guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1), ncol = 1)) +
+  theme_void(base_size = 12) + labs(title = "Broad cell type")
+```
+
+## Key CITE markers on the cohort UMAP
+
+```{r cite-markers-joint-umap, fig.height=10, fig.width=11}
+# Four stem/progenitor and AML-target antibodies on the joint Harmony UMAP,
+# anchored DSB, colour clipped at the 2nd and 98th percentile of each panel
+# so one bright donor does not flatten the rest. FLT3 is the Flt3-Flk2 tag
+# in this panel.
+CITE_UMAP_MARKERS <- c(CD34 = "CD34", CD123 = "CD123", CD133 = "CD133", FLT3 = "Flt3-Flk2")
+CITE_UMAP_MARKERS <- CITE_UMAP_MARKERS[CITE_UMAP_MARKERS %in% rownames(dsb_anch)]
+set.seed(1234); msub <- umap %>% slice_sample(n = 60000)
+mk_joint <- map_dfr(names(CITE_UMAP_MARKERS), function(lab) {
+  v <- dsb_anch[CITE_UMAP_MARKERS[[lab]], msub$cell]
+  q <- quantile(v, c(0.02, 0.98), na.rm = TRUE)
+  msub %>% mutate(marker = lab, value = pmin(pmax(v, q[1]), q[2]))
+}) %>% mutate(marker = factor(marker, levels = names(CITE_UMAP_MARKERS))) %>% arrange(value)
+ggplot(mk_joint, aes(UMAP1, UMAP2, colour = value)) +
+  geom_point(size = 0.2, alpha = 0.7) + facet_wrap(~ marker, ncol = 2, scales = "free") +
+  scale_colour_viridis_c(option = "viridis", direction = -1) +
+  theme_void(base_size = 12) + theme(strip.text = element_text(size = 13, face = "bold")) +
+  labs(colour = "anchored DSB", title = "Stem/progenitor CITE markers on the joint UMAP")
+```
+
+```{r cite-markers-joint-violin, fig.height=8, fig.width=14}
+# The same four markers by broad cell type, so the UMAP colour can be read
+# against the populations it sits on.
+mk_ct <- map_dfr(names(CITE_UMAP_MARKERS), function(lab)
+  md %>% mutate(marker = lab, value = dsb_anch[CITE_UMAP_MARKERS[[lab]], cell])) %>%
+  mutate(marker = factor(marker, levels = names(CITE_UMAP_MARKERS)))
+ggplot(mk_ct, aes(x = celltype, y = value, fill = celltype)) +
+  geom_violin(scale = "width", linewidth = 0.2) +
+  stat_summary(fun = median, geom = "point", size = 0.8, colour = "black") +
+  facet_wrap(~ marker, ncol = 1, scales = "free_y") + scale_fill_manual(values = celltype_cols, guide = "none") +
+  geom_hline(yintercept = 0, linetype = 3, colour = "grey50") +
+  labs(x = NULL, y = "anchored DSB", title = "Stem/progenitor CITE markers by broad cell type") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+## Biotin heatmap in oncoprint order
+
+```{r biotin-heatmap, fig.height=8, fig.width=12}
+# Median anchored biotin per donor x broad cell type (>= min_cells cells),
+# donors in the oncoprint order with the genotype group on top.
+bio <- md %>% mutate(biotin = dsb_anch["biotin", cell]) %>% filter(!is.na(biotin)) %>% group_by(donor, celltype) %>%
+  summarise(n = n(), median = median(biotin), .groups = "drop") %>% filter(n >= params$min_cells)
+write.csv(bio, file.path(TAB_DIR, "biotin_donor_celltype_medians_anchored.csv"), row.names = FALSE)
+bm <- bio %>% select(donor, celltype, median) %>% pivot_wider(names_from = donor, values_from = median) %>% column_to_rownames("celltype") %>% as.matrix()
+# Donors from the failed-biotin runs have no column at all, so the
+# oncoprint order is intersected with what is actually present.
+bio_donors <- intersect(donor_order, colnames(bm))
+bm <- bm[intersect(celltype_order, rownames(bm)), bio_donors, drop = FALSE]
+bio_meta <- donor_meta %>% filter(donor %in% bio_donors) %>% arrange(match(donor, bio_donors))
+ha <- HeatmapAnnotation(genotype = as.character(bio_meta$genotype_group),
+                        run = md %>% distinct(donor, run) %>% { setNames(as.character(.$run), .$donor) } %>% .[bio_donors],
+                        col = list(genotype = geno_cols, run = run_cols))
+Heatmap(bm, name = "biotin\n(DSB anchored)", cluster_rows = FALSE, cluster_columns = FALSE, column_split = bio_meta$genotype_group,
+        top_annotation = ha, na_col = "grey92", col = circlize::colorRamp2(c(-1, 0, 1, 2, 3), c("#2166AC", "white", "#FEE391", "#EC7014", "#662506")),
+        column_title = sprintf("Median anchored biotin per donor and cell type (grey = < 20 cells; %s excluded, failed stain)",
+                               paste(params$biotin_failed_runs, collapse = "/")), row_names_side = "left")
+```
+
+## Biotin on the cohort UMAP, by donor group
+
+```{r biotin-umap-groups, fig.height=11, fig.width=15}
+# Anchored biotin painted on the joint Harmony UMAP: all cancers together,
+# all normals together, then the cancers split by genotype group. Every
+# panel uses the same colour scale (2nd-98th percentile over all cells
+# shown), so panels are comparable; grey points are the other cells of the
+# cohort, for position.
+bio_umap <- umap %>% mutate(biotin = dsb_anch["biotin", cell]) %>% filter(!is.na(biotin))
+lims <- quantile(bio_umap$biotin, c(0.02, 0.98))
+set.seed(1234); bsub <- bio_umap %>% slice_sample(n = 60000)
+panels <- bind_rows(
+  bsub %>% filter(category == "Cancer") %>% mutate(panel = "All cancers"),
+  bsub %>% filter(category == "Normal") %>% mutate(panel = "All normals"),
+  bsub %>% filter(genotype_group %in% c("TP53", "FLT3", "KRAS/NRAS", "Other")) %>% mutate(panel = paste("Cancer:", genotype_group))) %>%
+  mutate(panel = factor(panel, levels = c("All cancers", "All normals", paste("Cancer:", c("TP53", "FLT3", "KRAS/NRAS", "Other")))),
+         biotin = pmin(pmax(biotin, lims[1]), lims[2])) %>% arrange(biotin)
+ggplot(panels, aes(UMAP1, UMAP2)) +
+  geom_point(data = bsub %>% select(UMAP1, UMAP2), colour = "grey90", size = 0.1) +
+  geom_point(aes(colour = biotin), size = 0.25, alpha = 0.7) +
+  facet_wrap(~ panel, ncol = 3) +
+  scale_colour_viridis_c(option = "magma", direction = -1, limits = lims) +
+  theme_void(base_size = 12) + theme(strip.text = element_text(size = 12, face = "bold")) +
+  labs(colour = "biotin\n(DSB anchored)", title = "Anchored biotin on the joint UMAP, by donor group")
+```
+
+```{r biotin-group-table}
+# The same comparison as numbers: median anchored biotin per group and
+# cell type, and the donors behind each group.
+grp_bio <- md %>% mutate(biotin = dsb_anch["biotin", cell],
+                         panel = ifelse(category == "Normal", "Normal", paste("Cancer:", as.character(genotype_group)))) %>%
+  filter(!is.na(biotin)) %>%
+  group_by(panel, celltype) %>% summarise(n_cells = n(), n_donors = n_distinct(donor), median_biotin = median(biotin), .groups = "drop") %>%
+  filter(n_cells >= params$min_cells)
+write.csv(grp_bio, file.path(TAB_DIR, "biotin_by_group_celltype.csv"), row.names = FALSE)
+knitr::kable(grp_bio %>% select(celltype, panel, median_biotin) %>% pivot_wider(names_from = panel, values_from = median_biotin) %>%
+               mutate(celltype = factor(celltype, levels = celltype_order)) %>% arrange(celltype),
+             digits = 2, caption = "Median anchored biotin per cell type and donor group")
+```
+
+```{r biotin-projected-umap, fig.height=11, fig.width=15}
+# The same panels on the BoneMarrowMap projected UMAP (umap_projected in
+# the per-run final objects), which places every cell on one shared
+# reference rather than on a de-novo embedding of this cohort.
+PROJ_PATH <- file.path(CACHE_DIR, "projected_umap_coords.rds")
+# Built once from the eight final objects (as script 35 reads them): cell ID
+# (run-prefixed, matching the 36.1 caches) and the first two umap_projected
+# coordinates. Cells of excluded donors are dropped by the joins below.
+if (!file.exists(PROJ_PATH)) {
+  run_folders <- c(LK1 = "260522_VH01624_461_222JLJVNX", LK2 = "260528_VH01624_464_222K7VKNX",
+                   LK3 = "260717_VH01624_477_222KG22NX", LK4 = "260820_VH01624_484_222KYVGNX",
+                   LK5 = "260825_VH01624_486_222LJKFNX", LK6 = "260903_VH01624_488_222LJHVNX",
+                   LK7 = "261126_VH01624_526_222MGKGNX_LK7", LK8 = "261126_VH01624_526_222MGKGNX_LK8")
+  proj_build <- map_dfr(RUNS, function(r) {
+    o <- readRDS(file.path("../results_nf", run_folders[[r]], "rds", "11_final", paste0(r, "-GEX"), "rds", paste0(r, "_final.rds")))
+    stopifnot("umap_projected" %in% Reductions(o))
+    e <- Embeddings(o, "umap_projected")[, 1:2, drop = FALSE]
+    rm(o); gc(verbose = FALSE)
+    data.frame(cell = paste0(r, "_", rownames(e)), pUMAP1 = e[, 1], pUMAP2 = e[, 2])
+  })
+  saveRDS(proj_build, PROJ_PATH)
+  rm(proj_build)
+}
+proj <- readRDS(PROJ_PATH) %>% inner_join(md %>% select(cell, donor, category, genotype_group, celltype), by = "cell") %>%
+  mutate(biotin = dsb_anch["biotin", cell]) %>% filter(!is.na(biotin))
+plims <- quantile(proj$biotin, c(0.02, 0.98))
+set.seed(1234); psub <- proj %>% slice_sample(n = 60000)
+ppanels <- bind_rows(
+  psub %>% filter(category == "Cancer") %>% mutate(panel = "All cancers"),
+  psub %>% filter(category == "Normal") %>% mutate(panel = "All normals"),
+  psub %>% filter(genotype_group %in% c("TP53", "FLT3", "KRAS/NRAS", "Other")) %>% mutate(panel = paste("Cancer:", genotype_group))) %>%
+  mutate(panel = factor(panel, levels = c("All cancers", "All normals", paste("Cancer:", c("TP53", "FLT3", "KRAS/NRAS", "Other")))),
+         biotin = pmin(pmax(biotin, plims[1]), plims[2])) %>% arrange(biotin)
+ggplot(ppanels, aes(pUMAP1, pUMAP2)) +
+  geom_point(data = psub %>% select(pUMAP1, pUMAP2), colour = "grey90", size = 0.1) +
+  geom_point(aes(colour = biotin), size = 0.25, alpha = 0.7) + facet_wrap(~ panel, ncol = 3) +
+  scale_colour_viridis_c(option = "magma", direction = -1, limits = plims) +
+  theme_void(base_size = 12) + theme(strip.text = element_text(size = 12, face = "bold")) +
+  labs(colour = "biotin\n(DSB anchored)", title = "Anchored biotin on the BoneMarrowMap projected UMAP, by donor group")
+```
+
+```{r projected-category, fig.height=11, fig.width=11}
+# The BoneMarrowMap projected embedding in the same three-panel layout as
+# the joint UMAP above.
+proj_cl <- readRDS(PROJ_PATH) %>% inner_join(md_all %>% select(cell, donor, category), by = "cell") %>%
+  mutate(category = factor(category, levels = names(cl_cols)))
+set.seed(1234); psub_cl <- proj_cl %>% slice_sample(n = 50000) %>% shuffle_rows()
+panel_cat_p <- function(d, cat, title) {
+  ggplot() + geom_point(data = d %>% select(pUMAP1, pUMAP2), aes(pUMAP1, pUMAP2), colour = "grey88", size = 0.12) +
+    geom_point(data = d %>% filter(category == cat), aes(pUMAP1, pUMAP2), colour = cl_cols[[cat]], size = 0.18, alpha = 0.7) +
+    theme_void(base_size = 12) + labs(title = sprintf("%s (%s cells)", title, comma(sum(d$category == cat))))
+}
+g_allp <- ggplot(psub_cl, aes(pUMAP1, pUMAP2, colour = category)) + geom_point(size = 0.15, alpha = 0.5) +
+  scale_colour_manual(values = cl_cols) + guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+  theme_void(base_size = 12) + theme(legend.position = "bottom") +
+  labs(title = sprintf("Projected UMAP, all donors (%s cells shown)", comma(nrow(psub_cl))))
+(g_allp + panel_cat_p(psub_cl, "Cancer", "Cancer")) /
+  (panel_cat_p(psub_cl, "Normal", "Normal") + plot_spacer())
+```
+
+```{r cite-markers-projected-umap, fig.height=10, fig.width=11}
+# The same four antibodies on the BoneMarrowMap projected embedding, which
+# places every cell on one shared reference rather than on a de-novo
+# embedding of this cohort - so a marker-high region can be read against
+# the reference's own topology.
+proj_all <- readRDS(PROJ_PATH) %>% inner_join(md %>% select(cell, donor, category, genotype_group, celltype), by = "cell")
+set.seed(1234); pmsub <- proj_all %>% slice_sample(n = 60000)
+mk_proj <- map_dfr(names(CITE_UMAP_MARKERS), function(lab) {
+  v <- dsb_anch[CITE_UMAP_MARKERS[[lab]], pmsub$cell]
+  q <- quantile(v, c(0.02, 0.98), na.rm = TRUE)
+  pmsub %>% mutate(marker = lab, value = pmin(pmax(v, q[1]), q[2]))
+}) %>% mutate(marker = factor(marker, levels = names(CITE_UMAP_MARKERS))) %>% arrange(value)
+ggplot(mk_proj, aes(pUMAP1, pUMAP2, colour = value)) +
+  geom_point(size = 0.2, alpha = 0.7) + facet_wrap(~ marker, ncol = 2, scales = "free") +
+  scale_colour_viridis_c(option = "viridis", direction = -1) +
+  theme_void(base_size = 12) + theme(strip.text = element_text(size = 13, face = "bold")) +
+  labs(colour = "anchored DSB", title = "Stem/progenitor CITE markers on the BoneMarrowMap projected UMAP")
+```
+
+```{r cite-markers-projected-split, fig.height=11, fig.width=13}
+# The same panels split by donor category, so a marker that looks high
+# overall can be checked for whether it is high in the AML cells, in the
+# normal cells, or in both.
+ggplot(mk_proj %>% filter(category != "Cell line"), aes(pUMAP1, pUMAP2, colour = value)) +
+  geom_point(data = pmsub %>% select(pUMAP1, pUMAP2), colour = "grey90", size = 0.1) +
+  geom_point(size = 0.2, alpha = 0.7) +
+  facet_grid(marker ~ category) +
+  scale_colour_viridis_c(option = "viridis", direction = -1) +
+  theme_void(base_size = 12) + theme(strip.text = element_text(size = 12, face = "bold")) +
+  labs(colour = "anchored DSB", title = "Projected UMAP: CITE markers, AML against normal")
+```
+
+```{r projected-celltype, fig.height=7, fig.width=9}
+# The projected embedding by broad cell type, labelled at each
+# population's median position - the same panel as for the joint UMAP.
+pct_lab <- psub %>% group_by(celltype) %>% summarise(pUMAP1 = median(pUMAP1), pUMAP2 = median(pUMAP2), n = n(), .groups = "drop") %>% filter(n >= 200)
+ggplot(psub %>% shuffle_rows(), aes(pUMAP1, pUMAP2, colour = celltype)) + geom_point(size = 0.15, alpha = 0.5) +
+  geom_text(data = pct_lab, mapping = aes(pUMAP1, pUMAP2, label = celltype), colour = "black", size = 3.2, fontface = "bold", inherit.aes = FALSE) +
+  scale_colour_manual(values = celltype_cols) + guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1), ncol = 1)) +
+  theme_void(base_size = 12) + labs(title = "Projected UMAP: broad cell type")
+```
+
+## HSC/MPP-LMPP: biotin-high vs biotin-low
+
+```{r hsc-load}
+# The compartment object of report 34 (raw RNA counts retained), with
+# clusters recomputed on its Harmony embedding as in that report (not
+# saved there) and cached here. Cells restricted to the 26 donors.
+HSC_PATH <- file.path(CACHE_DIR, "hsc_lmpp_clustered.rds")
+if (!file.exists(HSC_PATH) || params$rebuild) {
+  hsc <- readRDS(file.path(params$hsc_cache, "hsc_lmpp_harmony.rds"))
+  hsc <- subset(hsc, cells = intersect(colnames(hsc), md$cell))
+  hsc <- FindNeighbors(hsc, reduction = "harmony", dims = 1:params$n_dims, verbose = FALSE)
+  hsc <- FindClusters(hsc, resolution = params$cluster_resolution, cluster.name = "hsc_cluster", verbose = FALSE)
+  saveRDS(hsc, HSC_PATH)
+}
+hsc <- readRDS(HSC_PATH)
+hmd <- md %>% filter(cell %in% colnames(hsc)) %>% mutate(biotin = dsb_anch["biotin", cell], hsc_cluster = hsc$hsc_cluster[cell]) %>%
+  mutate(hsc_cluster = factor(hsc_cluster))
+cat(sprintf("Compartment: %d cells, %d donors, %d clusters\n", nrow(hmd), n_distinct(hmd$donor), n_distinct(hmd$hsc_cluster)))
+
+# Within-donor median split. The biotin filter applies HERE only: hmd keeps
+# every compartment cell, because the cluster and TP53 sections below need
+# the donors whose biotin stain failed - dropping them there would leave
+# only one TP53-mutant donor and no variance to work with.
+hmd_bio <- hmd %>% filter(!is.na(biotin)) %>% group_by(donor) %>%
+  mutate(usable = n() >= 2 * params$min_cells_donor_pb,
+         biotin_group = ifelse(biotin > median(biotin), "biotin_high", "biotin_low")) %>% ungroup()
+comp <- hmd_bio %>% filter(usable)
+knitr::kable(hmd %>% group_by(donor, run, category, genotype_group) %>%
+               summarise(compartment_cells = n(), biotin_cells = sum(!is.na(biotin)), .groups = "drop") %>%
+               left_join(hmd_bio %>% distinct(donor, usable), by = "donor") %>%
+               mutate(usable = ifelse(is.na(usable), FALSE, usable),
+                      donor = factor(donor, levels = donor_order)) %>% arrange(donor),
+             caption = "Compartment cells per donor; biotin_cells = 0 where the stain failed; usable = enters the biotin-high/low pseudobulk")
+```
+
+```{r biotin-pseudobulk}
+# Pseudobulk edgeR, paired by donor: counts summed per donor x group,
+# design ~ donor + group, so the test is high vs low within donor.
+# Unannotated genes removed before filtering.
+counts <- LayerData(hsc, assay = "RNA", layer = "counts")[, comp$cell]
+counts <- counts[!grepl(UNANNOTATED, rownames(counts)), ]
+pb_key <- paste(comp$donor, comp$biotin_group, sep = "||")
+pb <- as.matrix(t(rowsum(t(as.matrix(counts)), pb_key)))
+pb_meta <- tibble(key = colnames(pb)) %>% separate(key, c("donor", "group"), sep = "\\|\\|", remove = FALSE) %>%
+  mutate(group = factor(group, levels = c("biotin_low", "biotin_high")), donor = factor(donor))
+y <- DGEList(pb, samples = pb_meta); keep <- filterByExpr(y, group = pb_meta$group); y <- y[keep, , keep.lib.sizes = FALSE]; y <- calcNormFactors(y)
+design <- model.matrix(~ donor + group, pb_meta)
+y <- estimateDisp(y, design); fit <- glmQLFit(y, design); res <- glmQLFTest(fit, coef = "groupbiotin_high")
+de_bio <- topTags(res, n = Inf)$table %>% rownames_to_column("gene")
+write.csv(de_bio, file.path(TAB_DIR, "pseudobulk_biotin_high_vs_low_hsc_lmpp.csv"), row.names = FALSE)
+cat(sprintf("%d genes tested, %d donors; FDR < %g: %d up in biotin-high, %d down\n", nrow(de_bio), n_distinct(pb_meta$donor), params$fdr_cutoff,
+            sum(de_bio$FDR < params$fdr_cutoff & de_bio$logFC > 0), sum(de_bio$FDR < params$fdr_cutoff & de_bio$logFC < 0)))
+```
+
+```{r biotin-volcano, fig.height=7, fig.width=9}
+# Volcano, top 30 genes by FDR labelled.
+vol <- function(de, title) {
+  de <- de %>% mutate(sig = ifelse(FDR < params$fdr_cutoff & abs(logFC) >= params$logfc_cutoff, ifelse(logFC > 0, "up", "down"), "ns"))
+  ggplot(de, aes(logFC, -log10(FDR), colour = sig)) + geom_point(size = 0.7, alpha = 0.7) +
+    geom_text_repel(data = de %>% filter(sig != "ns") %>% group_by(sig) %>% slice_min(FDR, n = 12) %>% ungroup(),
+                    aes(label = gene), size = 3.2, max.overlaps = 60, colour = "black") +
+    scale_colour_manual(values = c(up = "firebrick3", down = "steelblue4", ns = "grey70")) +
+    geom_vline(xintercept = c(-1, 1) * params$logfc_cutoff, linetype = 3) + geom_hline(yintercept = -log10(params$fdr_cutoff), linetype = 3) +
+    labs(title = title, x = "log2 fold change", y = "-log10 FDR")
+}
+vol(de_bio, "HSC/MPP-LMPP: biotin-high vs biotin-low (pseudobulk, paired by donor)")
+knitr::kable(de_bio %>% filter(FDR < params$fdr_cutoff) %>% arrange(desc(logFC)) %>% head(25) %>% select(gene, logFC, logCPM, FDR), digits = 3, caption = "Top genes up in biotin-high")
+knitr::kable(de_bio %>% filter(FDR < params$fdr_cutoff) %>% arrange(logFC) %>% head(25) %>% select(gene, logFC, logCPM, FDR), digits = 3, caption = "Top genes down in biotin-high")
+```
+
+## What the AUCell and DoRothEA values mean
+
+**AUCell (pathway activity).** Each cell's genes are ranked by expression, from
+highest to lowest. For a gene set, AUCell asks how many of that set's genes
+appear near the top of the ranking - formally, the area under the recovery curve
+within the top 5% of the ranking. The value is therefore a **fraction between 0
+and 1**: 0 means none of the set's genes are among that cell's most-expressed
+genes, and larger values mean the set is concentrated at the top. Typical values
+are small (0.01-0.15) because a 200-gene set can only occupy so much of the top
+5%, so **only differences between cells or groups are meaningful, never the
+absolute number**. It is rank-based within each cell, so it does not depend on
+sequencing depth or on normalisation across cells.
+
+**DoRothEA with decoupleR (transcription-factor activity).** DoRothEA is a set of
+curated regulons - for each transcription factor, the genes it activates or
+represses, restricted here to the confidence levels A, B and C. For each cell,
+`run_ulm` fits a linear model of that cell's expression against the regulon's
+signed membership, and the reported value is the **t-statistic of that fit**. So
+it is not an expression level of the transcription factor itself: it is how
+coherently its target genes move. Positive means the activated targets are high
+and the repressed targets low, i.e. the factor looks active; negative means the
+opposite; around zero means its targets carry no coherent signal. The scale is a
+t-statistic, so values of roughly -5 to +5 are common and, again, comparisons
+between groups are what matter.
+
+**In the heatmaps below** both are shown as z-scores across the columns
+(clusters or genotype groups), so a red cell means "high for this cluster
+relative to the others", not "high in absolute terms". The donor-level dot plots
+show the untransformed values.
+
+```{r aucell-dorothea}
+# Per-cell pathway activity (AUCell, MSigDB Hallmark) and transcription-
+# factor activity (DoRothEA regulons A-C scored with decoupleR ULM) on a
+# subsample of at most 300 cells per donor x cluster, so every donor and
+# cluster is represented without scoring 38k cells. Cached.
+suppressPackageStartupMessages({ library(AUCell); library(decoupleR) })
+ACT_PATH <- file.path(CACHE_DIR, "hsc_aucell_dorothea.rds")
+if (!file.exists(ACT_PATH) || params$rebuild) {
+  set.seed(1234)
+  sub_cells <- hmd %>% group_by(donor, hsc_cluster) %>% slice_sample(n = 300) %>% ungroup() %>% pull(cell)
+  DefaultAssay(hsc) <- "RNA"; hsc <- NormalizeData(hsc, verbose = FALSE)
+  expr <- LayerData(hsc, assay = "RNA", layer = "data")[, sub_cells]
+  expr <- expr[!grepl(UNANNOTATED, rownames(expr)), ]
+  get_sets <- function(...) tryCatch(msigdbr::msigdbr(species = "Homo sapiens", ...), error = function(e) NULL)
+  h <- get_sets(collection = "H"); if (is.null(h)) h <- get_sets(category = "H")
+  gene_sets <- split(h$gene_symbol, h$gs_name)
+  rk <- quiet(AUCell_buildRankings(expr, plotStats = FALSE, verbose = FALSE))
+  auc <- getAUC(quiet(AUCell_calcAUC(gene_sets, rk, aucMaxRank = ceiling(0.05 * nrow(expr)), verbose = FALSE)))
+  net <- dorothea::dorothea_hs %>% filter(confidence %in% c("A", "B", "C")) %>% select(source = tf, target, mor)
+  tf <- quiet(run_ulm(as.matrix(expr), net, .source = "source", .target = "target", .mor = "mor", minsize = 5))
+  tf_mat <- tf %>% filter(statistic == "ulm") %>% select(source, condition, score) %>% pivot_wider(names_from = condition, values_from = score) %>% column_to_rownames("source") %>% as.matrix()
+  saveRDS(list(cells = sub_cells, auc = auc, tf = tf_mat), ACT_PATH)
+}
+act <- readRDS(ACT_PATH)
+act_md <- hmd %>% filter(cell %in% act$cells)
+cat(sprintf("%d cells scored: %d Hallmark sets, %d TFs\n", length(act$cells), nrow(act$auc), nrow(act$tf)))
+```
+
+## Pathway enrichment for the biotin split
+
+```{r biotin-fgsea, fig.height=9, fig.width=11}
+# Hallmark and KEGG enrichment on the same paired pseudobulk comparison as
+# the volcano above: genes ranked by sign(logFC) x -log10(PValue). These
+# p-values come from edgeR with donors as replicates, so they do not
+# underflow the way the cell-level tests do and can be used for ranking.
+suppressPackageStartupMessages(library(fgsea))
+get_sets_b <- function(...) tryCatch(msigdbr::msigdbr(species = "Homo sapiens", ...), error = function(e) NULL)
+hb <- get_sets_b(collection = "H"); if (is.null(hb)) hb <- get_sets_b(category = "H")
+kb <- get_sets_b(collection = "C2", subcollection = "CP:KEGG_LEGACY"); if (is.null(kb)) kb <- get_sets_b(category = "C2", subcategory = "CP:KEGG")
+sets_b <- bind_rows(hb %>% mutate(source = "HALLMARK"), kb %>% mutate(source = "KEGG"))
+paths_b <- split(sets_b$gene_symbol, sets_b$gs_name)
+rk_b <- de_bio %>% mutate(stat = sign(logFC) * -log10(pmax(PValue, 1e-300))) %>% { setNames(.$stat, .$gene) }
+set.seed(1234); fg_bio <- quiet(fgsea(paths_b, rk_b[is.finite(rk_b)], eps = 0, nproc = 1)) %>% as_tibble() %>%
+  left_join(sets_b %>% distinct(gs_name, source), by = c("pathway" = "gs_name")) %>% arrange(padj)
+write.csv(fg_bio %>% mutate(leadingEdge = map_chr(leadingEdge, paste, collapse = ";")),
+          file.path(TAB_DIR, "fgsea_biotin_high_vs_low_cohort.csv"), row.names = FALSE)
+# Hallmark and KEGG contain sets with identical names (oxidative
+# phosphorylation, glycolysis and others). Stripping the prefix made two
+# rows share one label, and reorder() then collapsed them onto a single
+# position ordered by their mean - which is why bars appeared out of
+# sequence. The source is kept in the label so every row is unique, and
+# the order is set explicitly by NES.
+top_bio <- fg_bio %>% filter(padj < 0.05) %>% slice_max(abs(NES), n = 30) %>%
+  mutate(label = paste0(str_remove(pathway, "^HALLMARK_|^KEGG_") %>% str_replace_all("_", " ") %>% str_to_sentence(),
+                        " (", substr(source, 1, 1), ")")) %>%
+  arrange(NES) %>% mutate(label = factor(label, levels = label))
+if (nrow(top_bio) > 0) {
+  print(ggplot(top_bio, aes(x = NES, y = label, fill = NES > 0)) + geom_col() +
+    scale_fill_manual(values = c(`TRUE` = "firebrick3", `FALSE` = "steelblue4"), guide = "none") +
+    labs(x = "NES (positive = higher in biotin-high)", y = NULL,
+         title = "Pathways enriched in biotin-high HSC/MPP-LMPP cells", subtitle = "paired pseudobulk ranking, FDR < 0.05"))
+} else cat("No pathway reaches FDR < 0.05.\n")
+knitr::kable(fg_bio %>% filter(padj < 0.05) %>% slice_min(padj, n = 20) %>%
+               transmute(pathway = str_remove(pathway, "^HALLMARK_|^KEGG_"), source, NES = round(NES, 2), padj = signif(padj, 2), size),
+             caption = "Top enriched pathways, biotin-high vs biotin-low")
+```
+
+```{r biotin-aucell, fig.height=8, fig.width=12}
+# The same question per cell rather than per gene: Hallmark activity scored
+# with AUCell, averaged per donor within each biotin group, then compared
+# across donors with a paired t-test. Donor-paired, so a donor with many
+# cells cannot carry the result.
+bio_cells <- comp %>% select(cell, donor, biotin_group, genotype_group) %>% filter(cell %in% act$cells)
+if (n_distinct(bio_cells$donor) >= 3) {
+  auc_bio <- as.data.frame(t(act$auc[, bio_cells$cell, drop = FALSE])) %>% rownames_to_column("cell") %>%
+    pivot_longer(-cell, names_to = "pathway", values_to = "auc") %>%
+    left_join(bio_cells, by = "cell") %>%
+    group_by(pathway, donor, genotype_group, biotin_group) %>% summarise(m = mean(auc), .groups = "drop") %>%
+    pivot_wider(names_from = biotin_group, values_from = m) %>% mutate(diff = biotin_high - biotin_low)
+  auc_test <- auc_bio %>% group_by(pathway) %>%
+    summarise(n_donors = sum(is.finite(diff)), mean_diff = mean(diff, na.rm = TRUE), n_positive = sum(diff > 0, na.rm = TRUE),
+              p = tryCatch(t.test(diff)$p.value, error = function(e) NA_real_), .groups = "drop") %>%
+    mutate(FDR = p.adjust(p, "BH")) %>% arrange(p)
+  write.csv(auc_test, file.path(TAB_DIR, "aucell_biotin_high_vs_low_cohort.csv"), row.names = FALSE)
+  knitr::kable(auc_test %>% slice_min(p, n = 20) %>%
+                 transmute(pathway = str_remove(pathway, "^HALLMARK_"), n_donors, n_positive,
+                           mean_diff = signif(mean_diff, 3), p = signif(p, 3), FDR = signif(FDR, 3)),
+               caption = "Hallmark activity (AUCell), biotin-high minus biotin-low, paired across donors")
+  sel_auc <- auc_test %>% slice_min(p, n = 12) %>% pull(pathway)
+  print(ggplot(auc_bio %>% filter(pathway %in% sel_auc) %>%
+                 mutate(pathway = factor(str_remove(pathway, "^HALLMARK_"), levels = str_remove(sel_auc, "^HALLMARK_"))),
+               aes(x = diff, y = pathway, colour = genotype_group)) +
+    geom_vline(xintercept = 0, linetype = 3) +
+    geom_point(position = position_jitter(height = 0.15), size = 2.4, alpha = 0.85) +
+    stat_summary(fun = mean, geom = "point", shape = 124, size = 6, colour = "black") +
+    scale_colour_manual(values = geno_cols) +
+    labs(x = "within-donor difference in mean AUC (biotin-high minus biotin-low)", y = NULL,
+         title = "Hallmark activity by biotin group, each dot a donor"))
+} else cat("Fewer than three donors have both a biotin split and scored cells, so this comparison is not attempted.\n")
+```
+
+```{r biotin-cite-markers, fig.height=11, fig.width=10}
+# CITE markers, biotin-high vs biotin-low: per donor the difference in mean
+# anchored DSB (high - low), paired t-test across donors, FDR. Biotin itself
+# and the isotypes are excluded. Total ADT load is reported alongside
+# because a glycosylation split is partly a surface-area split.
+cite_diff <- map_dfr(setdiff(rownames(dsb_anch), c("biotin", isotypes)), function(p) {
+  d <- comp %>% mutate(v = dsb_anch[p, cell]) %>% group_by(donor, biotin_group) %>% summarise(m = mean(v), .groups = "drop") %>%
+    pivot_wider(names_from = biotin_group, values_from = m) %>% mutate(diff = biotin_high - biotin_low)
+  tibble(protein = p, n_donors = nrow(d), mean_diff = mean(d$diff), n_positive = sum(d$diff > 0), p = t.test(d$diff)$p.value)
+}) %>% mutate(FDR = p.adjust(p, "BH")) %>% arrange(p)
+write.csv(cite_diff, file.path(TAB_DIR, "cite_biotin_high_vs_low_hsc_lmpp.csv"), row.names = FALSE)
+top_c <- cite_diff %>% filter(FDR < 0.1) %>% arrange(desc(mean_diff))
+ggplot(top_c %>% mutate(protein = factor(protein, levels = protein)), aes(x = mean_diff, y = protein, fill = mean_diff > 0)) + geom_col() +
+  scale_fill_manual(values = c(`TRUE` = "firebrick3", `FALSE` = "steelblue4"), guide = "none") +
+  labs(x = "mean within-donor difference in anchored DSB (biotin-high minus biotin-low)", y = NULL, title = sprintf("CITE markers, FDR < 0.1 (%d of %d)", nrow(top_c), nrow(cite_diff)))
+DT::datatable(cite_diff %>% mutate(across(where(is.numeric), ~ signif(.x, 3))), rownames = FALSE, options = list(pageLength = 15))
+```
+
+## Biotin on the HSC/MPP-LMPP UMAP, by donor group
+
+```{r biotin-umap-compartment, fig.height=11, fig.width=15}
+# The same panel structure on the compartment embedding of report 34
+# (HSC MPP + LMPP, Harmony on run) - the identical UMAP used in section 4
+# below, not a new embedding. Shared colour scale across panels, grey =
+# the other compartment cells.
+hu_bio <- as.data.frame(Embeddings(hsc, "umap")) %>% setNames(c("UMAP1", "UMAP2")) %>% rownames_to_column("cell") %>%
+  inner_join(hmd %>% select(cell, donor, category, genotype_group, celltype), by = "cell") %>%
+  mutate(biotin = dsb_anch["biotin", cell]) %>% filter(!is.na(biotin))
+hlims <- quantile(hu_bio$biotin, c(0.02, 0.98))
+hpanels <- bind_rows(
+  hu_bio %>% filter(category == "Cancer") %>% mutate(panel = "All cancers"),
+  hu_bio %>% filter(category == "Normal") %>% mutate(panel = "All normals"),
+  hu_bio %>% filter(genotype_group %in% c("TP53", "FLT3", "KRAS/NRAS", "Other")) %>% mutate(panel = paste("Cancer:", genotype_group))) %>%
+  mutate(panel = factor(panel, levels = c("All cancers", "All normals", paste("Cancer:", c("TP53", "FLT3", "KRAS/NRAS", "Other")))),
+         biotin = pmin(pmax(biotin, hlims[1]), hlims[2])) %>% arrange(biotin)
+ggplot(hpanels, aes(UMAP1, UMAP2)) +
+  geom_point(data = hu_bio %>% select(UMAP1, UMAP2), colour = "grey90", size = 0.15) +
+  geom_point(aes(colour = biotin), size = 0.35, alpha = 0.75) +
+  facet_wrap(~ panel, ncol = 3) +
+  scale_colour_viridis_c(option = "magma", direction = -1, limits = hlims) +
+  theme_void(base_size = 12) + theme(strip.text = element_text(size = 12, face = "bold")) +
+  labs(colour = "biotin\n(DSB anchored)", title = "Anchored biotin on the HSC/MPP-LMPP UMAP (report 34 embedding), by donor group")
+```
+
+```{r cite-markers-compartment, fig.height=10, fig.width=11}
+# The same four antibodies on the HSC/MPP-LMPP embedding, with the cluster
+# numbers overlaid so a marker-high region can be tied to a cluster.
+hu_all <- as.data.frame(Embeddings(hsc, "umap")) %>% setNames(c("UMAP1", "UMAP2")) %>% rownames_to_column("cell") %>%
+  inner_join(hmd %>% select(cell, donor, category, genotype_group, hsc_cluster), by = "cell")
+cl_lab_m <- hu_all %>% group_by(hsc_cluster) %>% summarise(UMAP1 = median(UMAP1), UMAP2 = median(UMAP2), .groups = "drop")
+mk_comp <- map_dfr(names(CITE_UMAP_MARKERS), function(lab) {
+  v <- dsb_anch[CITE_UMAP_MARKERS[[lab]], hu_all$cell]
+  q <- quantile(v, c(0.02, 0.98), na.rm = TRUE)
+  hu_all %>% mutate(marker = lab, value = pmin(pmax(v, q[1]), q[2]))
+}) %>% mutate(marker = factor(marker, levels = names(CITE_UMAP_MARKERS))) %>% arrange(value)
+ggplot(mk_comp, aes(UMAP1, UMAP2, colour = value)) +
+  geom_point(size = 0.35, alpha = 0.75) +
+  geom_text(data = cl_lab_m, mapping = aes(UMAP1, UMAP2, label = hsc_cluster), inherit.aes = FALSE,
+            colour = "black", size = 4.5, fontface = "bold") +
+  facet_wrap(~ marker, ncol = 2, scales = "free") +
+  scale_colour_viridis_c(option = "viridis", direction = -1) +
+  theme_void(base_size = 12) + theme(strip.text = element_text(size = 13, face = "bold")) +
+  labs(colour = "anchored DSB", title = "Stem/progenitor CITE markers on the HSC/MPP-LMPP UMAP")
+```
+
+```{r cite-markers-compartment-violin, fig.height=9, fig.width=13}
+# By cluster, and by donor category, for the same four antibodies.
+mk_cl <- map_dfr(names(CITE_UMAP_MARKERS), function(lab)
+  hu_all %>% mutate(marker = lab, value = dsb_anch[CITE_UMAP_MARKERS[[lab]], cell])) %>%
+  mutate(marker = factor(marker, levels = names(CITE_UMAP_MARKERS)))
+v1 <- ggplot(mk_cl, aes(x = hsc_cluster, y = value, fill = hsc_cluster)) +
+  geom_violin(scale = "width", linewidth = 0.2) + stat_summary(fun = median, geom = "point", size = 0.8, colour = "black") +
+  facet_wrap(~ marker, ncol = 1, scales = "free_y") + geom_hline(yintercept = 0, linetype = 3, colour = "grey50") +
+  labs(x = "cluster", y = "anchored DSB", title = "By cluster") + theme(legend.position = "none")
+v2 <- ggplot(mk_cl, aes(x = category, y = value, fill = category)) +
+  geom_violin(scale = "width", linewidth = 0.2) + geom_boxplot(width = 0.12, outlier.shape = NA, linewidth = 0.3) +
+  facet_wrap(~ marker, ncol = 1, scales = "free_y") + scale_fill_manual(values = cat_cols, guide = "none") +
+  geom_hline(yintercept = 0, linetype = 3, colour = "grey50") + labs(x = NULL, y = NULL, title = "AML vs normal")
+v1 + v2 + plot_layout(widths = c(2.2, 1))
+```
+
+```{r biotin-compartment-violins, fig.height=12, fig.width=13}
+# Biotin as distributions rather than as colour on the embedding. Three
+# views: per cluster of the compartment, per cluster split by cancer vs
+# normal, and the whole compartment as one cancer-vs-normal comparison.
+# Only donors with a working biotin stain contribute, so the failed-stain
+# runs are absent rather than drawn as zero.
+hu_bio <- hu_bio %>% mutate(cluster = factor(hsc$hsc_cluster[cell]))
+p_clu <- ggplot(hu_bio, aes(x = cluster, y = biotin, fill = cluster)) +
+  geom_violin(scale = "width", linewidth = 0.2) +
+  stat_summary(fun = median, geom = "point", size = 1.2, colour = "black") +
+  geom_hline(yintercept = 0, linetype = 3, colour = "grey50") +
+  labs(x = "cluster", y = "biotin, DSB anchored", title = "Biotin per HSC/MPP-LMPP cluster") +
+  theme(legend.position = "none")
+
+# The same clusters split by donor category; a cluster with cells from only
+# one category simply shows one violin.
+p_clu_cat <- ggplot(hu_bio, aes(x = cluster, y = biotin, fill = category)) +
+  geom_violin(scale = "width", linewidth = 0.2, position = position_dodge(width = 0.85)) +
+  stat_summary(fun = median, geom = "point", size = 1, colour = "black", position = position_dodge(width = 0.85)) +
+  geom_hline(yintercept = 0, linetype = 3, colour = "grey50") + scale_fill_manual(values = cat_cols) +
+  labs(x = "cluster", y = "biotin, DSB anchored", title = "Biotin per cluster, AML vs normal")
+
+# The compartment as a whole, and the same comparison at donor level so the
+# cell-level violin is not read as evidence on its own.
+p_tot <- ggplot(hu_bio, aes(x = category, y = biotin, fill = category)) +
+  geom_violin(scale = "width", linewidth = 0.2) + geom_boxplot(width = 0.12, outlier.shape = NA, linewidth = 0.3) +
+  scale_fill_manual(values = cat_cols, guide = "none") + geom_hline(yintercept = 0, linetype = 3, colour = "grey50") +
+  labs(x = NULL, y = "biotin, DSB anchored", title = "Whole compartment")
+don_bio <- hu_bio %>% group_by(donor, category, genotype_group) %>% summarise(median_biotin = median(biotin), n = n(), .groups = "drop")
+# Point area is proportional to the number of compartment cells behind that
+# donor's median, because the two panels above disagree for a reason: the
+# pooled violin is dominated by whichever donors contributed most cells,
+# while an unweighted donor mean gives a three-cell donor the same say as
+# an eight-thousand-cell one. Donors below min_cells are drawn hollow.
+# Both summaries are shown: the solid bar is the unweighted mean of donor
+# medians, the dashed bar is the cell-weighted mean, which is what the
+# pooled violin reflects.
+don_bio <- don_bio %>% mutate(reliable = n >= params$min_cells)
+wmeans <- don_bio %>% group_by(category) %>% summarise(w = weighted.mean(median_biotin, n), .groups = "drop")
+p_don <- ggplot(don_bio, aes(x = category, y = median_biotin)) +
+  geom_hline(yintercept = 0, linetype = 3, colour = "grey50") +
+  geom_point(aes(size = n, colour = genotype_group, shape = reliable), alpha = 0.85,
+             position = position_jitter(width = 0.12, height = 0)) +
+  ggrepel::geom_text_repel(aes(label = ifelse(n >= params$min_cells, donor, paste0(donor, " (n=", n, ")"))),
+                           size = 2.6, max.overlaps = 20, colour = "grey30") +
+  stat_summary(fun = mean, geom = "crossbar", width = 0.55, linewidth = 0.35, colour = "black") +
+  geom_crossbar(data = wmeans, aes(x = category, y = w, ymin = w, ymax = w), width = 0.55, linewidth = 0.35,
+                colour = "grey35", linetype = 2, inherit.aes = FALSE) +
+  scale_colour_manual(values = geno_cols) +
+  scale_size_area(max_size = 9, name = "cells") +
+  scale_shape_manual(values = c(`TRUE` = 16, `FALSE` = 1), name = sprintf(">= %d cells", params$min_cells)) +
+  labs(x = NULL, y = "median biotin per donor",
+       title = "Donor medians", subtitle = "point area = cells; solid bar = unweighted mean, dashed = cell-weighted")
+(p_clu / p_clu_cat) | (p_tot / p_don)
+```
+
+```{r biotin-compartment-stats}
+# Donor-level test for the whole compartment: a Wilcoxon on donor medians,
+# which is the comparison the cell-level violins only illustrate.
+# The pooled and donor-level comparisons can point in opposite directions;
+# where they do, the reason is stated with its numbers rather than left for
+# the reader to spot.
+pooled <- hu_bio %>% group_by(category) %>% summarise(cells = n(), median_biotin = median(biotin), .groups = "drop")
+dom <- don_bio %>% group_by(category) %>% slice_max(n, n = 1) %>% ungroup()
+cat(sprintf("Pooled cells: AML %.2f vs normal %.2f. Unweighted donor medians: AML %.2f vs normal %.2f.\n",
+            pooled$median_biotin[pooled$category == "Cancer"], pooled$median_biotin[pooled$category == "Normal"],
+            mean(don_bio$median_biotin[don_bio$category == "Cancer"]), mean(don_bio$median_biotin[don_bio$category == "Normal"])))
+for (ct in unique(dom$category)) {
+  r <- dom %>% filter(category == ct); tot <- sum(don_bio$n[don_bio$category == ct])
+  cat(sprintf("%s: the largest donor (%s) contributes %.0f%% of that group's compartment cells (median %.2f).\n",
+              ct, r$donor, 100 * r$n / tot, r$median_biotin))
+}
+cat(sprintf("Donors with fewer than %d cells: %s.\n", params$min_cells,
+            paste(sprintf("%s (n=%d, median %.2f)", don_bio$donor[!don_bio$reliable], don_bio$n[!don_bio$reliable],
+                          don_bio$median_biotin[!don_bio$reliable]), collapse = "; ")))
+if (n_distinct(don_bio$category) == 2 && all(table(don_bio$category) >= 2)) {
+  w <- wilcox.test(median_biotin ~ category, data = don_bio %>% filter(reliable))
+  dr <- don_bio %>% filter(reliable)
+  cat(sprintf("Donors with >= %d cells only - AML (n = %d, median %.2f) vs normal (n = %d, median %.2f): Wilcoxon p = %.3f\n",
+              params$min_cells, sum(dr$category == "Cancer"), median(dr$median_biotin[dr$category == "Cancer"]),
+              sum(dr$category == "Normal"), median(dr$median_biotin[dr$category == "Normal"]), w$p.value))
+} else cat("Too few donors in one category for a donor-level test.\n")
+knitr::kable(hu_bio %>% group_by(cluster) %>%
+               summarise(cells = n(), donors = n_distinct(donor), median_biotin = round(median(biotin), 2),
+                         cancer_cells = sum(category == "Cancer"), normal_cells = sum(category == "Normal"), .groups = "drop"),
+             caption = "Biotin per cluster, with the cell counts behind each")
+```
+
+```{r biotin-all-celltypes-violin, fig.height=7, fig.width=14}
+# The cohort-wide view repeated here for comparison: anchored biotin in
+# every broad cell type, AML against normal, over all cells of the donors
+# with a working stain (not only the stem/progenitor compartment).
+bio_all <- md %>% mutate(biotin = dsb_anch["biotin", cell]) %>% filter(!is.na(biotin), category != "Cell line") %>%
+  mutate(category = factor(as.character(category), levels = c("Cancer", "Normal")))
+ggplot(bio_all, aes(x = celltype, y = biotin, fill = category)) +
+  geom_violin(scale = "width", linewidth = 0.2, position = position_dodge(width = 0.85)) +
+  stat_summary(fun = median, geom = "point", size = 1, colour = "black", position = position_dodge(width = 0.85)) +
+  scale_fill_manual(values = cat_cols) + geom_hline(yintercept = 0, linetype = 3, colour = "grey50") +
+  labs(x = NULL, y = "biotin, DSB anchored", title = "Biotin across all broad cell types, AML vs normal",
+       subtitle = sprintf("%s cells from %d donors with a working biotin stain", comma(nrow(bio_all)), n_distinct(bio_all$donor))) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r biotin-compartment-table}
+# Median anchored biotin in the compartment per donor group, and per donor.
+knitr::kable(hu_bio %>% mutate(panel = ifelse(category == "Normal", "Normal", paste("Cancer:", as.character(genotype_group)))) %>%
+               group_by(panel) %>% summarise(n_donors = n_distinct(donor), n_cells = n(), median_biotin = median(biotin), .groups = "drop"),
+             digits = 2, caption = "HSC/MPP-LMPP: anchored biotin per donor group")
+knitr::kable(hu_bio %>% group_by(donor) %>% summarise(genotype_group = first(genotype_group), n_cells = n(), median_biotin = median(biotin), .groups = "drop") %>%
+               mutate(donor = factor(donor, levels = intersect(donor_order, unique(donor)))) %>% arrange(donor),
+             digits = 2, caption = "HSC/MPP-LMPP: anchored biotin per donor (oncoprint order; failed-stain runs absent)")
+```
+
+## Biotin-high vs biotin-low within each donor group
+
+The cohort-wide paired test above mixes leukaemias with different biology. The
+same within-donor split is therefore repeated inside each group (TP53, FLT3,
+KRAS/NRAS, other AML, normals), so a programme that only holds in one genotype
+is not averaged away.
+
+```{r group-pseudobulk}
+# Per group: pseudobulk per donor x biotin group, edgeR with ~ donor +
+# group where the group has >= 2 donors (paired, the same design as the
+# cohort test), otherwise skipped. Unannotated genes removed first.
+grp_of_donor <- md %>% distinct(donor, category, genotype_group) %>%
+  mutate(bgroup = ifelse(category == "Normal", "Normal", as.character(genotype_group)))
+comp_g <- comp %>% left_join(grp_of_donor %>% select(donor, bgroup), by = "donor")
+BGROUPS <- c("All cancers", "TP53", "FLT3", "KRAS/NRAS", "Other", "Normal")
+
+counts_c <- LayerData(hsc, assay = "RNA", layer = "counts")[, comp_g$cell]
+counts_c <- counts_c[!grepl(UNANNOTATED, rownames(counts_c)), ]
+pb_all <- as.matrix(t(rowsum(t(as.matrix(counts_c)), paste(comp_g$donor, comp_g$biotin_group, sep = "||"))))
+pb_all_meta <- tibble(key = colnames(pb_all)) %>% separate(key, c("donor", "group"), sep = "\\|\\|", remove = FALSE) %>%
+  left_join(grp_of_donor %>% select(donor, bgroup), by = "donor") %>%
+  mutate(group = factor(group, levels = c("biotin_low", "biotin_high")))
+
+de_group <- map_dfr(BGROUPS, function(g) {
+  keep <- if (g == "All cancers") pb_all_meta$bgroup != "Normal" else pb_all_meta$bgroup == g
+  m <- pb_all_meta[keep, ] %>% mutate(donor = factor(donor))
+  if (n_distinct(m$donor) < 2) return(NULL)
+  y <- DGEList(pb_all[, m$key], samples = m); y <- y[filterByExpr(y, group = m$group), , keep.lib.sizes = FALSE]; y <- calcNormFactors(y)
+  design <- model.matrix(~ donor + group, m)
+  y <- estimateDisp(y, design); fit <- glmQLFit(y, design)
+  topTags(glmQLFTest(fit, coef = "groupbiotin_high"), n = Inf)$table %>% rownames_to_column("gene") %>%
+    mutate(bgroup = g, n_donors = n_distinct(m$donor))
+})
+write.csv(de_group, file.path(TAB_DIR, "pseudobulk_biotin_high_vs_low_by_group.csv"), row.names = FALSE)
+knitr::kable(de_group %>% group_by(bgroup) %>% summarise(n_donors = first(n_donors), genes_tested = n(),
+                                                          up = sum(FDR < params$fdr_cutoff & logFC > 0), down = sum(FDR < params$fdr_cutoff & logFC < 0), .groups = "drop") %>%
+               mutate(bgroup = factor(bgroup, levels = BGROUPS)) %>% arrange(bgroup),
+             caption = "Biotin-high vs biotin-low within each group (paired pseudobulk, FDR < 0.05)")
+```
+
+```{r group-volcanoes, fig.height=40, fig.width=10}
+# One volcano per group, same axes convention as the cohort volcano.
+dg <- de_group %>% mutate(bgroup = factor(bgroup, levels = BGROUPS),
+                          sig = ifelse(FDR < params$fdr_cutoff & abs(logFC) >= params$logfc_cutoff, ifelse(logFC > 0, "up", "down"), "ns"))
+ggplot(dg, aes(logFC, -log10(FDR), colour = sig)) + geom_point(size = 0.6, alpha = 0.7) +
+  geom_text_repel(data = dg %>% filter(sig != "ns") %>% group_by(bgroup, sig) %>% slice_min(FDR, n = 12) %>% ungroup(),
+                  aes(label = gene), size = 3.4, max.overlaps = 60, colour = "black") +
+  scale_colour_manual(values = c(up = "firebrick3", down = "steelblue4", ns = "grey70")) +
+  geom_vline(xintercept = c(-1, 1) * params$logfc_cutoff, linetype = 3) + geom_hline(yintercept = -log10(params$fdr_cutoff), linetype = 3) +
+  facet_wrap(~ bgroup, scales = "free", ncol = 1) +
+  labs(title = "HSC/MPP-LMPP: biotin-high vs biotin-low within each donor group", x = "log2 fold change (high / low)", y = "-log10 FDR") +
+  theme(strip.text = element_text(size = 12, face = "bold"))
+```
+
+```{r group-fgsea, fig.height=10, fig.width=13}
+# Pathway analysis per group: fgsea on genes ranked by
+# sign(logFC) * -log10(PValue), against MSigDB Hallmark and KEGG legacy -
+# the same collections as 27a. Rank-based, so it uses the whole gene list
+# rather than an FDR cut.
+suppressPackageStartupMessages(library(fgsea))
+get_sets <- function(...) tryCatch(msigdbr::msigdbr(species = "Homo sapiens", ...), error = function(e) NULL)
+h <- get_sets(collection = "H"); if (is.null(h)) h <- get_sets(category = "H")
+k <- get_sets(collection = "C2", subcollection = "CP:KEGG_LEGACY"); if (is.null(k)) k <- get_sets(category = "C2", subcategory = "CP:KEGG")
+sets_tbl <- bind_rows(h %>% mutate(source = "HALLMARK"), k %>% mutate(source = "KEGG"))
+pathways <- split(sets_tbl$gene_symbol, sets_tbl$gs_name)
+
+fg <- map_dfr(unique(de_group$bgroup), function(g) {
+  d <- de_group %>% filter(bgroup == g) %>% mutate(stat = sign(logFC) * -log10(pmax(PValue, 1e-300)))
+  r <- setNames(d$stat, d$gene); r <- r[is.finite(r)]
+  set.seed(1234)
+  quiet(fgsea(pathways, r, eps = 0, nproc = 1)) %>% as_tibble() %>% mutate(bgroup = g)
+}) %>% left_join(sets_tbl %>% distinct(gs_name, source), by = c("pathway" = "gs_name")) %>%
+  mutate(bgroup = factor(bgroup, levels = BGROUPS))
+write.csv(fg %>% mutate(leadingEdge = map_chr(leadingEdge, paste, collapse = ";")), file.path(TAB_DIR, "fgsea_biotin_high_vs_low_by_group.csv"), row.names = FALSE)
+
+# Pathways significant in at least one group, shown as NES across groups.
+sig_paths <- fg %>% filter(padj < 0.05) %>% count(pathway, sort = TRUE) %>% slice_head(n = 30) %>% pull(pathway)
+# Same duplicate-name issue as above: the source stays in the label, and
+# pathways are ordered by their NES in the all-cancers column so the panel
+# reads top-to-bottom rather than by discovery order.
+ord <- fg %>% filter(pathway %in% sig_paths, bgroup == "All cancers") %>% arrange(desc(NES)) %>% pull(pathway)
+ord <- c(ord, setdiff(sig_paths, ord))
+fg_plot <- fg %>% filter(pathway %in% sig_paths) %>%
+  mutate(label = paste0(str_remove(pathway, "^HALLMARK_|^KEGG_") %>% str_replace_all("_", " ") %>% str_to_sentence(),
+                        " (", substr(source, 1, 1), ")")) %>%
+  mutate(label = factor(label, levels = rev(unique(label[order(match(pathway, ord))]))))
+ggplot(fg_plot, aes(x = bgroup, y = label, fill = NES)) + geom_tile(colour = "white") +
+  geom_text(data = fg_plot %>% filter(padj < 0.05), aes(label = "*"), vjust = 0.75, size = 4) +
+  scale_fill_gradient2(low = "steelblue4", mid = "white", high = "firebrick3", midpoint = 0) +
+  labs(x = NULL, y = NULL, fill = "NES", title = "fgsea: biotin-high vs biotin-low per group (* = padj < 0.05)",
+       subtitle = "positive NES = higher in biotin-high") +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+knitr::kable(fg %>% filter(padj < 0.05) %>% group_by(bgroup) %>% slice_min(padj, n = 8) %>%
+               transmute(bgroup, pathway = str_remove(pathway, "^HALLMARK_|^KEGG_"), source, NES = round(NES, 2), padj = signif(padj, 2)),
+             caption = "Top enriched pathways per group")
+```
+
+```{r group-cite-heatmap, fig.height=12, fig.width=10}
+# CITE markers per group: the mean within-donor difference in anchored DSB
+# (biotin-high minus biotin-low). Rows are the union of each group's top 20
+# markers by |mean difference|, so a marker specific to one genotype is
+# kept; columns are the groups. This replaces the single squeezed bar plot.
+cite_group <- map_dfr(BGROUPS, function(g) {
+  cs <- if (g == "All cancers") comp_g %>% filter(bgroup != "Normal") else comp_g %>% filter(bgroup == g)
+  if (n_distinct(cs$donor) < 2) return(NULL)
+  map_dfr(setdiff(rownames(dsb_anch), c("biotin", isotypes)), function(pr) {
+    d <- cs %>% mutate(v = dsb_anch[pr, cell]) %>% group_by(donor, biotin_group) %>% summarise(m = mean(v), .groups = "drop") %>%
+      pivot_wider(names_from = biotin_group, values_from = m) %>% mutate(diff = biotin_high - biotin_low)
+    d <- d %>% filter(is.finite(diff))
+    tibble(bgroup = g, protein = pr, n_donors = nrow(d), mean_diff = mean(d$diff), n_positive = sum(d$diff > 0),
+           p = if (nrow(d) >= 3) tryCatch(t.test(d$diff)$p.value, error = function(e) NA_real_) else NA_real_)
+  }) %>% mutate(FDR = p.adjust(p, "BH"))
+})
+write.csv(cite_group, file.path(TAB_DIR, "cite_biotin_high_vs_low_by_group.csv"), row.names = FALSE)
+
+top_prot <- cite_group %>% group_by(bgroup) %>% slice_max(abs(mean_diff), n = 20) %>% ungroup() %>% distinct(protein) %>% pull(protein)
+cm <- cite_group %>% filter(protein %in% top_prot) %>% select(protein, bgroup, mean_diff) %>%
+  pivot_wider(names_from = bgroup, values_from = mean_diff) %>% column_to_rownames("protein") %>% as.matrix()
+cm <- cm[, intersect(BGROUPS, colnames(cm)), drop = FALSE]
+cm <- cm[order(-cm[, "All cancers"]), , drop = FALSE]
+star <- cite_group %>% filter(protein %in% top_prot) %>% mutate(lab = ifelse(!is.na(FDR) & FDR < 0.05, "*", "")) %>%
+  select(protein, bgroup, lab) %>% pivot_wider(names_from = bgroup, values_from = lab) %>% column_to_rownames("protein") %>% as.matrix()
+star <- star[rownames(cm), colnames(cm), drop = FALSE]
+Heatmap(cm, name = "mean diff\n(high - low)", cluster_rows = FALSE, cluster_columns = FALSE,
+        col = circlize::colorRamp2(c(-max(abs(cm), na.rm = TRUE), 0, max(abs(cm), na.rm = TRUE)), c("steelblue4", "white", "firebrick3")),
+        na_col = "grey92", row_names_gp = grid::gpar(fontsize = 8), column_names_rot = 30,
+        cell_fun = function(j, i, x, y, w, h, fill) if (!is.na(star[i, j]) && star[i, j] != "") grid::grid.text("*", x, y, gp = grid::gpar(fontsize = 11)),
+        column_title = "CITE markers, biotin-high minus biotin-low, per group (* FDR < 0.05)")
+```
+
+```{r group-cite-table}
+knitr::kable(cite_group %>% filter(bgroup == "All cancers") %>% slice_min(p, n = 20) %>%
+               select(protein, n_donors, mean_diff, n_positive, p, FDR) %>% mutate(across(where(is.numeric), ~ signif(.x, 3))),
+             caption = "All cancers: top 20 CITE markers by p (within-donor paired t-test)")
+```
+
+# 4. HSC/MPP-LMPP clusters by genotype
+
+```{r clusters-umap, fig.height=12, fig.width=14}
+# Report-34 UMAP of the compartment: clusters, genotype group, donor category.
+hu <- as.data.frame(Embeddings(hsc, "umap")) %>% setNames(c("UMAP1", "UMAP2")) %>% rownames_to_column("cell") %>%
+  inner_join(hmd %>% select(cell, donor, run, category, genotype_group, hsc_cluster), by = "cell") %>% shuffle_rows()
+# Cluster number at each cluster's median position, drawn large on both the
+# cluster panel and the genotype panel so the two can be read together.
+cl_lab <- hu %>% group_by(hsc_cluster) %>% summarise(UMAP1 = median(UMAP1), UMAP2 = median(UMAP2), .groups = "drop")
+add_labels <- function(p) p + geom_text(data = cl_lab, mapping = aes(UMAP1, UMAP2, label = hsc_cluster),
+                                       colour = "black", size = 7, fontface = "bold", inherit.aes = FALSE)
+p1 <- add_labels(ggplot(hu, aes(UMAP1, UMAP2, colour = hsc_cluster)) + geom_point(size = 0.3, alpha = 0.6) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1), ncol = 2)) + theme_void(base_size = 12) + labs(title = "Clusters (Harmony RNA, res 0.3)"))
+p2 <- add_labels(ggplot(hu, aes(UMAP1, UMAP2, colour = genotype_group)) + geom_point(size = 0.3, alpha = 0.6) + scale_colour_manual(values = geno_cols) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) + theme_void(base_size = 12) + labs(title = "Genotype group, with cluster numbers"))
+p3 <- ggplot(hu, aes(UMAP1, UMAP2, colour = donor)) + geom_point(size = 0.3, alpha = 0.6) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1), ncol = 2)) + theme_void(base_size = 12) + labs(title = "Donor")
+# Batch (run): with every donor in one run, run structure and donor
+# structure are confounded here - a cluster that is one run is also one or
+# a few donors.
+p4 <- add_labels(ggplot(hu, aes(UMAP1, UMAP2, colour = run)) + geom_point(size = 0.3, alpha = 0.6) + scale_colour_manual(values = run_cols) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) + theme_void(base_size = 12) + labs(title = "Batch (run), with cluster numbers"))
+(p1 + p2) / (p3 + p4)
+```
+
+```{r clusters-composition, fig.height=6, fig.width=18}
+# Which genotype groups and donors make up each cluster. A cluster that is
+# mostly one donor is that donor's leukaemia; a cluster shared across
+# donors of one genotype is a genotype programme; one shared with normals
+# is a normal-like state.
+comp_cl <- hmd %>% count(hsc_cluster, genotype_group) %>% group_by(hsc_cluster) %>% mutate(frac = n / sum(n), n_cluster = sum(n)) %>% ungroup()
+comp_donor <- hmd %>% count(hsc_cluster, donor) %>% group_by(hsc_cluster) %>% mutate(frac = n / sum(n)) %>% ungroup()
+write.csv(comp_cl, file.path(TAB_DIR, "hsc_cluster_composition_genotype.csv"), row.names = FALSE)
+write.csv(comp_donor, file.path(TAB_DIR, "hsc_cluster_composition_donor.csv"), row.names = FALSE)
+pa <- ggplot(comp_cl, aes(x = hsc_cluster, y = frac, fill = genotype_group)) + geom_col() + scale_fill_manual(values = geno_cols) +
+  labs(x = "cluster", y = "fraction of cells", title = "Cluster composition by genotype group")
+pb_ <- ggplot(comp_donor %>% mutate(donor = factor(donor, levels = donor_order)), aes(x = hsc_cluster, y = frac, fill = donor)) + geom_col() +
+  labs(x = "cluster", y = "fraction of cells", title = "Cluster composition by donor") + theme(legend.text = element_text(size = 7))
+comp_run <- hmd %>% count(hsc_cluster, run) %>% group_by(hsc_cluster) %>% mutate(frac = n / sum(n)) %>% ungroup()
+write.csv(comp_run, file.path(TAB_DIR, "hsc_cluster_composition_run.csv"), row.names = FALSE)
+pc <- ggplot(comp_run, aes(x = hsc_cluster, y = frac, fill = run)) + geom_col() + scale_fill_manual(values = run_cols) +
+  labs(x = "cluster", y = "fraction of cells", title = "Cluster composition by batch (run)")
+pa + pb_ + pc
+cluster_summary <- comp_cl %>% group_by(hsc_cluster) %>%
+  summarise(n_cells = first(n_cluster), frac_normal = sum(frac[genotype_group == "Normal"]), frac_TP53 = sum(frac[genotype_group == "TP53"]),
+            frac_FLT3 = sum(frac[genotype_group == "FLT3"]), frac_KRAS_NRAS = sum(frac[genotype_group == "KRAS/NRAS"]), .groups = "drop") %>%
+  left_join(comp_donor %>% group_by(hsc_cluster) %>% summarise(top_donor = donor[which.max(frac)], top_donor_frac = max(frac), n_donors_over_5pct = sum(frac > 0.05), .groups = "drop"), by = "hsc_cluster") %>%
+  left_join(comp_run %>% group_by(hsc_cluster) %>% summarise(top_run = as.character(run[which.max(frac)]), top_run_frac = max(frac), n_runs_over_5pct = sum(frac > 0.05), .groups = "drop"), by = "hsc_cluster") %>%
+  mutate(dominant = case_when(frac_normal >= 0.5 ~ "Normal-dominated", frac_TP53 >= 0.5 ~ "TP53-dominated", frac_FLT3 >= 0.5 ~ "FLT3-dominated",
+                              frac_KRAS_NRAS >= 0.5 ~ "KRAS/NRAS-dominated", TRUE ~ "mixed"))
+write.csv(cluster_summary, file.path(TAB_DIR, "hsc_cluster_summary.csv"), row.names = FALSE)
+knitr::kable(cluster_summary, digits = 2, caption = "Cluster summary: genotype fractions, dominant donor, and label")
+```
+
+## What defines the clusters: genotype, donor or batch?
+
+The three candidates are not independent in this cohort: each donor sits in
+exactly one run and carries one genotype, so donor determines both. The
+question that can still be answered is how much of the clustering each factor
+accounts for, and whether donor explains anything **beyond** its run and
+genotype. Two complementary measures are used.
+
+```{r cluster-attribution}
+# (1) Agreement between the cluster labels and each factor, as normalised
+# mutual information. NMI rises with the number of categories, so donor
+# (20 levels) would beat genotype (5) even with random labels; each value
+# is therefore compared with the mean NMI of 200 random permutations of
+# that factor, and reported as the excess over chance.
+ent <- function(x) { p <- table(x) / length(x); -sum(p * log(p)) }
+nmi <- function(a, b) {
+  t <- table(a, b); pab <- t / sum(t); pa <- rowSums(pab); pb <- colSums(pab)
+  mi <- sum(pab * log(pab / outer(pa, pb)), na.rm = TRUE)
+  mi / sqrt(ent(a) * ent(b))
+}
+set.seed(1234)
+attr_tbl <- map_dfr(c("genotype_group", "donor", "run"), function(v) {
+  f <- as.character(hmd[[v]]); cl <- as.character(hmd$hsc_cluster)
+  obs <- nmi(cl, f)
+  null <- replicate(200, nmi(cl, sample(f)))
+  tibble(factor = v, levels = n_distinct(f), NMI = obs, NMI_chance = mean(null),
+         NMI_above_chance = obs - mean(null), z = (obs - mean(null)) / sd(null))
+})
+
+# (2) Variance in the embedding the clusters were built on. For each of the
+# first n_dims Harmony dimensions, the share of variance explained by each
+# factor on its own, averaged over dimensions weighted by that dimension's
+# variance. Then the same in sequence - genotype, then run, then donor -
+# so the incremental columns show what run adds beyond genotype and what
+# donor adds beyond both. Because donor is nested in run and in genotype,
+# the incremental donor term is within-run, within-genotype variation:
+# patient identity proper.
+E <- Embeddings(hsc, "harmony")[hmd$cell, 1:params$n_dims]
+w <- apply(E, 2, var); w <- w / sum(w)
+r2_of <- function(form) apply(E, 2, function(y) summary(lm(as.formula(paste("y", form)), data = hmd))$r.squared)
+marg <- tibble(factor = c("genotype_group", "donor", "run"),
+               R2_alone = c(sum(w * r2_of("~ genotype_group")), sum(w * r2_of("~ donor")), sum(w * r2_of("~ run"))))
+seq_r2 <- c(genotype = sum(w * r2_of("~ genotype_group")),
+            genotype_run = sum(w * r2_of("~ genotype_group + run")),
+            genotype_run_donor = sum(w * r2_of("~ genotype_group + run + donor")))
+incr <- tibble(term = c("genotype", "run beyond genotype", "donor beyond run and genotype", "unexplained"),
+               variance_share = c(seq_r2[["genotype"]], seq_r2[["genotype_run"]] - seq_r2[["genotype"]],
+                                  seq_r2[["genotype_run_donor"]] - seq_r2[["genotype_run"]], 1 - seq_r2[["genotype_run_donor"]]))
+attribution <- attr_tbl %>% left_join(marg, by = "factor")
+write.csv(attribution, file.path(TAB_DIR, "cluster_attribution_nmi_r2.csv"), row.names = FALSE)
+write.csv(incr, file.path(TAB_DIR, "cluster_attribution_sequential.csv"), row.names = FALSE)
+knitr::kable(attribution %>% transmute(factor, levels, NMI = round(NMI, 3), NMI_chance = round(NMI_chance, 3),
+                                       NMI_above_chance = round(NMI_above_chance, 3), z = round(z, 1),
+                                       R2_alone = round(R2_alone, 3)),
+             caption = "Agreement with the cluster labels (NMI, with its permutation baseline) and share of Harmony-embedding variance explained by each factor on its own")
+knitr::kable(incr %>% mutate(variance_share = round(variance_share, 3)),
+             caption = "Sequential variance decomposition of the embedding: what each factor adds beyond the previous ones")
+```
+
+```{r cluster-attribution-plot, fig.height=5, fig.width=12}
+p_nmi <- ggplot(attr_tbl, aes(x = reorder(factor, NMI_above_chance), y = NMI_above_chance, fill = factor)) +
+  geom_col() + geom_point(aes(y = NMI), shape = 4, size = 2.5) +
+  scale_fill_brewer(palette = "Set2", guide = "none") + coord_flip() +
+  labs(x = NULL, y = "NMI above chance (x = raw NMI)", title = "Agreement with cluster labels")
+p_var <- incr %>% mutate(term = factor(term, levels = rev(term))) %>%
+  ggplot(aes(x = variance_share, y = term, fill = term)) + geom_col() +
+  scale_fill_manual(values = c("genotype" = "#B2182B", "run beyond genotype" = "#E08214",
+                               "donor beyond run and genotype" = "#7B3294", "unexplained" = "grey75"), guide = "none") +
+  labs(x = "share of embedding variance", y = NULL, title = "Sequential variance decomposition")
+p_nmi + p_var
+```
+
+```{r cluster-attribution-note}
+# A one-line verdict computed from the numbers above rather than asserted.
+best <- attr_tbl$factor[which.max(attr_tbl$NMI_above_chance)]
+cat(sprintf("Highest agreement with the clusters: %s (NMI above chance %.3f).\n", best, max(attr_tbl$NMI_above_chance)))
+cat(sprintf("Of the embedding variance, genotype accounts for %.1f%%, run adds %.1f%% beyond it, and donor adds a further %.1f%% beyond run and genotype; %.1f%% is unexplained by any of the three.\n",
+            100 * incr$variance_share[1], 100 * incr$variance_share[2], 100 * incr$variance_share[3], 100 * incr$variance_share[4]))
+```
+
+Read the sequential table rather than the columns on their own: donor is nested
+inside run and genotype, so its "alone" figure necessarily includes both. The
+incremental donor term is the part that cannot be genotype or batch - variation
+between patients who share a genotype and a run - and if that term is the
+largest, the clusters are patient identity rather than either biology or batch.
+
+```{r cluster-markers}
+# Cluster markers: Wilcoxon on log-normalised RNA, each cluster vs the rest
+# of the compartment, unannotated genes removed. Cached.
+MARK_PATH <- file.path(CACHE_DIR, "hsc_cluster_markers.rds")
+if (!file.exists(MARK_PATH) || params$rebuild) {
+  DefaultAssay(hsc) <- "RNA"; hsc <- NormalizeData(hsc, verbose = FALSE)
+  Idents(hsc) <- "hsc_cluster"
+  # One cluster at a time rather than FindAllMarkers: FindAllMarkers turns a
+  # per-cluster error into a hidden warning and returns an empty table (which
+  # happened on the cluster); here an error stops the render with its message.
+  mk_feats <- grep(UNANNOTATED, rownames(hsc), value = TRUE, invert = TRUE)
+  mk <- bind_rows(lapply(levels(Idents(hsc)), function(cl) {
+    FindMarkers(hsc, ident.1 = cl, features = mk_feats, logfc.threshold = 0.25, min.pct = 0.1, verbose = FALSE) %>%
+      rownames_to_column("gene") %>% mutate(cluster = cl)
+  }))
+  stopifnot(nrow(mk) > 0)
+  saveRDS(mk, MARK_PATH)
+}
+markers <- readRDS(MARK_PATH) %>% as_tibble() %>% mutate(cluster = factor(cluster, levels = levels(hmd$hsc_cluster)))
+write.csv(markers, file.path(TAB_DIR, "hsc_cluster_markers_wilcoxon.csv"), row.names = FALSE)
+
+# A curated list of genes with an established haematopoietic identity, so a
+# cluster's markers can be read as "this is a recognisable cell state" or
+# "this is a patient-specific gene list". Anything not on this list is not
+# claimed to be uninformative - it is simply not a canonical marker.
+EXPECTED <- tribble(
+  ~gene, ~phenotype,
+  "AVP", "HSC (quiescent)", "CRHBP", "HSC (quiescent)", "HLF", "HSC (quiescent)", "MECOM", "HSC/MPP",
+  "NDN", "HSC (quiescent)", "BEX1", "HSC (quiescent)", "BEX5", "HSC (quiescent)", "NAP1L3", "HSC (quiescent)",
+  "CRHBP", "HSC (quiescent)", "MLLT3", "HSC", "GATA2", "HSC/MPP", "CD34", "progenitor",
+  "SPINK2", "progenitor", "PRSS57", "progenitor", "EGFL7", "progenitor", "SOX4", "progenitor",
+  "DNTT", "lymphoid progenitor", "VPREB1", "B progenitor", "IGLL1", "B progenitor", "CD79A", "B lineage", "CD79B", "B lineage",
+  "CD3D", "T cell", "CD3E", "T cell", "TRAT1", "T cell", "IL7R", "T/lymphoid", "LY9", "lymphoid",
+  "PRF1", "NK/cytotoxic", "GZMB", "NK/cytotoxic", "NKG7", "NK/cytotoxic", "KLRF2", "NK",
+  "CPA3", "mast/basophil", "TPSD1", "mast/basophil", "TPSAB1", "mast/basophil", "MS4A2", "mast/basophil", "CRISP3", "mast/neutrophil granule",
+  "MPO", "GMP/granulocytic", "ELANE", "GMP/granulocytic", "PRTN3", "GMP/granulocytic", "AZU1", "GMP/granulocytic", "CTSG", "GMP/granulocytic",
+  "LYZ", "monocytic", "CD14", "monocytic", "FCGR2A", "monocytic", "FCN1", "monocytic", "CSF1R", "monocytic",
+  "LY86", "monocyte/DC", "APOC2", "monocyte/macrophage", "F13A1", "monocyte/macrophage", "IRF8", "DC/monocyte", "CD36", "erythroid/monocytic",
+  "GATA1", "erythroid", "KLF1", "erythroid", "HBB", "erythroid", "HBD", "erythroid", "AHSP", "erythroid", "CA1", "erythroid",
+  "PF4", "megakaryocytic", "PPBP", "megakaryocytic", "VWF", "megakaryocytic", "ITGA2B", "megakaryocytic", "GP9", "megakaryocytic", "GNG11", "megakaryocytic/platelet",
+  "MKI67", "cycling", "TOP2A", "cycling", "PCLAF", "cycling", "TYMS", "cycling", "GINS2", "cycling",
+  "HOXA9", "AML/HOX programme", "HOXA10", "AML/HOX programme", "HOXA11", "AML/HOX programme", "MEIS1", "AML/HOX programme",
+  "RUNX1T1", "AML fusion (RUNX1::RUNX1T1)", "NR4A3", "immediate-early", "HSPA1B", "heat shock/stress", "HSPA1A", "heat shock/stress",
+  "ACKR1", "stromal/endothelial", "CCN3", "stromal/niche", "TIMP3", "stromal/niche", "CDH1", "epithelial/aberrant"
+) %>% distinct(gene, .keep_all = TRUE)
+
+top_mk <- markers %>% filter(p_val_adj < 0.05, avg_log2FC > 0) %>% group_by(cluster) %>% slice_max(avg_log2FC, n = 8) %>%
+  left_join(EXPECTED, by = "gene") %>%
+  summarise(top_up = paste(ifelse(is.na(phenotype), gene, paste0("**", gene, "**")), collapse = ", "),
+            expected_markers = paste(na.omit(unique(paste0(gene[!is.na(phenotype)], " (", phenotype[!is.na(phenotype)], ")"))), collapse = "; "),
+            n_expected = sum(!is.na(phenotype)), .groups = "drop") %>%
+  left_join(cluster_summary %>% select(cluster = hsc_cluster, n_cells, dominant, top_donor, top_run) %>% mutate(cluster = factor(cluster)), by = "cluster")
+write.csv(top_mk, file.path(TAB_DIR, "hsc_cluster_top_markers_annotated.csv"), row.names = FALSE)
+knitr::kable(top_mk %>% select(cluster, n_cells, dominant, top_donor, top_run, top_up, expected_markers),
+             caption = "Top 8 up-regulated markers per cluster. Genes in bold have an established haematopoietic identity (listed in the last column); the rest are not canonical markers.")
+```
+
+The marker lists say as much about the design as about biology. Three
+observations:
+
+- **Most clusters are named by genes with no canonical haematopoietic role** -
+  neuronal and adhesion genes (GRIA4, ADGRB3, ROBO2, NLGN1, CNTN5, RORB,
+  SLITRK5), antisense transcripts and clone-based loci. That is the expected
+  result when a cluster is essentially one patient: the genes separating it
+  from the rest are that patient's private expression (copy-number effects,
+  rare allele-specific expression), not a cell state. The cluster composition
+  table above shows this directly - 10 of 14 clusters are >= 90% one donor.
+- **The clusters that do carry recognisable identity are the ones to trust.**
+  Cluster 2 (normal-dominated) is a textbook quiescent HSC signature - AVP,
+  NDN, BEX1/BEX5, NAP1L3. Cluster 1 carries mature-lineage genes (CPA3, PRF1,
+  TRAT1, FCGR2A, F13A1) and cluster 11 CD3D, i.e. both hold cells that are not
+  really stem/progenitor: doublets or annotation spill from T, NK and
+  mast/monocytic populations. Cluster 13 is DNTT-positive (lymphoid
+  progenitor), cluster 12 mast/basophil (CRISP3, TPSD1) with a stromal
+  component (ACKR1), and cluster 0 is erythro-monocytic (CD36, LY86, APOC2)
+  with the AML HOX programme (HOXA11) alongside.
+- **A leukaemia-specific call worth following up**: RUNX1T1 in cluster 9
+  (AWEI501-dominated) is the RUNX1::RUNX1T1 partner gene, and HOXA11 in
+  cluster 0 fits a HOX-driven AML - both are genotype-consistent rather than
+  random.
+
+The practical consequence is that cluster-level "biology" in this compartment
+cannot be separated from patient identity, and the genotype comparisons below
+are therefore carried at the donor level, not the cluster level.
+
+```{r cluster-marker-heatmap, fig.height=14, fig.width=11}
+# The top 10 markers of each cluster (FindAllMarkers, positive, by fold
+# change among the significant ones), drawn as mean expression per cluster,
+# z-scored per gene. Both axes are clustered hierarchically, so genes that
+# behave alike sit together and clusters that share a programme do too -
+# which also shows directly whether clusters of the same genotype group.
+top10 <- markers %>% filter(p_val_adj < 0.05, avg_log2FC > 0) %>%
+  group_by(cluster) %>% slice_max(avg_log2FC, n = 10) %>% ungroup() %>% distinct(gene, .keep_all = TRUE)
+DefaultAssay(hsc) <- "RNA"
+expr_hm <- LayerData(hsc, assay = "RNA", layer = "data")[top10$gene, hmd$cell]
+cl_mean_expr <- t(vapply(split(hmd$cell, hmd$hsc_cluster), function(cs) rowMeans(expr_hm[, cs, drop = FALSE]), numeric(nrow(expr_hm))))
+z_expr <- t(scale(cl_mean_expr))            # genes x clusters, z-scored per gene
+z_expr <- z_expr[is.finite(rowSums(z_expr)), , drop = FALSE]
+write.csv(z_expr, file.path(TAB_DIR, "cluster_top10_marker_heatmap.csv"))
+ann_top <- HeatmapAnnotation(
+  genotype = cluster_summary %>% mutate(cluster = as.character(hsc_cluster)) %>% { setNames(str_remove(.$dominant, "-dominated"), .$cluster) } %>% .[colnames(z_expr)],
+  run      = cluster_summary %>% mutate(cluster = as.character(hsc_cluster)) %>% { setNames(.$top_run, .$cluster) } %>% .[colnames(z_expr)],
+  col = list(genotype = c(Normal = geno_cols[["Normal"]], TP53 = geno_cols[["TP53"]], FLT3 = geno_cols[["FLT3"]],
+                          `KRAS/NRAS` = geno_cols[["KRAS/NRAS"]], mixed = "grey60"),
+             run = run_cols), annotation_name_side = "left")
+Heatmap(z_expr, name = "z(mean expr)", top_annotation = ann_top,
+        cluster_rows = TRUE, cluster_columns = TRUE,
+        show_row_dend = TRUE, show_column_dend = TRUE,
+        col = circlize::colorRamp2(c(-2, 0, 2), c("#2166AC", "white", "#B2182B")),
+        row_names_gp = grid::gpar(fontsize = 6), column_names_gp = grid::gpar(fontsize = 10),
+        column_title = sprintf("Top 10 markers per cluster (%d genes), mean expression z-scored per gene", nrow(z_expr)))
+```
+
+```{r cluster-markers-note, include=FALSE}
+# (placeholder so the narrative above sits between two chunks)
+```
+
+```{r cluster-vs-normal}
+# Each cluster against the compartment's NORMAL cells rather than against
+# the rest of the compartment: "rest" is a mixture of other patients'
+# leukaemias, so a cluster-vs-rest test asks how one patient differs from
+# other patients. Against normal it asks what is abnormal, which is the
+# question the genotype groups are about. The normal reference is every
+# compartment cell from a normal donor - dominated by HBDN557, so it is one
+# marrow's stem compartment far more than a panel of healthy donors.
+NORMAL_CELLS <- hmd %>% filter(category == "Normal") %>% pull(cell)
+knitr::kable(hmd %>% filter(category == "Normal") %>% count(donor, run, name = "cells"), caption = "Cells making up the normal reference")
+
+# Effect sizes as well as p-values. A cell-level Wilcoxon test on thousands
+# of cells returns p-values that underflow the double precision limit
+# (anything below ~1e-308 becomes 0), so -log10(p) piles up on one line and
+# cannot rank anything; it also treats cells from one patient as
+# independent replicates, which they are not. The AUC from presto is used
+# instead: the probability that a random cell of the cluster expresses the
+# gene more highly than a random normal cell. 0.5 = no separation, 1 = the
+# gene is higher in every cluster cell, 0 = higher in every normal cell.
+# It is bounded, so it cannot saturate.
+CVN_PATH <- file.path(CACHE_DIR, "cluster_vs_normal_markers_auc.rds")
+if (!file.exists(CVN_PATH) || params$rebuild) {
+  DefaultAssay(hsc) <- "RNA"; hsc <- NormalizeData(hsc, verbose = FALSE)
+  feats <- grep(UNANNOTATED, rownames(hsc), value = TRUE, invert = TRUE)
+  cl_of <- setNames(as.character(hmd$hsc_cluster), hmd$cell)
+  expr_all <- LayerData(hsc, assay = "RNA", layer = "data")[feats, ]
+  res <- map_dfr(levels(hmd$hsc_cluster), function(cl) {
+    cells_cl <- setdiff(names(cl_of)[cl_of == cl], NORMAL_CELLS)
+    if (length(cells_cl) < 50) return(NULL)
+    cs <- c(cells_cl, NORMAL_CELLS)
+    y <- ifelse(cs %in% cells_cl, "cluster", "normal")
+    presto::wilcoxauc(expr_all[, cs], y) %>% as_tibble() %>% filter(group == "cluster") %>%
+      transmute(gene = feature, auc, logFC, pct_cluster = pct_in, pct_normal = pct_out, p_val = pval, p_val_adj = padj, cluster = cl)
+  })
+  saveRDS(res, CVN_PATH)
+}
+cvn <- readRDS(CVN_PATH) %>% mutate(cluster = factor(cluster, levels = levels(hmd$hsc_cluster)))
+write.csv(cvn, file.path(TAB_DIR, "cluster_vs_normal_markers.csv"), row.names = FALSE)
+```
+
+```{r cluster-volcanoes, fig.height=56, fig.width=10}
+# "Effect-size volcano": log2 fold change against AUC. Genes are labelled
+# by |AUC - 0.5| x |logFC|, which ranks by how completely and how strongly
+# they separate - not by a p-value that has bottomed out. The dashed lines
+# mark AUC 0.3 and 0.7, i.e. a gene that separates the two populations in
+# roughly 70% of random cell pairs.
+cl_title <- cluster_summary %>% transmute(cluster = factor(hsc_cluster), lab = paste0("Cluster ", hsc_cluster, " - ", dominant))
+mv <- cvn %>% left_join(cl_title, by = "cluster") %>%
+  mutate(sig = case_when(p_val_adj < 0.05 & auc >= 0.7 ~ "up", p_val_adj < 0.05 & auc <= 0.3 ~ "down", TRUE ~ "ns"),
+         score = abs(auc - 0.5) * abs(logFC), lab = factor(lab, levels = cl_title$lab))
+ggplot(mv, aes(logFC, auc, colour = sig)) + geom_point(size = 0.5, alpha = 0.6) +
+  geom_hline(yintercept = 0.5, linetype = 2, colour = "grey40") +
+  geom_hline(yintercept = c(0.3, 0.7), linetype = 3, colour = "grey40") +
+  geom_text_repel(data = mv %>% filter(sig != "ns") %>% group_by(lab, sig) %>% slice_max(score, n = 12) %>% ungroup(),
+                  aes(label = gene), size = 3.4, max.overlaps = 60, colour = "black") +
+  scale_colour_manual(values = c(up = "firebrick3", down = "steelblue4", ns = "grey70")) +
+  facet_wrap(~ lab, scales = "free_x", ncol = 1) + ylim(0, 1) +
+  labs(title = "Cluster vs normal compartment cells (effect size)", x = "log2 fold change (cluster / normal)",
+       y = "AUC: P(cluster cell > normal cell)", subtitle = "0.5 = no separation; p-values are not used for ranking because they underflow") +
+  theme(strip.text = element_text(size = 12, face = "bold"))
+```
+
+```{r cluster-volcanoes-pvalue, fig.height=56, fig.width=10}
+# The conventional volcano for the same comparison, kept so the problem is
+# visible rather than only described: -log10 of the adjusted p-value
+# against log2 fold change. Every gene whose p-value underflowed to zero is
+# drawn on the dashed ceiling line - they are not "more significant" than
+# each other, they are simply below the smallest number R can represent.
+# Labels are the top 12 up and top 12 down by fold change among the
+# significant genes, because ranking by p is meaningless inside the tie.
+CEILING <- 300
+mvp <- mv %>% mutate(logp = pmin(-log10(pmax(p_val_adj, 1e-300)), CEILING), at_ceiling = p_val_adj <= 1e-300)
+ggplot(mvp, aes(logFC, logp, colour = sig)) +
+  geom_hline(yintercept = CEILING, linetype = 2, colour = "grey40") +
+  geom_point(aes(shape = at_ceiling), size = 0.6, alpha = 0.6) +
+  geom_text_repel(data = mvp %>% filter(sig != "ns") %>% group_by(lab, sig) %>% slice_max(abs(logFC), n = 12) %>% ungroup(),
+                  aes(label = gene), size = 3.4, max.overlaps = 60, colour = "black") +
+  scale_colour_manual(values = c(up = "firebrick3", down = "steelblue4", ns = "grey70")) +
+  scale_shape_manual(values = c(`FALSE` = 16, `TRUE` = 2), name = "p underflowed to 0") +
+  facet_wrap(~ lab, scales = "free_x", ncol = 1) +
+  labs(title = "Cluster vs normal: conventional p-value volcano", x = "log2 fold change (cluster / normal)",
+       y = expression(-log[10]~adjusted~p~(capped~at~300)),
+       subtitle = "the dashed line is the double-precision floor, not a level of evidence") +
+  theme(strip.text = element_text(size = 12, face = "bold"))
+```
+
+```{r cluster-volcano-note}
+# How many genes had p-values below the double-precision limit, i.e. would
+# have sat on the flat line of a -log10(p) volcano.
+knitr::kable(cvn %>% group_by(cluster) %>% summarise(genes_tested = n(), p_underflowed_to_zero = sum(p_val == 0),
+                                                     auc_ge_0.7 = sum(auc >= 0.7), auc_le_0.3 = sum(auc <= 0.3), .groups = "drop"),
+             caption = "Genes whose Wilcoxon p-value underflowed to exactly zero, against the number with a usable effect size")
+```
+
+```{r cluster-vs-normal-fgsea, fig.height=12, fig.width=13}
+# Hallmark enrichment on the same comparison: genes ranked by
+# sign(logFC) * -log10(p), fgsea per cluster, shown as NES with the
+# cluster's genotype on the column labels.
+suppressPackageStartupMessages(library(fgsea))
+get_sets2 <- function(...) tryCatch(msigdbr::msigdbr(species = "Homo sapiens", ...), error = function(e) NULL)
+hh <- get_sets2(collection = "H"); if (is.null(hh)) hh <- get_sets2(category = "H")
+hallmark <- split(hh$gene_symbol, hh$gs_name)
+fg_cl <- map_dfr(levels(cvn$cluster), function(cl) {
+  d <- cvn %>% filter(cluster == cl)
+  if (nrow(d) < 50) return(NULL)
+  # Ranking on the AUC effect size rather than on p, for the same reason:
+  # thousands of tied zero p-values cannot order a gene list.
+  r <- setNames((d$auc - 0.5) * abs(d$logFC), d$gene); r <- r[is.finite(r)]
+  set.seed(1234); quiet(fgsea(hallmark, r, eps = 0, nproc = 1)) %>% as_tibble() %>% mutate(cluster = cl)
+}) %>% mutate(cluster = factor(cluster, levels = levels(cvn$cluster)))
+write.csv(fg_cl %>% mutate(leadingEdge = map_chr(leadingEdge, paste, collapse = ";")), file.path(TAB_DIR, "fgsea_cluster_vs_normal.csv"), row.names = FALSE)
+
+fg_keep <- fg_cl %>% filter(padj < 0.05) %>% count(pathway, sort = TRUE) %>% slice_head(n = 30) %>% pull(pathway)
+fg_mat <- fg_cl %>% filter(pathway %in% fg_keep) %>% select(pathway, cluster, NES) %>%
+  pivot_wider(names_from = cluster, values_from = NES) %>% column_to_rownames("pathway") %>% as.matrix()
+# Hallmark only here, so names are already unique; still ordered by the
+# mean NES across clusters rather than left in table order.
+rownames(fg_mat) <- str_remove(rownames(fg_mat), "^HALLMARK_") %>% str_replace_all("_", " ") %>% str_to_sentence()
+fg_mat <- fg_mat[order(-rowMeans(fg_mat, na.rm = TRUE)), , drop = FALSE]
+
+# Per-cluster annotation: genotype, disease state and blast percentage of
+# the dominant donor, and the cluster's RNA content and viability metrics.
+# The last three are here because the column dendrogram of this heatmap
+# tracks them, not the genotype - see the note below.
+cl_ann <- cluster_summary %>% mutate(cluster = as.character(hsc_cluster), genotype = str_remove(dominant, "-dominated")) %>%
+  left_join(donor_meta %>% transmute(top_donor = as.character(donor), disease_state, BM_Blast_pct = as.numeric(BM_Blast_pct)), by = "top_donor") %>%
+  left_join(hsc@meta.data %>% rownames_to_column("cell") %>% group_by(cluster = as.character(hsc_cluster)) %>%
+              summarise(median_genes = median(nFeature_RNA), pct_mt = median(percent.mt), pct_ribo = median(percent.ribo), .groups = "drop"), by = "cluster")
+ci <- match(colnames(fg_mat), cl_ann$cluster)
+ha_cl <- HeatmapAnnotation(
+  genotype      = cl_ann$genotype[ci],
+  disease_state = cl_ann$disease_state[ci],
+  blast_pct     = cl_ann$BM_Blast_pct[ci],
+  median_genes  = cl_ann$median_genes[ci],
+  pct_mt        = cl_ann$pct_mt[ci],
+  pct_ribo      = cl_ann$pct_ribo[ci],
+  col = list(genotype = c(Normal = geno_cols[["Normal"]], TP53 = geno_cols[["TP53"]], FLT3 = geno_cols[["FLT3"]], `KRAS/NRAS` = geno_cols[["KRAS/NRAS"]], mixed = "grey60"),
+             disease_state = c(Diagnosis = "#FDBF6F", Refractory = "#A6761D", Healthy = "#2171B5"),
+             blast_pct     = circlize::colorRamp2(c(0, 100), c("white", "darkgreen")),
+             median_genes  = circlize::colorRamp2(range(cl_ann$median_genes, na.rm = TRUE), c("white", "#4A1486")),
+             pct_mt        = circlize::colorRamp2(c(0, 12), c("white", "firebrick4")),
+             pct_ribo      = circlize::colorRamp2(range(cl_ann$pct_ribo, na.rm = TRUE), c("white", "#08519C"))),
+  na_col = "grey90", annotation_name_side = "left", annotation_name_gp = grid::gpar(fontsize = 8))
+Heatmap(fg_mat, name = "NES", top_annotation = ha_cl, cluster_rows = TRUE, cluster_columns = TRUE,
+        col = circlize::colorRamp2(c(-3, 0, 3), c("steelblue4", "white", "firebrick3")), na_col = "grey92",
+        row_names_gp = grid::gpar(fontsize = 8), column_title = "Hallmark enrichment, cluster vs normal (hierarchical clustering)")
+knitr::kable(fg_cl %>% filter(padj < 0.05) %>% group_by(cluster) %>% slice_min(padj, n = 5) %>% ungroup() %>%
+               mutate(cluster = as.character(cluster)) %>% left_join(cl_ann %>% select(cluster, genotype), by = "cluster") %>%
+               transmute(cluster, genotype, pathway = str_remove(pathway, "^HALLMARK_"), NES = round(NES, 2), padj = signif(padj, 2)),
+             caption = "Top Hallmark pathways per cluster vs normal")
+```
+
+```{r fgsea-column-split-explained}
+# What the column dendrogram separates. The clusters on the "everything
+# up" side have 2900-3900 genes per cell; those on the "everything down"
+# side have 1200-2600, and clusters 5, 7 and 8 also have 9-11% mitochondrial
+# reads with 2-4% ribosomal - the project's damaged-cell profile. Because
+# fgsea ranks genes by a differential statistic, a cluster of low-complexity
+# cells depletes most gene sets at once, which reads as coordinated blue.
+# The same donor lands on both sides (HBDN267 in clusters 6/11 and in 7;
+# AH6248338 in 0 and in 5), so this is a within-donor quality axis, not a
+# genotype difference. No cells are removed on the basis of mitochondrial
+# or ribosomal fraction anywhere in this report - the metrics are shown as
+# annotation so the reader can judge each column, not used as a filter.
+qc_tab <- cl_ann %>% select(cluster, genotype, top_donor, n_cells, disease_state, BM_Blast_pct, median_genes, pct_mt, pct_ribo) %>%
+  left_join(fg_cl %>% group_by(cluster = as.character(cluster)) %>% summarise(mean_NES = mean(NES, na.rm = TRUE), n_sig = sum(padj < 0.05, na.rm = TRUE), .groups = "drop"), by = "cluster") %>%
+  arrange(desc(mean_NES))
+write.csv(qc_tab, file.path(TAB_DIR, "cluster_fgsea_vs_qc.csv"), row.names = FALSE)
+knitr::kable(qc_tab, digits = 2, caption = "Cluster-level mean NES against RNA content and viability metrics")
+cat(sprintf("Spearman(mean NES, median genes per cell) = %.2f; (mean NES, %% mitochondrial) = %.2f\n",
+            cor(qc_tab$median_genes, qc_tab$mean_NES, method = "spearman"),
+            cor(qc_tab$pct_mt, qc_tab$mean_NES, method = "spearman")))
+```
+
+
+
+```{r cluster-activity-heatmaps, fig.height=11, fig.width=11}
+# Mean activity per cluster, z-scored across clusters, with the cluster's
+# dominant genotype annotated on top and columns clustered hierarchically
+# so clusters that share a regulatory programme sit together.
+cl_mean <- function(M) { m <- t(vapply(split(act_md$cell, act_md$hsc_cluster), function(cs) rowMeans(M[, cs, drop = FALSE]), numeric(nrow(M)))); t(scale(m)) }
+geno_of_cluster <- cluster_summary %>% mutate(cluster = as.character(hsc_cluster), g = str_remove(dominant, "-dominated")) %>% { setNames(.$g, .$cluster) }
+ann_geno <- function(cols) HeatmapAnnotation(genotype = geno_of_cluster[cols],
+  col = list(genotype = c(Normal = geno_cols[["Normal"]], TP53 = geno_cols[["TP53"]], FLT3 = geno_cols[["FLT3"]], `KRAS/NRAS` = geno_cols[["KRAS/NRAS"]], mixed = "grey60")))
+auc_z <- cl_mean(act$auc[, act_md$cell]); tf_z <- cl_mean(act$tf[, act_md$cell])
+write.csv(auc_z, file.path(TAB_DIR, "hsc_cluster_hallmark_z.csv")); write.csv(tf_z, file.path(TAB_DIR, "hsc_cluster_dorothea_z.csv"))
+draw(Heatmap(auc_z, name = "z(mean AUC)", top_annotation = ann_geno(colnames(auc_z)), cluster_columns = TRUE,
+             column_title = "Hallmark pathways per cluster (AUCell)", row_names_gp = grid::gpar(fontsize = 7),
+             col = circlize::colorRamp2(c(-2, 0, 2), c("#2166AC", "white", "#B2182B"))))
+tf_top <- tf_z[order(-apply(tf_z, 1, var))[1:min(45, nrow(tf_z))], ]
+draw(Heatmap(tf_top, name = "z(TF activity)", top_annotation = ann_geno(colnames(tf_top)), cluster_columns = TRUE,
+             column_title = "DoRothEA TF activity per cluster (45 most variable, hierarchical clustering)",
+             row_names_gp = grid::gpar(fontsize = 7), col = circlize::colorRamp2(c(-2, 0, 2), c("#5E3C99", "white", "#E66101"))))
+```
+
+```{r dorothea-by-genotype, fig.height=11, fig.width=8}
+# The same TF activities collapsed by genotype instead of by cluster: mean
+# per donor first, then per genotype group, so a group is not dominated by
+# whichever donor contributed most cells. Donor-level values are also
+# tested between each AML group and the normals.
+geno_of_donor <- md %>% distinct(donor, category, genotype_group) %>% mutate(g = ifelse(category == "Normal", "Normal", as.character(genotype_group)))
+donor_tf <- t(vapply(split(act_md$cell, as.character(act_md$donor)), function(cs) rowMeans(act$tf[, cs, drop = FALSE]), numeric(nrow(act$tf))))
+donor_auc <- t(vapply(split(act_md$cell, as.character(act_md$donor)), function(cs) rowMeans(act$auc[, cs, drop = FALSE]), numeric(nrow(act$auc))))
+dg2 <- geno_of_donor$g[match(rownames(donor_tf), geno_of_donor$donor)]
+GLEV <- intersect(c("Normal", "TP53", "FLT3", "KRAS/NRAS", "Other"), unique(dg2))
+geno_mean <- function(DM) t(vapply(GLEV, function(g) colMeans(DM[dg2 == g, , drop = FALSE]), numeric(ncol(DM))))
+tf_g <- t(scale(geno_mean(donor_tf))); auc_g <- t(scale(geno_mean(donor_auc)))
+write.csv(tf_g, file.path(TAB_DIR, "dorothea_by_genotype_z.csv")); write.csv(auc_g, file.path(TAB_DIR, "hallmark_by_genotype_z.csv"))
+tf_g_top <- tf_g[order(-apply(tf_g, 1, var))[1:min(45, nrow(tf_g))], ]
+geno_ann <- function(cols) HeatmapAnnotation(genotype = cols, col = list(genotype = geno_cols[cols]), show_legend = FALSE)
+draw(Heatmap(tf_g_top, name = "z(TF activity)", cluster_columns = TRUE, column_title = "DoRothEA TF activity by genotype group",
+             row_names_gp = grid::gpar(fontsize = 7), col = circlize::colorRamp2(c(-1.5, 0, 1.5), c("#5E3C99", "white", "#E66101")),
+             top_annotation = geno_ann(colnames(tf_g_top))))
+
+# The same construction for the Hallmark AUCell scores: donor means first,
+# then the genotype mean of those, z-scored across genotypes.
+draw(Heatmap(auc_g, name = "z(mean AUC)", cluster_columns = TRUE, column_title = "Hallmark pathway activity (AUCell) by genotype group",
+             row_names_gp = grid::gpar(fontsize = 7), col = circlize::colorRamp2(c(-1.5, 0, 1.5), c("#2166AC", "white", "#B2182B")),
+             top_annotation = geno_ann(colnames(auc_g))))
+
+# Donor-level tests of each AML genotype group against the normals, for
+# both feature types. A group with fewer than two donors is skipped rather
+# than tested.
+group_vs_normal <- function(DM, kind) {
+  map_dfr(setdiff(GLEV, "Normal"), function(g) {
+    x_all <- DM[dg2 == g, , drop = FALSE]; n_all <- DM[dg2 == "Normal", , drop = FALSE]
+    if (nrow(x_all) < 2 || nrow(n_all) < 2) return(NULL)
+    map_dfr(colnames(DM), function(f) {
+      tibble(kind = kind, group = g, feature = f, mean_group = mean(x_all[, f]), mean_normal = mean(n_all[, f]),
+             diff = mean(x_all[, f]) - mean(n_all[, f]),
+             p = tryCatch(t.test(x_all[, f], n_all[, f])$p.value, error = function(e) NA_real_))
+    }) %>% mutate(FDR = p.adjust(p, "BH"))
+  })
+}
+act_by_geno <- bind_rows(group_vs_normal(donor_tf, "TF (DoRothEA)"), group_vs_normal(donor_auc, "Hallmark (AUCell)"))
+write.csv(act_by_geno, file.path(TAB_DIR, "activity_by_genotype_vs_normal.csv"), row.names = FALSE)
+if (nrow(act_by_geno) > 0) {
+  knitr::kable(act_by_geno %>% group_by(kind, group) %>% slice_min(p, n = 8) %>% ungroup() %>%
+                 mutate(feature = str_remove(feature, "^HALLMARK_"), across(where(is.numeric), ~ signif(.x, 3))),
+               caption = "Pathway and TF activity, each AML genotype group vs normal (donor-level t-test)")
+} else cat("No genotype group has at least two donors alongside two normals.\n")
+```
+
+```{r activity-by-genotype-plot, fig.height=9, fig.width=13}
+# Donor-level values for the features that separate a genotype group from
+# normal most strongly, each dot a donor.
+if (nrow(act_by_geno) > 0) {
+  sel_f <- act_by_geno %>% group_by(kind) %>% slice_min(p, n = 12) %>% ungroup() %>% distinct(kind, feature)
+  long_act <- bind_rows(
+    as.data.frame(donor_tf) %>% rownames_to_column("donor") %>% pivot_longer(-donor, names_to = "feature", values_to = "value") %>% mutate(kind = "TF (DoRothEA)"),
+    as.data.frame(donor_auc) %>% rownames_to_column("donor") %>% pivot_longer(-donor, names_to = "feature", values_to = "value") %>% mutate(kind = "Hallmark (AUCell)")) %>%
+    inner_join(sel_f, by = c("kind", "feature")) %>%
+    mutate(genotype = factor(dg2[match(donor, rownames(donor_tf))], levels = GLEV),
+           feature = str_remove(feature, "^HALLMARK_"))
+  print(ggplot(long_act, aes(x = genotype, y = value, colour = genotype)) +
+          geom_point(size = 2.2, alpha = 0.85) +
+          stat_summary(fun = mean, geom = "crossbar", width = 0.5, linewidth = 0.3, colour = "black") +
+          facet_wrap(~ feature, scales = "free_y", ncol = 6) + scale_colour_manual(values = geno_cols, guide = "none") +
+          labs(x = NULL, y = "donor mean activity", title = "Features separating a genotype group from normal (each dot a donor)") +
+          theme(axis.text.x = element_text(angle = 30, hjust = 1)))
+}
+```
+
+```{r tp53-clusters}
+# The clusters to zoom into for the TP53 section: those dominated by
+# TP53-mutant cells, and how the TP53 donors distribute over clusters.
+tp53_clusters <- cluster_summary %>% filter(dominant == "TP53-dominated") %>% pull(hsc_cluster) %>% as.character()
+cat("TP53-dominated clusters:", if (length(tp53_clusters)) paste(tp53_clusters, collapse = ", ") else "none", "\n")
+knitr::kable(hmd %>% filter(genotype_group == "TP53") %>% count(donor, hsc_cluster) %>% group_by(donor) %>% mutate(frac = round(n / sum(n), 2)) %>%
+               select(-n) %>% pivot_wider(names_from = hsc_cluster, values_from = frac, values_fill = 0), caption = "TP53-mutant donors: fraction of compartment cells per cluster")
+```
+
+# 5. TP53-mutant AML in the compartment
+
+**HBDN533 (LK8) is in the TP53-mutant group on a subclonal call** (TP53 Ser241,
+1% VAF; 3% in the Jul-25 sample). Every TP53 test in this section is repeated
+without it at the end ("Sensitivity: without HBDN533"), so its effect on each
+result is visible.
+
+```{r tp53-donors}
+# Every sample the sheet marks TP53 and where it stands: in the cohort,
+# usable in the compartment (>= min_cells_donor_pb cells), or not.
+sheet <- as.data.frame(read_excel(file.path(params$annot_dir, "AMGEN_project_samples_new.xlsx"), sheet = "Sheet1"))
+tp53_sheet <- sheet %>% filter(grepl("TP53|p53", `Mutation info`, ignore.case = TRUE)) %>% transmute(Sample_Sheet_ID = Sample, timepoint = `Sample timepoint`, mutation_info = `Mutation info`)
+tp53_tab <- tp53_sheet %>% left_join(onco %>% select(Sample_Sheet_ID, donor = Donor_ID, run = Run, Sample_category), by = "Sample_Sheet_ID") %>%
+  left_join(hmd %>% count(donor, name = "compartment_cells"), by = "donor") %>%
+  left_join(md %>% count(donor, name = "all_cells"), by = "donor") %>%
+  mutate(status = case_when(is.na(donor) ~ "not sequenced, or excluded", donor %in% params$exclude_donors ~ "excluded",
+                            is.na(compartment_cells) | compartment_cells < params$min_cells_donor_pb ~ "too few compartment cells", TRUE ~ "usable"))
+write.csv(tp53_tab, file.path(TAB_DIR, "tp53_samples.csv"), row.names = FALSE)
+knitr::kable(tp53_tab, caption = "TP53-mutant samples in the sample sheet and their status in this report")
+tp53_donors <- tp53_tab %>% filter(status == "usable") %>% pull(donor)
+```
+
+```{r tp53-groups}
+# Three donor groups in the compartment: TP53-mutant AML, TP53-wild-type
+# AML, normal - each restricted to donors with enough compartment cells.
+grp <- hmd %>% mutate(group = case_when(donor %in% tp53_donors ~ "TP53 mut", category == "Normal" ~ "Normal", TRUE ~ "TP53 wt AML")) %>%
+  group_by(donor) %>% filter(n() >= params$min_cells_donor_pb) %>% ungroup() %>%
+  mutate(group = factor(group, levels = c("Normal", "TP53 wt AML", "TP53 mut")))
+grp_cols <- c(Normal = "#2171B5", `TP53 wt AML` = "#E08214", `TP53 mut` = "#B2182B")
+knitr::kable(grp %>% count(group, donor) %>% arrange(group), caption = "Donors and compartment cells per group")
+```
+
+```{r tp53-umap, fig.height=5, fig.width=14}
+# The TP53 comparison groups on the compartment UMAP, and the same cells by
+# batch: TP53-mutant donors sit in LK1, LK2, LK4, LK7 and LK8, so any TP53
+# signal is spread over five runs rather than being one run's signature.
+gu <- hu %>% inner_join(grp %>% select(cell, group), by = "cell")
+pg1 <- ggplot(gu, aes(UMAP1, UMAP2, colour = group)) + geom_point(size = 0.3, alpha = 0.6) + scale_colour_manual(values = grp_cols) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) + theme_void(base_size = 12) + labs(title = "TP53 comparison groups")
+pg2 <- ggplot(gu, aes(UMAP1, UMAP2, colour = run)) + geom_point(size = 0.3, alpha = 0.6) + scale_colour_manual(values = run_cols) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) + theme_void(base_size = 12) + labs(title = "Batch (run)")
+pg1 + pg2
+knitr::kable(grp %>% count(group, run) %>% pivot_wider(names_from = run, values_from = n, values_fill = 0), caption = "Cells per group and run")
+```
+
+```{r tp53-pseudobulk, fig.height=7, fig.width=16}
+# Pseudobulk edgeR per donor (counts summed), TP53-mut vs TP53-wt AML and
+# TP53-mut vs normal; unannotated genes removed. Donors are the replicates.
+counts_all <- LayerData(hsc, assay = "RNA", layer = "counts")[, grp$cell]
+counts_all <- counts_all[!grepl(UNANNOTATED, rownames(counts_all)), ]
+pb2 <- as.matrix(t(rowsum(t(as.matrix(counts_all)), as.character(grp$donor))))
+pb2_meta <- grp %>% distinct(donor, group) %>% mutate(donor = as.character(donor)) %>% arrange(match(donor, colnames(pb2)))
+run_pb <- function(g1, g0) {
+  keep_d <- pb2_meta$group %in% c(g1, g0); m <- pb2_meta[keep_d, ] %>% mutate(group = factor(as.character(group), levels = c(g0, g1)))
+  y <- DGEList(pb2[, m$donor], samples = m); y <- y[filterByExpr(y, group = m$group), , keep.lib.sizes = FALSE]; y <- calcNormFactors(y)
+  design <- model.matrix(~ group, m); y <- estimateDisp(y, design); fit <- glmQLFit(y, design)
+  topTags(glmQLFTest(fit, coef = 2), n = Inf)$table %>% rownames_to_column("gene") %>% mutate(contrast = paste(g1, "vs", g0))
+}
+de_tp53 <- bind_rows(run_pb("TP53 mut", "TP53 wt AML"), run_pb("TP53 mut", "Normal"))
+write.csv(de_tp53, file.path(TAB_DIR, "pseudobulk_tp53mut_contrasts.csv"), row.names = FALSE)
+vol(de_tp53 %>% filter(contrast == "TP53 mut vs TP53 wt AML"), "TP53-mut vs TP53-wt AML") + vol(de_tp53 %>% filter(contrast == "TP53 mut vs Normal"), "TP53-mut vs normal")
+knitr::kable(de_tp53 %>% group_by(contrast) %>% summarise(n_up = sum(FDR < params$fdr_cutoff & logFC > 0), n_down = sum(FDR < params$fdr_cutoff & logFC < 0), .groups = "drop"), caption = "Genes at FDR < 0.05")
+knitr::kable(de_tp53 %>% filter(FDR < params$fdr_cutoff, logFC > 0) %>% group_by(contrast) %>% slice_max(logFC, n = 20) %>% summarise(top_up = paste(gene, collapse = ", ")), caption = "Top 20 genes up in TP53-mut per contrast")
+```
+
+```{r tp53-pathways, fig.height=8, fig.width=12}
+# Hallmark AUCell and DoRothEA TF activity by group, donor-level: mean
+# per donor, then TP53-mut vs the other groups by t-test across donors.
+donor_mean <- function(M) { cs <- act_md %>% filter(cell %in% grp$cell); t(vapply(split(cs$cell, as.character(cs$donor)), function(k) rowMeans(M[, k, drop = FALSE]), numeric(nrow(M)))) }
+dm_auc <- donor_mean(act$auc); dm_tf <- donor_mean(act$tf)
+dgrp <- grp %>% distinct(donor, group) %>% mutate(donor = as.character(donor))
+# A group with fewer than two donors cannot be tested; those comparisons
+# return NA rather than stopping the report.
+safe_t <- function(a, b) { a <- a[is.finite(a)]; b <- b[is.finite(b)]
+  if (length(a) < 2 || length(b) < 2) return(NA_real_)
+  tryCatch(t.test(a, b)$p.value, error = function(e) NA_real_) }
+donor_test <- function(DM, label) {
+  g <- dgrp$group[match(rownames(DM), dgrp$donor)]
+  map_dfr(colnames(DM), function(f) {
+    x <- DM[, f]; mt <- x[g == "TP53 mut"]
+    tibble(feature = f, n_TP53mut = sum(g == "TP53 mut"), n_wtAML = sum(g == "TP53 wt AML"), n_normal = sum(g == "Normal"),
+           mean_TP53mut = mean(mt, na.rm = TRUE), mean_wtAML = mean(x[g == "TP53 wt AML"], na.rm = TRUE), mean_normal = mean(x[g == "Normal"], na.rm = TRUE),
+           p_vs_wtAML = safe_t(mt, x[g == "TP53 wt AML"]), p_vs_normal = safe_t(mt, x[g == "Normal"]))
+  }) %>% mutate(kind = label, fdr_vs_wtAML = p.adjust(p_vs_wtAML, "BH"), fdr_vs_normal = p.adjust(p_vs_normal, "BH")) %>% arrange(p_vs_wtAML)
+}
+act_res <- bind_rows(donor_test(dm_auc, "Hallmark (AUCell)"), donor_test(dm_tf, "TF (DoRothEA)"))
+write.csv(act_res, file.path(TAB_DIR, "tp53_activity_donor_level.csv"), row.names = FALSE)
+top_act <- act_res %>% group_by(kind) %>% slice_min(p_vs_wtAML, n = 15) %>% ungroup()
+plot_df <- bind_rows(as.data.frame(dm_auc) %>% rownames_to_column("donor") %>% pivot_longer(-donor, names_to = "feature", values_to = "value") %>% mutate(kind = "Hallmark (AUCell)"),
+                     as.data.frame(dm_tf) %>% rownames_to_column("donor") %>% pivot_longer(-donor, names_to = "feature", values_to = "value") %>% mutate(kind = "TF (DoRothEA)")) %>%
+  inner_join(top_act %>% select(kind, feature), by = c("kind", "feature")) %>% left_join(dgrp, by = "donor") %>%
+  mutate(feature = str_remove(feature, "^HALLMARK_"))
+ggplot(plot_df, aes(x = value, y = feature, colour = group)) + geom_jitter(height = 0.15, size = 2) + scale_colour_manual(values = grp_cols) +
+  facet_wrap(~ kind, scales = "free", ncol = 2) + labs(x = "donor mean activity", y = NULL, title = "Top 15 features by TP53-mut vs TP53-wt AML (donor-level t-test)")
+knitr::kable(top_act %>% select(kind, feature, mean_TP53mut, mean_wtAML, mean_normal, p_vs_wtAML, fdr_vs_wtAML, p_vs_normal), digits = 4, caption = "Donor-level activity tests")
+```
+
+```{r tp53-activity-violins, fig.height=13, fig.width=14}
+# The dot plot above is donor means; this is the underlying cell-level
+# distribution, as parallel violins per group, for the same top features.
+# Cells are not independent (a donor contributes many), so the violins are
+# for reading shape and separation - the statistics stay donor-level.
+act_cells <- act_md %>% filter(cell %in% grp$cell) %>% left_join(grp %>% select(cell, group), by = "cell")
+top_long <- function(M, kind) {
+  f <- intersect(unique(top_act$feature[top_act$kind == kind]), rownames(M))
+  if (length(f) == 0) return(NULL)
+  as.data.frame(t(M[f, act_cells$cell, drop = FALSE])) %>% rownames_to_column("cell") %>%
+    pivot_longer(-cell, names_to = "feature", values_to = "value") %>% mutate(kind = kind)
+}
+cell_long <- bind_rows(top_long(act$auc, "Hallmark (AUCell)"), top_long(act$tf, "TF (DoRothEA)"))
+stopifnot(!is.null(cell_long), nrow(cell_long) > 0)
+cell_long <- cell_long %>%
+  left_join(act_cells %>% select(cell, donor, group), by = "cell") %>%
+  mutate(feature = str_remove(feature, "^HALLMARK_"), group = factor(group, levels = names(grp_cols)))
+ggplot(cell_long, aes(x = group, y = value, fill = group)) +
+  geom_violin(scale = "width", linewidth = 0.2) + geom_boxplot(width = 0.12, outlier.shape = NA, linewidth = 0.3) +
+  facet_wrap(~ feature, scales = "free_y", ncol = 5) + scale_fill_manual(values = grp_cols, guide = "none") +
+  labs(x = NULL, y = "activity", title = "Cell-level distributions for the top features (parallel violins)") +
+  theme(axis.text.x = element_text(angle = 25, hjust = 1, size = 8))
+```
+
+```{r tp53-vs-normal-ranking}
+# Which features differ most from normal? Ranked on donor means, so a
+# donor with many cells cannot drive it: for each feature and each AML
+# group the difference from the normal donors' mean, standardised by the
+# pooled donor-level SD (Hedges-style effect size), with the donor-level
+# t-test p alongside. With few TP53-mutant and normal donors the p-values
+# are weak by construction - the effect size is what the ranking uses.
+eff <- function(x, y) { n1 <- length(x); n2 <- length(y); sp <- sqrt(((n1 - 1) * var(x) + (n2 - 1) * var(y)) / max(n1 + n2 - 2, 1)); (mean(x) - mean(y)) / ifelse(is.finite(sp) && sp > 0, sp, NA_real_) }
+dev_from_normal <- bind_rows(
+  map_dfr(colnames(dm_auc), function(f) { g <- dgrp$group[match(rownames(dm_auc), dgrp$donor)]; x <- dm_auc[, f]
+    tibble(kind = "Hallmark (AUCell)", feature = f,
+           d_TP53mut = eff(x[g == "TP53 mut"], x[g == "Normal"]), d_wtAML = eff(x[g == "TP53 wt AML"], x[g == "Normal"]),
+           diff_TP53mut = mean(x[g == "TP53 mut"]) - mean(x[g == "Normal"]),
+           p_TP53mut_vs_normal = tryCatch(t.test(x[g == "TP53 mut"], x[g == "Normal"])$p.value, error = function(e) NA_real_)) }),
+  map_dfr(colnames(dm_tf), function(f) { g <- dgrp$group[match(rownames(dm_tf), dgrp$donor)]; x <- dm_tf[, f]
+    tibble(kind = "TF (DoRothEA)", feature = f,
+           d_TP53mut = eff(x[g == "TP53 mut"], x[g == "Normal"]), d_wtAML = eff(x[g == "TP53 wt AML"], x[g == "Normal"]),
+           diff_TP53mut = mean(x[g == "TP53 mut"]) - mean(x[g == "Normal"]),
+           p_TP53mut_vs_normal = tryCatch(t.test(x[g == "TP53 mut"], x[g == "Normal"])$p.value, error = function(e) NA_real_)) })) %>%
+  mutate(specific_to_TP53 = abs(d_TP53mut) - abs(d_wtAML)) %>% arrange(desc(abs(d_TP53mut)))
+write.csv(dev_from_normal, file.path(TAB_DIR, "tp53_deviation_from_normal.csv"), row.names = FALSE)
+knitr::kable(dev_from_normal %>% group_by(kind) %>% slice_max(abs(d_TP53mut), n = 12) %>%
+               transmute(kind, feature = str_remove(feature, "^HALLMARK_"), d_TP53mut, d_wtAML, specific_to_TP53, p_TP53mut_vs_normal) %>%
+               mutate(across(where(is.numeric), ~ signif(.x, 3))),
+             caption = "Features furthest from normal in TP53-mutant donors (effect size on donor means). specific_to_TP53 > 0 means the deviation is larger in TP53-mutant than in TP53-wild-type AML.")
+```
+
+```{r tp53-top-deviating-detail, fig.height=11, fig.width=14}
+# The eight features that deviate most from normal AND deviate more in
+# TP53-mutant than in TP53-wild-type AML, drawn in detail: cell-level
+# violins per group with every donor's mean overlaid as a point, so both
+# the distribution and the donor-to-donor consistency are visible.
+sel <- dev_from_normal %>% filter(specific_to_TP53 > 0) %>% group_by(kind) %>% slice_max(abs(d_TP53mut), n = 4) %>% ungroup()
+# A matrix with no rows cannot be pivoted, so each block is built only when
+# that feature type actually contributed something to the selection.
+long_of <- function(M, kind) {
+  f <- intersect(sel$feature, rownames(M))
+  if (length(f) == 0) return(NULL)
+  as.data.frame(t(M[f, act_cells$cell, drop = FALSE])) %>% rownames_to_column("cell") %>%
+    pivot_longer(-cell, names_to = "feature", values_to = "value") %>% mutate(kind = kind)
+}
+sel_long <- bind_rows(long_of(act$auc, "Hallmark (AUCell)"), long_of(act$tf, "TF (DoRothEA)"))
+# With two normal donors the effect size can be undefined for every
+# feature, in which case there is nothing to draw and the report says so
+# rather than failing.
+if (is.null(sel_long) || nrow(sel_long) == 0) {
+  cat("No feature deviates from normal more in TP53-mutant than in TP53-wild-type AML with a usable effect size, so this panel is empty.\n")
+} else {
+  sel_long <- sel_long %>%
+    left_join(act_cells %>% select(cell, donor, group), by = "cell") %>%
+    mutate(label = str_remove(feature, "^HALLMARK_"), group = factor(group, levels = names(grp_cols)))
+  donor_pts <- sel_long %>% group_by(label, kind, donor, group) %>% summarise(m = mean(value), .groups = "drop")
+  print(ggplot(sel_long, aes(x = group, y = value, fill = group)) +
+    geom_violin(scale = "width", linewidth = 0.25) +
+    geom_boxplot(width = 0.1, outlier.shape = NA, linewidth = 0.3) +
+    geom_point(data = donor_pts, aes(y = m), shape = 21, size = 3, stroke = 0.8, fill = "white", colour = "black") +
+    facet_wrap(~ label, scales = "free_y", ncol = 4) + scale_fill_manual(values = grp_cols, guide = "none") +
+    labs(x = NULL, y = "activity", title = "Features deviating most from normal and more in TP53-mutant than TP53-wild-type AML",
+         subtitle = "violins = cells, white points = donor means") +
+    theme(axis.text.x = element_text(angle = 25, hjust = 1)))
+}
+```
+
+```{r tp53-cite, fig.height=7, fig.width=12}
+# CITE markers higher in TP53-mutant compartment cells: anchored DSB mean
+# per donor, TP53-mut vs TP53-wt AML and vs normal by t-test across donors.
+# Isotypes excluded.
+# biotin is NA for the failed-stain runs, so its donor means are not
+# comparable here; every marker with fewer than two usable donors per
+# group is reported without a p-value rather than stopping the report.
+safe_t2 <- function(a, b) { a <- a[is.finite(a)]; b <- b[is.finite(b)]
+  if (length(a) < 2 || length(b) < 2) return(NA_real_)
+  tryCatch(t.test(a, b)$p.value, error = function(e) NA_real_) }
+cite_d <- map_dfr(setdiff(rownames(dsb_anch), isotypes), function(p) {
+  d <- grp %>% mutate(v = dsb_anch[p, cell]) %>% group_by(donor, group) %>% summarise(m = mean(v, na.rm = TRUE), .groups = "drop")
+  mt <- d$m[d$group == "TP53 mut"]; wt <- d$m[d$group == "TP53 wt AML"]; nm <- d$m[d$group == "Normal"]
+  mt <- mt[is.finite(mt)]; wt <- wt[is.finite(wt)]; nm <- nm[is.finite(nm)]
+  tibble(protein = p, n_TP53mut = length(mt), n_wtAML = length(wt), n_normal = length(nm),
+         mean_TP53mut = mean(mt), mean_wtAML = mean(wt), mean_normal = mean(nm),
+         diff_vs_wtAML = mean(mt) - mean(wt), diff_vs_normal = mean(mt) - mean(nm),
+         p_vs_wtAML = safe_t2(mt, wt), p_vs_normal = safe_t2(mt, nm))
+}) %>% mutate(fdr_vs_wtAML = p.adjust(p_vs_wtAML, "BH"), fdr_vs_normal = p.adjust(p_vs_normal, "BH")) %>% arrange(p_vs_wtAML)
+write.csv(cite_d, file.path(TAB_DIR, "cite_tp53mut_markers_anchored.csv"), row.names = FALSE)
+top_cite <- cite_d %>% filter(diff_vs_wtAML > 0, !is.na(p_vs_wtAML)) %>% slice_min(p_vs_wtAML, n = 20) %>% arrange(desc(diff_vs_wtAML))
+
+# Donor means as a heatmap rather than a dot plot: the dots overlapped
+# because the markers sit at very different baselines. Each row is centred
+# on its own mean across donors, so the colour shows whether a donor is
+# high or low FOR THAT MARKER; donors are columns, grouped.
+cite_mat <- vapply(split(grp$cell, as.character(grp$donor)), function(cs) rowMeans(dsb_anch[top_cite$protein, cs, drop = FALSE]), numeric(nrow(top_cite)))
+rownames(cite_mat) <- top_cite$protein
+d_ord <- dgrp %>% mutate(group = factor(group, levels = names(grp_cols))) %>% arrange(group, donor)
+cite_mat <- cite_mat[, d_ord$donor, drop = FALSE]
+cite_z <- t(scale(t(cite_mat)))
+ha_d <- HeatmapAnnotation(group = as.character(d_ord$group), col = list(group = grp_cols), annotation_name_side = "left")
+draw(Heatmap(cite_z, name = "z (per marker)", top_annotation = ha_d, cluster_columns = FALSE, column_split = d_ord$group,
+             cluster_rows = FALSE, col = circlize::colorRamp2(c(-2, 0, 2), c("steelblue4", "white", "firebrick3")),
+             row_names_gp = grid::gpar(fontsize = 9), column_names_gp = grid::gpar(fontsize = 8),
+             column_title = "CITE markers higher in TP53-mutant: donor means, centred per marker",
+             right_annotation = rowAnnotation(`diff vs wt` = anno_barplot(top_cite$diff_vs_wtAML, width = unit(2, "cm")))))
+```
+
+```{r tp53-cite-groupmeans, fig.height=6, fig.width=9}
+# The same 20 markers as group means with the donor spread shown as a
+# range, which is what the dot plot was trying to say.
+gm <- map_dfr(top_cite$protein, function(pr) {
+  grp %>% mutate(v = dsb_anch[pr, cell]) %>% group_by(donor, group) %>% summarise(m = mean(v), .groups = "drop") %>%
+    group_by(group) %>% summarise(mean = mean(m), lo = min(m), hi = max(m), .groups = "drop") %>% mutate(protein = pr)
+}) %>% mutate(protein = factor(protein, levels = rev(top_cite$protein)), group = factor(group, levels = names(grp_cols)))
+ggplot(gm, aes(x = mean, y = protein, colour = group)) +
+  geom_linerange(aes(xmin = lo, xmax = hi), position = position_dodge(width = 0.7), linewidth = 0.5, alpha = 0.6) +
+  geom_point(position = position_dodge(width = 0.7), size = 2.2) +
+  scale_colour_manual(values = grp_cols) +
+  labs(x = "mean anchored DSB (line = donor range)", y = NULL, title = "CITE markers higher in TP53-mutant: group means")
+```
+
+```{r tp53-cite-table}
+knitr::kable(top_cite %>% select(protein, mean_TP53mut, mean_wtAML, mean_normal, diff_vs_wtAML, p_vs_wtAML, fdr_vs_wtAML, p_vs_normal) %>% arrange(p_vs_wtAML), digits = 3, caption = "CITE markers higher in TP53-mutant compartment cells")
+```
+
+## Sensitivity: without HBDN533
+
+```{r tp53-sensitivity-hbdn533}
+# HBDN533's TP53 call is subclonal (1-3% VAF). The three TP53 analyses above
+# (pseudobulk DE, donor-level pathway/TF activity, CITE markers) are re-run
+# with HBDN533 removed from the TP53-mutant group, and compared with the
+# full result.
+SUBCLONAL_TP53 <- "HBDN533"
+if (!any(SUBCLONAL_TP53 %in% tp53_donors)) {
+  cat("HBDN533 is not in the usable TP53-mutant set here, so the results above already exclude it.\n")
+} else {
+  # pseudobulk DE: same run_pb(), on the donor table without HBDN533
+  pb2_meta_full <- pb2_meta
+  pb2_meta <- pb2_meta_full %>% filter(!donor %in% SUBCLONAL_TP53)
+  de_sens <- bind_rows(run_pb("TP53 mut", "TP53 wt AML"), run_pb("TP53 mut", "Normal"))
+  pb2_meta <- pb2_meta_full
+  write.csv(de_sens, file.path(TAB_DIR, "pseudobulk_tp53mut_contrasts_without_HBDN533.csv"), row.names = FALSE)
+
+  de_cmp <- de_tp53 %>% select(contrast, gene, logFC_all = logFC, FDR_all = FDR) %>%
+    full_join(de_sens %>% select(contrast, gene, logFC_wo = logFC, FDR_wo = FDR), by = c("contrast", "gene")) %>%
+    group_by(contrast) %>%
+    summarise(sig_all = sum(FDR_all < params$fdr_cutoff, na.rm = TRUE),
+              sig_without = sum(FDR_wo < params$fdr_cutoff, na.rm = TRUE),
+              sig_in_both = sum(FDR_all < params$fdr_cutoff & FDR_wo < params$fdr_cutoff, na.rm = TRUE),
+              logFC_correlation = cor(logFC_all, logFC_wo, use = "complete.obs"), .groups = "drop") %>%
+    mutate(analysis = "Pseudobulk DE (genes at FDR < 0.05)", .before = 1)
+
+  # donor-level activity: the same tests on donor means without HBDN533
+  keep_d <- function(DM) DM[!rownames(DM) %in% SUBCLONAL_TP53, , drop = FALSE]
+  act_sens <- bind_rows(donor_test(keep_d(dm_auc), "Hallmark (AUCell)"), donor_test(keep_d(dm_tf), "TF (DoRothEA)"))
+  act_cmp <- act_res %>% select(kind, feature, p_all = p_vs_wtAML) %>%
+    inner_join(act_sens %>% select(kind, feature, p_wo = p_vs_wtAML), by = c("kind", "feature")) %>%
+    group_by(kind) %>%
+    summarise(sig_all = sum(p_all < 0.05, na.rm = TRUE), sig_without = sum(p_wo < 0.05, na.rm = TRUE),
+              sig_in_both = sum(p_all < 0.05 & p_wo < 0.05, na.rm = TRUE),
+              top15_overlap = length(intersect(head(feature[order(p_all)], 15), head(feature[order(p_wo)], 15))),
+              .groups = "drop") %>%
+    transmute(analysis = paste("Activity vs TP53-wt AML,", kind, "(p < 0.05)"), contrast = "TP53 mut vs TP53 wt AML",
+              sig_all, sig_without, sig_in_both, top15_overlap)
+
+  # CITE markers: same donor-mean tests without HBDN533
+  grp_wo <- grp %>% filter(!donor %in% SUBCLONAL_TP53)
+  cite_wo <- map_dfr(setdiff(rownames(dsb_anch), isotypes), function(p) {
+    d <- grp_wo %>% mutate(v = dsb_anch[p, cell]) %>% group_by(donor, group) %>% summarise(m = mean(v, na.rm = TRUE), .groups = "drop")
+    mt <- d$m[d$group == "TP53 mut"]; wt <- d$m[d$group == "TP53 wt AML"]
+    mt <- mt[is.finite(mt)]; wt <- wt[is.finite(wt)]
+    tibble(protein = p, diff_vs_wtAML = mean(mt) - mean(wt), p_vs_wtAML = safe_t2(mt, wt))
+  })
+  top_wo <- cite_wo %>% filter(diff_vs_wtAML > 0, !is.na(p_vs_wtAML)) %>% slice_min(p_vs_wtAML, n = 20)
+  cite_cmp <- tibble(analysis = "CITE markers up in TP53 mut (top 20)", contrast = "TP53 mut vs TP53 wt AML",
+                     top20_overlap = length(intersect(top_cite$protein, top_wo$protein)),
+                     sig_all = sum(cite_d$p_vs_wtAML < 0.05 & cite_d$diff_vs_wtAML > 0, na.rm = TRUE),
+                     sig_without = sum(cite_wo$p_vs_wtAML < 0.05 & cite_wo$diff_vs_wtAML > 0, na.rm = TRUE))
+
+  sens_tab <- bind_rows(de_cmp, act_cmp, cite_cmp)
+  write.csv(sens_tab, file.path(TAB_DIR, "tp53_sensitivity_without_HBDN533.csv"), row.names = FALSE)
+  knitr::kable(sens_tab, digits = 2)
+}
+```
+
+**Table S1.** TP53 results with and without HBDN533, the TP53-mutant donor
+with a subclonal call (TP53 Ser241, 1-3% VAF): number of significant genes /
+features / markers with all TP53-mutant donors (`sig_all`) and without
+HBDN533 (`sig_without`), how many are significant in both, the correlation of
+DE log fold changes, and the overlap of the top-ranked lists. Donor-level
+tests in the HSC/MPP-LMPP compartment; 8 runs (LK1-LK8). Tables:
+`tables/tp53_sensitivity_without_HBDN533.csv` and
+`tables/pseudobulk_tp53mut_contrasts_without_HBDN533.csv`.
+
+# Session info
+
+```{r session}
+sessionInfo()
+```

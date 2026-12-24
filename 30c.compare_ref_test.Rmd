@@ -1,0 +1,143 @@
+---
+title: "LK4 HBDN557 — CNV calls vs expression reference"
+author: "Nenad Bartonicek"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+---
+
+**Run:** 260820_VH01624_484_222KYVGNX (LK4) · **Donor:** HBDN557 · **Scripts:** 30a, 30b, 30c
+
+## Aim
+
+HBDN557 was annotated as a normal donor but the pipeline called 11 CNV segments
+(numbat, 4 clones, 98% tumor) and 69% aneuploid cells (copykat). The donor is 95%
+HSC/MPP with only ~68 lymphoid cells, so numbat fell back to the external
+`ref_hca` reference and copykat used a 68-cell diploid baseline. This report
+tests whether the CNV calls survive when HBDN557 is re-run against in-run
+references: lymphoid cells pooled from all four LK4 donors, and every cell type
+from HBDN619 (the confirmed normal).
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, fig.width = 10)
+suppressPackageStartupMessages({
+  library(dplyr); library(readr); library(data.table); library(ggplot2); library(tidyr); library(knitr)
+})
+
+NF   <- "/scratch/users/nbartonicek/projects/amgen/results_nf/260820_VH01624_484_222KYVGNX"
+TEST <- "/scratch/users/nbartonicek/projects/amgen/results/lk4_ref_test"
+```
+
+## Numbat: segments per reference
+
+```{r numbat-segments}
+# Read the consensus segment table for one arm; an arm with no file called
+# nothing (numbat only writes segs_consensus when at least one CNV survives).
+read_segs <- function(path, arm) {
+  f <- file.path(path, "segs_consensus_1.tsv")
+  if (!file.exists(f)) return(tibble(arm = arm, CHROM = NA, seg_start = NA, seg_end = NA, cnv_state = "none called"))
+  fread(f) %>% filter(cnv_state != "neu") %>%
+    transmute(arm = arm, CHROM, seg_start, seg_end, cnv_state, LLR)
+}
+
+segs <- bind_rows(
+  read_segs(file.path(NF,   "09c_numbat_run/LK4_HBDN557/numbat_final"), "pipeline (ref_hca)"),
+  read_segs(file.path(TEST, "numbat_pooled_lymphoid/numbat_final"),     "pooled lymphoid"),
+  read_segs(file.path(TEST, "numbat_hbdn619_all/numbat_final"),         "HBDN619 all types")
+)
+
+segs %>% group_by(arm) %>%
+  summarise(n_segments = sum(!is.na(CHROM)), .groups = "drop") %>%
+  kable(caption = "Non-neutral CNV segments called per reference")
+```
+
+```{r numbat-segment-map, fig.height=4}
+# Genome map of called segments - where the pipeline's 11 segments sit, and
+# whether any of them reappear with an in-run reference.
+segs_plot <- segs %>% filter(!is.na(CHROM)) %>%
+  mutate(CHROM = factor(CHROM, levels = c(1:22, "X")),
+         arm = factor(arm, levels = c("pipeline (ref_hca)", "pooled lymphoid", "HBDN619 all types")))
+
+ggplot(segs_plot, aes(x = seg_start / 1e6, xend = seg_end / 1e6, y = arm, yend = arm, colour = cnv_state)) +
+  geom_segment(linewidth = 4) +
+  facet_grid(. ~ CHROM, scales = "free_x", space = "free_x") +
+  scale_y_discrete(drop = FALSE) +
+  labs(x = "Position (Mb)", y = NULL, colour = "CNV state",
+       title = "Numbat segments by reference (arms with none called show an empty row)") +
+  theme_bw() + theme(axis.text.x = element_blank(), axis.ticks.x = element_blank(), panel.spacing = unit(0.1, "lines"))
+```
+
+## Numbat: per-cell tumor posterior
+
+```{r numbat-cells}
+# Per-cell p_cnv where clone_post exists; the pooled-lymphoid arm produced no
+# clone_post because nothing was called, so it is absent by construction.
+read_cp <- function(path, arm) {
+  f <- file.path(path, "clone_post_1.tsv")
+  if (!file.exists(f)) return(NULL)
+  fread(f) %>% transmute(arm = arm, cell, p_cnv, clone_opt)
+}
+cp <- bind_rows(
+  read_cp(file.path(NF,   "09c_numbat_run/LK4_HBDN557/numbat_final"), "pipeline (ref_hca)"),
+  read_cp(file.path(TEST, "numbat_hbdn619_all/numbat_final"),         "HBDN619 all types")
+)
+
+cp %>% group_by(arm) %>%
+  summarise(n_cells = n(), n_clones = n_distinct(clone_opt),
+            pct_tumor = round(100 * mean(p_cnv > 0.5), 1),
+            pct_confident = round(100 * mean(p_cnv > 0.95 | p_cnv < 0.05), 1), .groups = "drop") %>%
+  kable(caption = "Per-cell CNV posterior summary (pooled lymphoid arm: no cells called)")
+```
+
+```{r numbat-pcnv-hist, fig.height=3.5}
+# A confident tumor sample piles up at p_cnv ~ 1; a normal spreads across the middle.
+ggplot(cp, aes(x = p_cnv, fill = arm)) +
+  geom_histogram(bins = 40, position = "identity", alpha = 0.6) +
+  facet_wrap(~ arm) + theme_bw() + theme(legend.position = "none") +
+  labs(x = "p_cnv (posterior that cell carries CNV)", y = "cells", title = "Per-cell CNV posterior by reference")
+```
+
+## Copykat: pooled lymphoid baseline
+
+```{r copykat}
+# Original pipeline call (own 68-cell baseline) vs pooled baseline.
+ck_orig <- read_csv(file.path(NF, "09_copykat/HBDN557/tables/copykat_prediction_with_metadata.csv"), show_col_types = FALSE)
+ck_pool <- read_csv(file.path(TEST, "copykat_pooled_lymphoid/HBDN557_copykat_prediction_pooledref.csv"), show_col_types = FALSE)
+
+pred_col <- intersect(c("copykat.pred", "copykat_pred", "copykat_call"), colnames(ck_orig))[1]
+
+bind_rows(
+  ck_orig %>% count(call = .data[[pred_col]]) %>% mutate(arm = "pipeline (own baseline, 68 cells)"),
+  ck_pool %>% count(call = copykat.pred)       %>% mutate(arm = "pooled lymphoid baseline")
+) %>% group_by(arm) %>% mutate(pct = round(100 * n / sum(n), 1)) %>%
+  select(arm, call, n, pct) %>% kable(caption = "Copykat aneuploid/diploid calls")
+```
+
+```{r copykat-profile, fig.height=4}
+# Genome-wide mean CNA profile of HBDN557 cells with the pooled baseline. A
+# real CNV shows as a contiguous block; expression-programme artefact shows as
+# gene-dense, chromosome-wide waviness.
+cna <- fread(file.path(TEST, "copykat_pooled_lymphoid/LK4_HBDN557_pooledref_copykat_copykat_CNA_final_results_bin_by_cell.txt"))
+hb_cells <- intersect(colnames(cna), ck_pool$cell.names)
+prof <- cna %>% select(chrom, abspos, all_of(hb_cells)) %>%
+  mutate(mean_cna = rowMeans(across(all_of(hb_cells)))) %>%
+  select(chrom, abspos, mean_cna) %>% mutate(chrom = factor(chrom, levels = sort(unique(chrom))))
+
+ggplot(prof, aes(x = abspos, y = mean_cna, colour = chrom)) +
+  geom_point(size = 0.4, show.legend = FALSE) + geom_hline(yintercept = 0, linetype = 2) +
+  theme_bw() + labs(x = "Genome position", y = "mean CNA (HBDN557 cells)",
+                    title = "Copykat mean CNA profile, pooled lymphoid baseline")
+```
+
+## Conclusions
+
+- With an in-run reference, HBDN557's numbat CNV calls disappear: 0 segments (pooled lymphoid) and 1 weak segment (HBDN619 all types), against 11 with the external `ref_hca`. That is the same profile numbat gives the confirmed normal HBDN619 and the copy-number-normal AWEI80.
+- The pipeline's 11 segments were a reference artefact, not biology. `ref_hca` was selected because HBDN557 had fewer than 50 lymphoid cells; the mismatch between an external reference and an HSC-dominated sample, combined with `min_LLR = 1`, produced spurious segments.
+- HBDN557's composition (95% HSC/MPP) is consistent with a CD34-enriched normal, which also explains why it fell below the lymphoid-cell threshold in the first place.
+- Copykat's aneuploid fraction rises to 92% with the pooled baseline and is not informative here: an HSC-dominated sample compared against a lymphoid baseline reports expression-programme differences as copy number regardless of reference size.
+- Demultiplexing is not implicated; hashtags map to genotype clusters at 92–98% purity.
+- Pipeline follow-up to decide: the `ref_hca` fallback will fire for any CD34-enriched donor. An in-run normal donor, or a higher `min_LLR`, would avoid this.

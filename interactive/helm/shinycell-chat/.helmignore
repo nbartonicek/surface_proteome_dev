@@ -1,0 +1,10 @@
+# macOS / SMB share cruft. The bioinf_scratch mount writes AppleDouble "._*"
+# sidecar files next to every real file; without this they end up inside any
+# packaged chart.
+.DS_Store
+._*
+.AppleDouble
+.git/
+.gitignore
+*.tmp
+*.bak

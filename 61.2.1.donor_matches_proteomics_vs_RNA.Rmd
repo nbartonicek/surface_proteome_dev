@@ -1,0 +1,317 @@
+---
+title: "Donor matches: WEHI proteomics vs the RNA cohort"
+subtitle: "The list read by the candidate explorer v2, with the evidence and open questions"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  # WEHI's comparison list, the two sample sheets, the cohort table folder and
+  # the donors of each RNA contrast. The match list is written to out_csv.
+  wehi_list: "../proteome/WEHI/comparisons_proteomics_batch1.xlsx"
+  sheet_prot: "../annotation/patient_sample_proteomics.xlsx"
+  sheet_amgen: "../annotation/AMGEN_project_samples.xlsx"
+  onco_dir: "../results/oncoprint"
+  rna_donors: "../results/report_261009/tables/script50_donors_per_comparison.csv"
+  app_meta: "../results/candidate_app/meta.rds"
+  out_csv: "../proteome/WEHI/donor_matches_proteomics_vs_RNA.csv"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+
+# Packages for reading the sheets and building the tables.
+suppressPackageStartupMessages({
+  library(readxl); library(readr); library(dplyr); library(tidyr); library(stringr); library(knitr); library(ggplot2)
+})
+
+# Numbered table legends; the render stops if the tables change order.
+LEG <- list(); TAB_ORDER <- c("people", "proteomics", "evidence", "contrasts", "open")
+tab_n <- 0
+tabcap <- function(key) {
+  tab_n <<- tab_n + 1
+  if (!isTRUE(match(key, TAB_ORDER) == tab_n)) stop("Table order drifted at ", key)
+  sprintf("**Table %d.** %s", tab_n, paste(LEG[[key]], collapse = " "))
+}
+
+# Numbered figure legends, checked the same way.
+FIG_ORDER <- c("grid", "counts")
+fig_n <- 0
+figcap <- function(key, ...) {
+  fig_n <<- fig_n + 1
+  if (!isTRUE(match(key, FIG_ORDER) == fig_n)) stop("Figure order drifted at ", key)
+  sprintf("**Figure %d.** %s", fig_n, paste0(...))
+}
+```
+
+# Aim
+
+Write down which WEHI proteomics donors are also in the RNA cohort, so that we can confirm
+we mean the same people, and so that the explorer's donor table has a traceable source.
+
+- Which of the 11 proteomics donors are in the 19-donor RNA cohort?
+- Do the sample sheets support each match?
+- Do the RNA contrasts really contain the donors we listed for them?
+
+# Conclusions
+
+*Drawn from the files; please correct anything that carries your judgement.*
+
+- 5 of the 11 proteomics donors are in the RNA cohort: `APOP641`, `HBDN474` (RNA `AWEI474`),
+  `HBDN206`, `APOP619` (RNA `HBDN619`) and `HBDN557`. The other 6 are proteomics only.
+- TP53 vs normal is not independent of the RNA: its one patient and 2 of its 3 normals are
+  in the RNA cohort. FLT3 vs normal is mostly independent (5 of 7 patients are new).
+- **`APOP619` needs checking.** The match is as you confirmed it, but the proteomics sheet
+  has `APOP619` and `HBDN-619` as separate rows with different collection dates, and its
+  note on `APOP619` describes AML involvement (Table 3).
+- `normal-01` is `HBDN590`, which the sample sheets list as a healthy marrow donor.
+  `HBDN601` is a different person and was dropped from every RNA contrast (under 10 cells).
+- The RNA contrasts contain the donors you listed, except that FLT3 GMP also uses
+  `HBDN590` as a fourth normal (Table 4).
+
+# 1. The match list
+
+The WEHI IDs are read from WEHI's own list and split into donors. The only matches not
+based on identical IDs are the two same-patient pairs you confirmed, written out below.
+
+```{r inputs}
+# Latest cohort table: maps every RNA Donor_ID to its sample-sheet ID.
+onco_file <- tail(sort(list.files(params$onco_dir, "^AML_cohort_oncoprint_table_.*[.]xlsx$", full.names = TRUE)), 1)
+onco <- as.data.frame(read_excel(onco_file))
+
+# Donors of each RNA contrast, with the 10-cell floor already applied.
+rna <- read_csv(params$rna_donors, show_col_types = FALSE)
+rna_use <- rna %>% distinct(Donor_ID, population, RNA_cells, RNA_used) %>% group_by(Donor_ID) %>% summarise(
+  RNA_contrasts_used = paste(sprintf("%s (%d cells)", population[RNA_used], RNA_cells[RNA_used]), collapse = "; "),
+  RNA_dropped_under_10_cells = paste(sprintf("%s (%d cells)", population[!RNA_used], RNA_cells[!RNA_used]), collapse = "; "), .groups = "drop")
+
+# WEHI's list: one row per comparison, donors as comma-separated text. Normals
+# are shared by both comparisons; the text in brackets is their sample type.
+wehi <- read_excel(params$wehi_list) %>% setNames(c("comparison", "AML", "normal"))
+aml <- wehi %>% separate_rows(AML, sep = ",\\s*") %>%
+  transmute(proteomics_ID = str_trim(AML), proteomics_comparison = comparison, proteomics_sample = "total")
+norm <- tibble(x = str_split(wehi$normal[1], ",\\s*")[[1]]) %>%
+  transmute(proteomics_ID = str_trim(str_remove(x, "\\s*\\(.*")), proteomics_comparison = "both (normal)",
+            proteomics_sample = paste0("total, ", str_match(x, "\\((.*)\\)")[, 2]))
+stopifnot(identical(str_split(wehi$normal[1], ",\\s*")[[1]], str_split(wehi$normal[2], ",\\s*")[[1]]))
+prot <- bind_rows(aml, norm)
+stopifnot(nrow(prot) == 11, !anyDuplicated(prot$proteomics_ID))
+```
+
+```{r match}
+# Same-patient pairs confirmed by the user (2026-11-07). Hard-coded on purpose:
+# they cannot be derived from the files. Every other match must be an exact ID.
+alias <- c(HBDN474 = "AWEI474", APOP619 = "HBDN619")
+
+# Blank sample-sheet ID in the cohort table: normal-01 is HBDN590, the same
+# correction as 50.5.DE_export_RNA_CITE_SPAT.R (user-supplied, 2026-10-21).
+ids <- onco %>% transmute(Donor_ID, RNA_Sample_Sheet_ID = coalesce(as.character(Sample_Sheet_ID), Donor_ID))
+ids$RNA_Sample_Sheet_ID[ids$Donor_ID == "normal-01"] <- "HBDN590"
+
+# Samples excluded from all amgen analyses: they must never be matched.
+excl <- c("HBDN498-TP53", "AWEI486", "MOLM13", "normal-CD34-01")
+
+# Join on the sample-sheet ID, labelling how each match was made.
+p <- prot %>% mutate(key = ifelse(proteomics_ID %in% names(alias), alias[proteomics_ID], proteomics_ID)) %>%
+  left_join(ids, by = c("key" = "RNA_Sample_Sheet_ID"), keep = TRUE) %>%
+  mutate(match = case_when(is.na(Donor_ID) ~ "no match in RNA cohort",
+                           proteomics_ID %in% names(alias) ~ "same patient, different ID (confirmed by you)",
+                           TRUE ~ "exact sample-sheet ID"))
+stopifnot(!any(p$Donor_ID %in% excl))
+
+# One row per person across both platforms, with genotype from the app's data.
+out <- full_join(p %>% select(-key), ids %>% filter(!Donor_ID %in% excl), by = c("Donor_ID", "RNA_Sample_Sheet_ID")) %>%
+  mutate(RNA_genotype = unname(readRDS(params$app_meta)$donor_geno[Donor_ID])) %>%
+  left_join(rna_use, by = "Donor_ID") %>%
+  mutate(match = coalesce(match, "RNA only (not in proteomics)"),
+         note = case_when(proteomics_ID == "AH6638828" ~ "NOT the same patient as RNA AH6248338 (confirmed by you)",
+                          Donor_ID == "normal-01" ~ "normal-01 = HBDN590 (script 50.5 ID correction, 2026-10-21)",
+                          Donor_ID == "HBDN601" ~ "different person from HBDN590 (confirmed by you)", TRUE ~ "")) %>%
+  select(match, proteomics_ID, proteomics_comparison, proteomics_sample, RNA_Donor_ID = Donor_ID, RNA_Sample_Sheet_ID,
+         RNA_genotype, RNA_contrasts_used, RNA_dropped_under_10_cells, note) %>%
+  arrange(match, proteomics_comparison, proteomics_ID, RNA_Donor_ID)
+
+# 19 RNA donors and 11 proteomics donors, 5 of them shared, make 25 people.
+stopifnot(nrow(out) == 25, sum(!is.na(out$RNA_Donor_ID)) == 19, sum(!is.na(out$RNA_Donor_ID) & !is.na(out$proteomics_ID)) == 5)
+write_csv(out, params$out_csv, na = "")
+
+LEG$people <- c("25 people across the two platforms; 5 are in both.",
+  sprintf("One row per person: 11 WEHI proteomics donors (total samples) and 19 RNA cohort donors (HBDN498-TP53, AWEI486, MOLM13 and normal-CD34-01 excluded). RNA contrasts: pseudobulk DE, a donor counts at >= 10 cells. Sources: %s; %s; %s. Written to %s.",
+          basename(params$wehi_list), basename(onco_file), basename(params$rna_donors), basename(params$out_csv)))
+kable(out %>% mutate(across(everything(), ~ replace_na(as.character(.x), ""))), caption = tabcap("people"))
+```
+
+# 2. At a glance
+
+Figure 1 shows the same 25 people as Table 1, one row each, with the questions from
+Section 6 marked. Figure 2 counts them per genotype group.
+
+```{r glance_data}
+# Genotype colours, one fixed colour per group. Dark enough for white text;
+# every tile also carries a text label, so colour is never the only cue.
+GENO_COL <- c(FLT3 = "#D55E00", TP53 = "#0072B2", `KRAS/NRAS` = "#007A5E", Other = "#A64D8C", Normal = "#6E6E6E")
+
+# One row per person: a readable name, genotype group and which platforms hold them.
+# Proteomics-only donors take their group from WEHI's comparison.
+ppl <- out %>% mutate(
+  person = case_when(!is.na(proteomics_ID) & !is.na(RNA_Sample_Sheet_ID) & proteomics_ID != RNA_Sample_Sheet_ID ~ paste0(proteomics_ID, " = ", RNA_Sample_Sheet_ID),
+                     !is.na(proteomics_ID) ~ proteomics_ID,
+                     RNA_Donor_ID == "normal-01" ~ "HBDN590 (normal-01)",
+                     TRUE ~ RNA_Sample_Sheet_ID),
+  group = coalesce(RNA_genotype, recode(proteomics_comparison, `FLT3 vs normal` = "FLT3", `TP53 vs normal` = "TP53", `both (normal)` = "Normal")),
+  platform = case_when(!is.na(proteomics_ID) & !is.na(RNA_Donor_ID) ~ "in both", !is.na(proteomics_ID) ~ "proteomics only", TRUE ~ "RNA only"))
+stopifnot(!anyNA(ppl$group), all(ppl$group %in% names(GENO_COL)), !anyDuplicated(ppl$person))
+
+# Tiles: one per person and dataset. Proteomics = WEHI comparison; RNA = cells of
+# that population, used (>= 10 cells) or dropped. Donors in no contrast get no RNA tile.
+COLS <- c("WEHI proteomics\n(total sample)", "RNA HSC\n(annotated cells)", "RNA GMP\n(annotated cells)", "To confirm\n(Section 6)")
+tiles <- bind_rows(
+  ppl %>% filter(!is.na(proteomics_ID)) %>%
+    transmute(person, group, platform, column = COLS[1], used = TRUE,
+              label = recode(proteomics_comparison, `both (normal)` = "normal, both")),
+  rna %>% distinct(Donor_ID, population, RNA_cells, RNA_used) %>%
+    inner_join(ppl %>% select(RNA_Donor_ID, person, group, platform), by = c("Donor_ID" = "RNA_Donor_ID")) %>%
+    transmute(person, group, platform, column = COLS[match(word(population, -1), c("HSC", "GMP")) + 1], used = RNA_used,
+              label = ifelse(RNA_used, sprintf("%d cells", RNA_cells), sprintf("%d, dropped", RNA_cells))))
+# RNA donors in no contrast would vanish from the figure; give each a dashed
+# placeholder in the HSC column so all 25 people stay visible.
+tiles <- bind_rows(tiles %>% mutate(kind = ifelse(used, "used", "dropped")),
+  ppl %>% filter(!is.na(RNA_Donor_ID), !person %in% tiles$person[tiles$column != COLS[1]]) %>%
+    transmute(person, group, platform, column = COLS[2], used = FALSE, label = "in cohort, no contrast", kind = "none"))
+stopifnot(!anyNA(tiles$column), !anyDuplicated(tiles[c("person", "column")]), n_distinct(tiles$person) == 25)
+
+# The open questions of Section 6, attached to the people they concern. Hard-coded
+# because they are judgement calls; the render stops if a name no longer exists.
+flags <- tribble(~person, ~label,
+  "APOP619 = HBDN619", "healthy? note says AML",
+  "APOP476", "date typed as 3036",
+  "HBDN590 (normal-01)", "in FLT3 GMP, not in list") %>% mutate(column = COLS[4])
+stopifnot(all(flags$person %in% ppl$person))
+
+# Row order: by platform panel, then genotype group, then name (top to bottom).
+lev <- ppl %>% arrange(factor(group, names(GENO_COL)), person) %>% pull(person)
+tiles <- tiles %>% mutate(person = factor(person, rev(lev)), column = factor(column, COLS), group = factor(group, names(GENO_COL)),
+                          platform = factor(platform, c("in both", "proteomics only", "RNA only")))
+flags <- flags %>% left_join(ppl %>% select(person, platform), by = "person") %>%
+  mutate(person = factor(person, rev(lev)), column = factor(column, COLS), platform = factor(platform, levels(tiles$platform)))
+```
+
+```{r grid, fig.width = 9.5, fig.height = 8.5, fig.cap = figcap("grid", "Which person is in which dataset. One row per person (25: 11 WEHI proteomics donors, 19 RNA cohort donors, 5 in both), grouped by platform; a row name with = joins a WEHI ID to its RNA sample-sheet ID. Colour = genotype group. Filled tile = in that dataset (proteomics: WEHI comparison; RNA: cells in that population, used in the pseudobulk DE at >= 10 cells); outlined tile = present but dropped under 10 cells; dashed tile = in the RNA cohort but in no contrast (outline colour gives the group; Other, purple, appears only there, so its legend key is blank). Right column: open questions from Section 6. Excluded samples (HBDN498-TP53, AWEI486, MOLM13, normal-CD34-01) not shown. Source: ", basename(params$out_csv), "; ", basename(params$rna_donors), ".")}
+# Filled tiles for used data, outlined tiles for dropped RNA populations,
+# labels inside, and the open questions as plain text on the right.
+ggplot(tiles, aes(column, person)) +
+  geom_tile(data = ~ filter(.x, used), aes(fill = group), width = 0.94, height = 0.84) +
+  geom_tile(data = ~ filter(.x, kind == "dropped"), aes(colour = group), fill = "white", width = 0.94, height = 0.84, linewidth = 0.7) +
+  geom_tile(data = ~ filter(.x, kind == "none"), aes(colour = group), fill = "white", width = 0.94, height = 0.84, linewidth = 0.5, linetype = "dashed") +
+  geom_text(data = ~ filter(.x, used), aes(label = label), colour = "white", size = 3, fontface = "bold") +
+  geom_text(data = ~ filter(.x, !used), aes(label = label), colour = "grey35", size = 3) +
+  geom_text(data = flags, aes(label = label), colour = "#B2182B", size = 3, fontface = "italic") +
+  scale_fill_manual(values = GENO_COL, name = "genotype group", drop = FALSE) +
+  scale_colour_manual(values = GENO_COL, guide = "none", drop = FALSE) +
+  scale_x_discrete(drop = FALSE, position = "top") +
+  facet_grid(platform ~ ., scales = "free_y", space = "free_y", switch = "y") +
+  labs(x = NULL, y = NULL) +
+  theme_minimal(base_size = 11) +
+  theme(panel.grid = element_blank(), strip.placement = "outside", strip.text.y.left = element_text(angle = 0, face = "bold"),
+        legend.position = "bottom", axis.text.x.top = element_text(face = "bold"))
+```
+
+```{r counts, fig.width = 9, fig.height = 4, fig.cap = figcap("counts", "Donors per genotype group and dataset, split by whether the person is also on the other platform. Proteomics: WEHI's donors (total samples; the 3 normals serve both comparisons). RNA: donors used in the HSC or GMP pseudobulk DE (>= 10 cells). Groups with one donor give no within-group spread. The 4 RNA donors in no contrast (Figure 1, dashed) are not counted; Other has no contrast, so it has no panel. Source: as Figure 1.")}
+# Count used tiles per group and dataset; the check pins WEHI's design (7 FLT3, 1 TP53, 3 normal).
+cnt <- tiles %>% filter(used) %>% mutate(dataset = factor(c("Proteomics", "RNA HSC", "RNA GMP")[match(column, COLS)], c("Proteomics", "RNA HSC", "RNA GMP")),
+  shared = factor(ifelse(platform == "in both", "also on the other platform", "this platform only"), c("this platform only", "also on the other platform"))) %>%
+  count(group, dataset, shared)
+wehi_n <- cnt %>% filter(dataset == "Proteomics") %>% group_by(group) %>% summarise(n = sum(n)) %>% mutate(group = as.character(group))
+stopifnot(identical(setNames(wehi_n$n, as.character(wehi_n$group)), c(FLT3 = 7L, TP53 = 1L, Normal = 3L)))
+
+# Stacked bars per dataset, one panel per group, numbers written on each segment.
+ggplot(cnt, aes(dataset, n, fill = shared)) +
+  geom_col(width = 0.7, colour = "white", linewidth = 0.5) +
+  geom_text(aes(label = n), position = position_stack(vjust = 0.5), colour = "white", fontface = "bold", size = 3.3) +
+  facet_wrap(~ group, nrow = 1, drop = TRUE) + scale_x_discrete(drop = FALSE) +
+  scale_fill_manual(values = c(`this platform only` = "#7FA6CF", `also on the other platform` = "#1F4E79"), name = NULL) +
+  scale_y_continuous(breaks = 0:8, expand = expansion(mult = c(0, 0.05))) +
+  labs(x = NULL, y = "donors") +
+  theme_minimal(base_size = 11) +
+  theme(panel.grid.major.x = element_blank(), panel.grid.minor = element_blank(), legend.position = "bottom",
+        strip.text = element_text(face = "bold"))
+```
+
+# 3. The proteomics donors
+
+```{r proteomics}
+# The 11 proteomics donors only, in WEHI's order, for checking against the list.
+LEG$proteomics <- c("5 of the 11 proteomics donors are in the RNA cohort.",
+  sprintf("Same matches as Table 1, restricted to the donors of WEHI's two comparisons: FLT3 vs normal (7 AML), TP53 vs normal (1 AML), and the 3 normals both use. Source: %s.", basename(params$wehi_list)))
+kable(prot %>% select(proteomics_ID) %>% left_join(out, by = "proteomics_ID") %>%
+        transmute(proteomics_ID, proteomics_comparison, proteomics_sample, match, RNA_Donor_ID = replace_na(RNA_Donor_ID, ""),
+                  RNA_genotype = replace_na(RNA_genotype, ""), note), caption = tabcap("proteomics"))
+```
+
+# 4. What the sample sheets say
+
+```{r evidence}
+# Proteomics sheet by position, because its headers contain line breaks. Only
+# the columns needed here; long text is cut for the table.
+sh <- as.data.frame(read_excel(params$sheet_prot, col_types = "text"))
+sh <- tibble(sheet_ID = sh[[3]], timepoint = sh[[1]], tissue = sh[[2]], single_cell_batch = sh[[4]], NHS_proteomics_batch = sh[[7]],
+             collected = sh[[8]], blast_pct = str_replace(sh[[9]], "^(\\d+\\.\\d)\\d+$", "\\1"), mutations = sh[[10]], sheet_note = sh[[13]])
+
+# Which sheet row belongs to which ID. AWEI87 = HBDN87 and HBDN621 = APOP621:
+# same patients under a different prefix, confirmed by the user (2026-11-09).
+look <- tribble(~ID_used_here, ~sheet_ID, ~basis,
+  "AH6638828", "AH6638828", "same ID", "APOP641", "APOP641", "same ID", "HBDN474", "HBDN474", "same ID",
+  "APOP476", "APOP476", "same ID", "AWEI87", "HBDN87", "same patient, different prefix (confirmed by you)", "APOP586", "APOP586", "same ID",
+  "HBDN621", "APOP621", "same patient, different prefix (confirmed by you)", "HBDN206", "HBDN206", "same ID", "APOP619", "APOP619", "same ID",
+  "HBDN607", "HBDN607", "same ID", "HBDN557", "HBDN557", "same ID",
+  "RNA HBDN619", "HBDN-619", "sheet writes it with a dash", "RNA HBDN601", "HBDN-601", "sheet writes it with a dash",
+  "RNA AH6248338", "AH 6248338", "sheet writes it with a space", "RNA normal-01", "HBDN590", "via HBDN590")
+ev <- look %>% left_join(sh, by = "sheet_ID")
+stopifnot(nrow(ev) == nrow(look), !anyNA(ev$timepoint))
+
+LEG$evidence <- c("The sheets support the matches, except that APOP619's row describes AML and differs from HBDN-619.",
+  sprintf("One row per ID: proteomics donors first, then the RNA IDs needed to compare them. Batches as recorded; collection dates as typed, including the APOP476 year. Notes cut to 90 characters. Source: %s; %s also lists HBDN590 as healthy marrow, tube label HBDN590 (003-128-2026).",
+          basename(params$sheet_prot), basename(params$sheet_amgen)))
+kable(ev %>% mutate(across(c(blast_pct, mutations), ~ na_if(.x, "NA")), mutations = str_trunc(replace_na(mutations, ""), 45), sheet_note = str_trunc(replace_na(sheet_note, ""), 90),
+                    across(everything(), ~ replace_na(as.character(.x), ""))), caption = tabcap("evidence"))
+```
+
+# 5. The RNA contrasts against the list we were given
+
+```{r contrasts}
+# The PeterMac rows as given by the user, as sample-sheet IDs. "same 4 as above"
+# is read as the 4 HSC normals, since the row sits under a 3-normal row.
+n4 <- c("HBDN557", "HBDN619", "normal-02", "HBDN590")
+given <- list(`TP53 HSC vs normal HSC` = list(c("HBDN206", "HBDN376", "HBDN267"), n4),
+              `FLT3 HSC vs normal HSC` = list(c("AWEI474", "AH6248338", "WEI21/26-17", "APOP641"), n4),
+              `FLT3 GMP vs normal GMP` = list(c("WEI21/26-17", "AH6248338"), c("HBDN619", "HBDN557", "normal-02")),
+              `KRAS GMP vs normal GMP` = list(c("AWEI501", "AWEI283"), n4))
+
+# Compare with the donors the contrasts really used.
+cmp <- bind_rows(lapply(names(given), function(k) bind_rows(lapply(1:2, function(i) {
+  sd <- c("AML group", "normal reference")[i]
+  ids_used <- rna %>% filter(comparison == k, side == sd, RNA_used) %>% pull(Sample_Sheet_ID)
+  tibble(comparison = k, side = sd, n_used = length(ids_used), used = paste(ids_used, collapse = ", "),
+         in_contrast_not_in_list = paste(setdiff(ids_used, given[[k]][[i]]), collapse = ", "),
+         in_list_not_in_contrast = paste(setdiff(given[[k]][[i]], ids_used), collapse = ", "))
+}))))
+LEG$contrasts <- c("The contrasts match the list we were given, apart from HBDN590 in FLT3 GMP.",
+  sprintf("One row per contrast and side. Used = donors with >= 10 cells in that population in the pseudobulk DE, as sample-sheet IDs. RNA only; the proteomics uses total samples, so it has no HSC or GMP. Source: %s.", basename(params$rna_donors)))
+kable(cmp, caption = tabcap("contrasts"))
+```
+
+# 6. Still to confirm
+
+```{r open}
+# Open questions; these are judgement calls the files cannot settle.
+LEG$open <- c("Three points the files cannot settle.",
+  "Evidence from Tables 3 and 4. Only the first could change the proteomics results; the other two affect labels and records only.")
+kable(tribble(~question, ~why,
+  "Is APOP619 a healthy marrow, and the same person as HBDN619?", "The sheet labels it healthy, but its note describes AML involvement, it was collected 16.02.2022, and HBDN-619 was collected 17.6.2026. If it is leukaemic, one of WEHI's three normals is wrong in both comparisons.",
+  "Is the FLT3 GMP normal list meant to have 3 donors?", "The list omits HBDN590, but the contrast uses it (58 cells).",
+  "What is APOP476's collection date?", "The sheet says 18.02.3036."),
+  caption = tabcap("open"))
+```

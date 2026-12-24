@@ -1,0 +1,734 @@
+---
+title: "Stem/progenitor follow-ups: candidate genes and surface markers"
+subtitle: "Follow-ups to script 50 (report_261009); reuses its UMAP, clusters and named groups"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  dsb_cache: "../results/DSB_normalisation/cache"
+  # Script 44's Harmony/UMAP object: read only for the RNA expression of the
+  # candidate genes, never modified.
+  sp_cache: "../results/stem_progenitor_umap/cache"
+  # Script 50's output folder: UMAP coordinates and named groups come from
+  # here, so this report shows exactly the cells and groups of script 50.
+  r50_dir: "../results/report_261009"
+  out_dir: "../results/report_261009_followups"
+  # Candidate genes (RNA, log-normalised). TMEM158 and SLC38A1 are the HGNC
+  # symbols (requested as "TMTM158" and "SCL38A1", which do not exist).
+  genes: !r c("TMEM158", "CD36", "SLC38A1", "IL1RAP")
+  # Candidate antibodies, names as in the DSB matrices. PETA-3 = CD151.
+  cite: !r c("HLA-DR-DP-DQ", "PETA-3")
+  # Section 2 (surface-filtered DEGs): significance cut-offs are script 50's
+  # (FDR / |log2FC|); surface = Bordeleau 2024 SPAT score > spat_min, the
+  # same source and cut-off as script 51.
+  fdr_cutoff: 0.05
+  logfc_cutoff: 1
+  protein_db: "../proteome/protein_db"
+  spat_min: 8
+  # Antibody table (ensembl_id per antibody) and the 10x reference GTF, used
+  # to link each antibody to its gene symbol.
+  annot_dir: "../annotation"
+  gtf: "../annotation/refdata-gex-GRCh38-2024-A/genes/genes.gtf.gz"
+  # Section 3 (CITE vs normal): a donor x group needs this many cells with
+  # ADT values (script 50's pseudobulk floor). An antibody is "up" in a
+  # contrast at cell-level AUC >= auc_min AND a difference of donor medians
+  # >= delta_min DSB; the reference is "low" at median DSB < normal_low_max.
+  pb_min_cells: 10
+  auc_min: 0.7
+  delta_min: 0.5
+  normal_low_max: 1
+  # Section 4 (per-patient dot plots over the whole marrow): script 46's
+  # joint all-cell-type object for RNA, script 46's full isoform count
+  # matrix and annotation, and script 51's surface-isoform hit table.
+  joint_cache: "../results/joint_umap/cache"
+  iso_dir: "../results/isoforms"
+  iso_cache: "../results/isoform_qc/cache"
+  iso_surface_table: "../results/novel_isoforms_surface/tables/aml_only_novel_isoforms_surface.csv"
+  # Examples per modality on top of the section 1 candidates, and the
+  # fewest cells a donor x cell type needs to get a dot.
+  n_dot_examples: 8
+  dot_min_cells: 10
+  # RNA vs CITE-seq comparison panels (section 4): gene symbol and the
+  # matching antibody (DSB name) side by side. CD123 = IL3RA.
+  compare_pairs: !r list(CD33 = c(rna = "CD33", cite = "CD33"), CD123 = c(rna = "IL3RA", cite = "CD123"))
+---
+
+```{r setup, include=FALSE}
+# Same conventions as script 50: every figure is a PNG in the HTML and a PDF
+# in the shared figure folder, here with the prefix "50.1_".
+PDF_DIR <- "../results/figures/pdfs"
+dir.create(PDF_DIR, recursive = TRUE, showWarnings = FALSE)
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 7, dev = c("png", "pdf"), dpi = 150,
+                      fig.path = file.path(PDF_DIR, "50.1_"))
+
+# Packages: SeuratObject only to read the RNA layer of the cached object;
+# tidyverse pieces and patchwork for the figures.
+suppressPackageStartupMessages({
+  library(Seurat); library(SeuratObject)
+  library(dplyr); library(tidyr); library(tibble); library(purrr); library(stringr)
+  library(ggplot2); library(scales); library(patchwork)
+  # Sections 2-3: data.table to read the surface table and the GTF, DT for
+  # searchable tables, ggrepel for labels, limma for the donor-level CITE test.
+  library(data.table); library(DT); library(ggrepel); library(limma)
+})
+# data.table is loaded after dplyr and masks dplyr's first(), last() and
+# between(); none of them is called in this report.
+set.seed(1234)
+theme_set(theme_bw(base_size = 12))
+
+# This report's own output folders (script 50's folder is only read).
+OUT_DIR <- params$out_dir; TAB_DIR <- file.path(OUT_DIR, "tables")
+for (d in c(OUT_DIR, TAB_DIR)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+# Shared bespoke cell type palette (Stromal = grey25) and celltype_order /
+# check_palette(), sourced as in script 50; used by section 4.
+source("lab_archives/7.Benchmarking-cell_type_annotation/00.celltype_palette.R")
+
+# Named group colours copied from script 50 (section 3) so the figures match.
+# "other" is grey60 here rather than script 50's grey85: on a violin, grey85
+# is too pale to see against the white panel.
+group_cols <- c(`normal HSC` = "#2171B5", `TP53 HSC` = "#B2182B", `FLT3 HSC` = "#E08214",
+                `FLT3/KRAS GMP` = "#7B3294", other = "grey60")
+```
+
+# Aim
+
+Follow-ups to script 50 (`50.report_261009`). Plots that are already in script 50
+are not repeated. This report adds:
+
+1. the candidate genes `r paste(params$genes, collapse = ", ")` (RNA) and the
+   antibodies `r paste(params$cite, collapse = ", ")` (CITE-seq, uncapped DSB) on
+   script 50's stem/progenitor UMAP, and as violins across script 50's named
+   cluster groups.
+2. The significant pseudobulk DE genes from script 50, filtered to putative surface
+   proteins (Bordeleau 2024 surfaceome, as in script 51), to find further
+   candidates.
+3. A review of all CITE-seq antibodies against the **matching normal state**. Script
+   50's CITE test is one-vs-rest among the marker groups, so it misses an antibody
+   that is high in several AML groups at once. This section finds those.
+4. Per-patient dot plots over **all cell types of the marrow** for the top examples
+   of each modality (RNA, CITE-seq, novel isoforms). They show where in the
+   haematopoietic hierarchy each candidate is expressed, in which patients, and how
+   much in normal marrow.
+
+# Conclusions
+
+*To be filled in once the figures have been reviewed.*
+
+# 1. Candidate genes and antibodies
+
+```{r load-cells}
+# Script 50's per-cell UMAP table (coordinates) and its named groups
+# (normal HSC, TP53 HSC, FLT3 HSC, FLT3/KRAS GMP; every other cell = "other").
+# Read, not re-derived, so the groups are exactly those of script 50.
+g50 <- readRDS(file.path(params$r50_dir, "cache", "named_group_cells.rds"))
+um <- read.csv(file.path(params$r50_dir, "tables", "stem_progenitor_umap_cells.csv")) %>%
+  select(cell, UMAP1, UMAP2) %>%
+  inner_join(g50$cells %>% transmute(cell, donor, category, genotype_group, celltype = as.character(celltype), sp_cluster,
+                                     group = as.character(group), pb_group = as.character(pb_group)), by = "cell") %>%
+  mutate(group = factor(group, levels = c(names(g50$named_groups), "other")))
+# Both tables come from the same render of script 50, so every cell must be
+# in both; a mismatch means one of them was re-written separately.
+stopifnot(nrow(um) == nrow(g50$cells), setequal(levels(um$group), names(group_cols)))
+knitr::kable(um %>% count(group, name = "cells"), caption = "Script 50 named groups used here (cells)")
+```
+
+```{r load-expr}
+# RNA: log-normalised expression of the candidate genes from script 44's
+# object. A missing gene stops the render rather than silently dropping a
+# panel. The 767 MB object is freed straight after.
+obj <- readRDS(file.path(params$sp_cache, "stem_progenitor_harmony.rds"))
+missing_genes <- setdiff(params$genes, rownames(obj[["RNA"]]))
+if (length(missing_genes) > 0) stop("Genes not in the RNA assay: ", paste(missing_genes, collapse = ", "))
+stopifnot(all(um$cell %in% colnames(obj)))
+gexpr <- as.matrix(LayerData(obj, assay = "RNA", layer = "data")[params$genes, um$cell, drop = FALSE])
+rm(obj); invisible(gc(verbose = FALSE))
+
+# CITE-seq: per-run DSB from script 36's caches, the same source as script
+# 50 section 6, but uncapped and unfloored (values as computed). All
+# antibodies are kept (section 3 tests every one); cells without ADT values
+# stay NA in the plots.
+dsb_all <- do.call(cbind, map(paste0("LK", 1:6), function(r) {
+  x <- readRDS(file.path(params$dsb_cache, paste0("slim_", r, ".rds")))
+  missing_adt <- setdiff(params$cite, rownames(x$dsb))
+  if (length(missing_adt) > 0) stop(r, ": antibodies not in the DSB matrix: ", paste(missing_adt, collapse = ", "))
+  as.matrix(x$dsb[, intersect(colnames(x$dsb), um$cell), drop = FALSE])
+}))
+dsb <- dsb_all[params$cite, , drop = FALSE]
+
+# One long table: cell x feature, with the value type for labelling.
+feat <- bind_rows(
+  as_tibble(t(gexpr), rownames = "cell") %>% pivot_longer(-cell, names_to = "feature") %>% mutate(type = "RNA"),
+  as_tibble(t(dsb), rownames = "cell") %>% pivot_longer(-cell, names_to = "feature") %>% mutate(type = "CITE (DSB)")) %>%
+  inner_join(um %>% select(cell, UMAP1, UMAP2, group), by = "cell")
+write.csv(feat %>% select(cell, group, type, feature, value), file.path(TAB_DIR, "candidate_features_per_cell.csv"), row.names = FALSE)
+cat(sprintf("%s of %s compartment cells have ADT values\n", comma(ncol(dsb)), comma(nrow(um))))
+```
+
+## UMAPs
+
+Genes are log-normalised RNA. Antibodies are DSB with **no cap and no floor**, so each
+panel's colour scale covers that antibody's full range. Negative DSB is at or below
+the empty-droplet background. Cells without ADT values are light grey.
+
+```{r umap-candidates, fig.height=10, fig.width=14}
+# One UMAP per feature, cells drawn in order of value so the expressing cells
+# sit on top. RNA uses script 50's grey -> red marker ramp; CITE uses viridis
+# as in script 50 section 6, but with each panel on its own uncapped scale.
+umap_feat <- function(f) {
+  d <- feat %>% filter(feature == f)
+  ty <- d$type[1]
+  p <- ggplot(d %>% filter(!is.na(value)) %>% arrange(value), aes(UMAP1, UMAP2, colour = value)) +
+    geom_point(data = um %>% filter(!cell %in% d$cell[!is.na(d$value)]), colour = "grey92", size = 0.1) +
+    geom_point(size = 0.1) + theme_void(base_size = 11) +
+    labs(title = f, subtitle = if (ty == "RNA") "RNA, log-normalised" else "CITE, DSB (uncapped)", colour = NULL) +
+    theme(plot.title = element_text(face = "bold"), legend.key.width = unit(0.25, "cm"))
+  if (ty == "RNA") p + scale_colour_gradientn(colours = c("grey88", "#FEE08B", "#F46D43", "#A50026"))
+  else p + scale_colour_viridis_c(option = "D")
+}
+wrap_plots(map(c(params$genes, params$cite), umap_feat), ncol = 3)
+```
+
+## Violins by named group
+
+These use script 50's named groups. All cells outside them are pooled as **other**.
+Boxes show the median and IQR. For the antibodies, the dashed line is DSB = 0
+(background).
+
+```{r violin-helper}
+# Violin per named group (width-scaled, so small groups stay visible) with a
+# median/IQR box. Cell counts per group are in the summary table below.
+violin_feat <- function(d, ylab, zero_line = FALSE) {
+  d <- d %>% filter(!is.na(value))
+  p <- ggplot(d, aes(group, value, fill = group)) +
+    geom_violin(scale = "width", linewidth = 0.2, colour = "grey30") +
+    geom_boxplot(width = 0.12, outlier.shape = NA, fill = "white", linewidth = 0.3) +
+    facet_wrap(~ feature, scales = "free_y", ncol = 2) +
+    scale_fill_manual(values = group_cols, guide = "none") +
+    labs(x = NULL, y = ylab) + theme(axis.text.x = element_text(angle = 30, hjust = 1))
+  if (zero_line) p <- p + geom_hline(yintercept = 0, linetype = 2, colour = "grey40")
+  p
+}
+```
+
+```{r violin-genes, fig.height=8, fig.width=11}
+violin_feat(feat %>% filter(type == "RNA"), "log-normalised expression")
+```
+
+```{r violin-cite, fig.height=4.5, fig.width=11}
+violin_feat(feat %>% filter(type == "CITE (DSB)"), "DSB (uncapped)", zero_line = TRUE)
+```
+
+```{r feature-summary}
+# Per group and feature: cells, % expressing (RNA > 0 / DSB > 0) and median,
+# as a table to quote from.
+summ <- feat %>% filter(!is.na(value)) %>% group_by(type, feature, group) %>%
+  summarise(cells = n(), pct_positive = round(100 * mean(value > 0), 1), median = round(median(value), 2), .groups = "drop")
+write.csv(summ, file.path(TAB_DIR, "candidate_features_by_group.csv"), row.names = FALSE)
+knitr::kable(summ, caption = "Per named group: % of cells with value > 0 and median")
+```
+
+# 2. Pseudobulk DE genes that encode surface proteins
+
+These are the four pseudobulk comparisons from script 50 (section 5): TP53 HSC and
+FLT3 HSC vs normal HSC, and FLT3 GMP and KRAS GMP vs normal GMP. Significant genes
+(FDR < `r params$fdr_cutoff`, |log2FC| >= `r params$logfc_cutoff`) are kept when the
+gene is a putative surface protein. That means a Bordeleau 2024 SPAT score
+> `r params$spat_min`, the same source and cut-off as script 51
+(`51.novel_isoforms_surface`). The overlap is at gene level. Genes **up** in AML are the
+target candidates; down genes are listed too. Each gene is flagged when the CITE-seq
+panel has an antibody against it, and when it is one of the section 1 candidates.
+
+```{r ab-gene-map}
+# Antibody -> gene symbol. The antibody table gives an Ensembl ID per
+# antibody; symbols come from the 10x reference GTF (same annotation as the
+# RNA). Only the GTF's "gene" lines are read (awk), which keeps this fast;
+# gzip -dc rather than zcat because macOS zcat does not read .gz.
+gtf_genes <- fread(cmd = paste("gzip -dc", shQuote(params$gtf), "| awk -F'\\t' '$3 == \"gene\"'"),
+                   header = FALSE, sep = "\t", quote = "")
+ens2sym <- tibble(ensembl = sub("\\..*$", "", str_match(gtf_genes$V9, 'gene_id "([^"]+)"')[, 2]),
+                  gene = str_match(gtf_genes$V9, 'gene_name "([^"]+)"')[, 2]) %>% filter(!is.na(gene)) %>% distinct()
+rm(gtf_genes)
+
+# The antibody table writes "_" where the DSB matrices use "-" (HLA-DR_DP_DQ
+# vs HLA-DR-DP-DQ, as noted in script 50), so ids are converted before
+# matching. An antibody can list several Ensembl IDs (e.g. pan-HLA class II),
+# hence separate_rows. biotin has no gene and drops out.
+fr <- read.csv(file.path(params$annot_dir, "feature_ref.csv"), fileEncoding = "UTF-8-BOM", check.names = FALSE)
+ab_gene <- fr %>% filter(feature_type == "antibody_capture") %>% transmute(adt = gsub("_", "-", id), ensembl = ensembl_id) %>%
+  separate_rows(ensembl, sep = "[;|, ]+") %>% filter(!is.na(ensembl), ensembl != "") %>%
+  left_join(ens2sym, by = "ensembl")
+unmatched <- setdiff(unique(ab_gene$adt), rownames(dsb_all))
+if (length(unmatched) > 0) cat("Antibody table ids not found in the DSB matrices:", paste(unmatched, collapse = ", "), "\n")
+# One row per gene (antibodies joined if several target it) and per antibody.
+gene_to_adt <- ab_gene %>% filter(!is.na(gene), adt %in% rownames(dsb_all)) %>% group_by(gene) %>%
+  summarise(cite_antibody = paste(unique(adt), collapse = ", "), .groups = "drop")
+adt_to_gene <- ab_gene %>% filter(!is.na(gene)) %>% group_by(adt) %>%
+  summarise(gene = paste(unique(gene), collapse = ", "), .groups = "drop")
+```
+
+```{r surface-de}
+# Script 50's pseudobulk DE results (current version: GMP groups vs normal
+# GMP; the older *_vs_normal_HSC cache is not used) and the reference each
+# contrast was fitted against, as defined in script 50.
+de <- readRDS(file.path(params$r50_dir, "cache", "pseudobulk_DE_vs_normal.rds"))
+ref_of <- c(`TP53 HSC` = "normal HSC", `FLT3 HSC` = "normal HSC", `FLT3 GMP` = "normal GMP", `KRAS GMP` = "normal GMP")
+stopifnot(setequal(names(de), names(ref_of)))
+aml_groups <- names(ref_of)
+contrast_lab <- setNames(sprintf("%s vs %s", aml_groups, ref_of), aml_groups)
+
+# Surface reference: the protein db gene summary, columns as in script 51.
+surf <- fread(file.path(params$protein_db, "proteome_gene_summary.csv")) %>% as_tibble() %>%
+  transmute(gene, SPAT = Bordeleau_SPAT_score, bordeleau_pct_AML = Bordeleau_surface_pct_AML,
+            bordeleau_class = Bordeleau_AML_surface_class, confident_surface, CSPA_category)
+surface_genes <- surf$gene[!is.na(surf$SPAT) & surf$SPAT > params$spat_min]
+
+de_all <- bind_rows(de) %>% mutate(
+  contrast = factor(contrast, levels = aml_groups),
+  sig = FDR < params$fdr_cutoff & abs(logFC) >= params$logfc_cutoff,
+  direction = ifelse(logFC > 0, "up in AML", "down in AML"),
+  surface = gene %in% surface_genes)
+knitr::kable(de_all %>% group_by(comparison = contrast_lab[as.character(contrast)]) %>%
+               summarise(genes_tested = n(), sig_up = sum(sig & logFC > 0), sig_down = sum(sig & logFC < 0),
+                         surface_up = sum(sig & surface & logFC > 0), surface_down = sum(sig & surface & logFC < 0), .groups = "drop"),
+             caption = sprintf("Significant DE genes and those encoding surface proteins (SPAT > %g; %d surface genes)", params$spat_min, length(surface_genes)))
+
+# Every significant surface gene in every contrast, with surfaceome and CITE
+# annotation.
+surf_de <- de_all %>% filter(sig, surface) %>% left_join(surf, by = "gene") %>% left_join(gene_to_adt, by = "gene") %>%
+  mutate(section1_candidate = gene %in% params$genes)
+write.csv(surf_de, file.path(TAB_DIR, "surface_DE_genes_per_contrast.csv"), row.names = FALSE)
+
+# One row per gene: in how many contrasts it is up / down, and where. Ranked
+# by the number of contrasts it is up in, then by its mean log2FC there.
+surf_gene <- surf_de %>% group_by(gene) %>%
+  summarise(n_up = sum(logFC > 0), n_down = sum(logFC < 0),
+            up_in = paste(contrast[logFC > 0], collapse = ", "), down_in = paste(contrast[logFC < 0], collapse = ", "),
+            mean_logFC_up = ifelse(any(logFC > 0), mean(logFC[logFC > 0]), NA_real_), min_FDR = min(FDR), .groups = "drop") %>%
+  left_join(surf, by = "gene") %>% left_join(gene_to_adt, by = "gene") %>%
+  mutate(section1_candidate = gene %in% params$genes) %>%
+  arrange(desc(n_up), desc(mean_logFC_up), n_down)
+write.csv(surf_gene, file.path(TAB_DIR, "surface_DE_genes_summary.csv"), row.names = FALSE)
+DT::datatable(surf_gene %>% mutate(across(c(mean_logFC_up, bordeleau_pct_AML), ~ round(.x, 2)), min_FDR = signif(min_FDR, 3)),
+              rownames = FALSE, filter = "top", extensions = "Buttons",
+              options = list(pageLength = 20, scrollX = TRUE, dom = "Bfrtip", buttons = "csv"),
+              caption = "Surface-protein DE genes, one row per gene (ranked by contrasts up in AML)")
+```
+
+```{r surface-volcano, fig.height=12, fig.width=13}
+# Script 50's volcanoes redrawn with only the surface-protein genes
+# highlighted (significant ones coloured, the 15 strongest by FDR each way
+# labelled); all other genes grey.
+vol_surf <- function(d, title) {
+  d <- d %>% mutate(col = case_when(sig & surface & logFC > 0 ~ "surface, up in AML", sig & surface & logFC < 0 ~ "surface, down in AML",
+                                    TRUE ~ "other"))
+  lab <- d %>% filter(col != "other") %>% group_by(col) %>% slice_min(FDR, n = 15, with_ties = FALSE) %>% ungroup()
+  ggplot(d %>% arrange(col != "other"), aes(logFC, -log10(FDR), colour = col)) + geom_point(size = 0.6, alpha = 0.7) +
+    geom_text_repel(data = lab, aes(label = gene), size = 2.8, max.overlaps = 60, colour = "black") +
+    scale_colour_manual(values = c(`surface, up in AML` = "firebrick3", `surface, down in AML` = "steelblue4", other = "grey80")) +
+    geom_vline(xintercept = c(-1, 1) * params$logfc_cutoff, linetype = 3) + geom_hline(yintercept = -log10(params$fdr_cutoff), linetype = 3) +
+    labs(title = title, x = "log2 fold change (AML group / normal reference)", y = "-log10 FDR", colour = NULL)
+}
+wrap_plots(imap(de, ~ vol_surf(de_all %>% filter(contrast == .y), contrast_lab[[.y]])), ncol = 2) + plot_layout(guides = "collect")
+```
+
+```{r surface-heatmap, fig.height=11, fig.width=8}
+# log2FC of the surface genes up in AML in at least one contrast, across all
+# four contrasts (blank = not tested there; dot = significant there). At
+# most 60 rows, in the ranking above, so the shared genes come first.
+show_genes <- surf_gene %>% filter(n_up >= 1) %>% slice_head(n = 60) %>% pull(gene)
+hm <- de_all %>% filter(gene %in% show_genes) %>%
+  mutate(gene = factor(gene, levels = rev(show_genes)), comparison = factor(contrast_lab[as.character(contrast)], levels = contrast_lab))
+ggplot(hm, aes(comparison, gene, fill = pmax(pmin(logFC, 4), -4))) + geom_tile(colour = "white") +
+  geom_point(data = hm %>% filter(sig), size = 1, colour = "black") +
+  scale_fill_gradient2(low = "#2166AC", mid = "white", high = "#B2182B", limits = c(-4, 4), name = "log2FC") +
+  labs(x = NULL, y = NULL, title = "Surface-protein genes up in AML (dot = significant)") +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1), axis.text.y = element_text(size = 7))
+```
+
+```{r surface-heatmap-clustered, fig.height=11, fig.width=8}
+# The same heatmap with the genes clustered (comparisons keep their order):
+# hierarchical clustering (Euclidean, complete linkage) of the genes' capped
+# log2FC across the four comparisons. "Not tested" counts as 0 (no change)
+# for the clustering only; it stays blank in the plot.
+fc_mat <- hm %>% transmute(gene = as.character(gene), comparison, fc = pmax(pmin(logFC, 4), -4)) %>%
+  pivot_wider(names_from = comparison, values_from = fc) %>% column_to_rownames("gene") %>% as.matrix()
+fc_mat[is.na(fc_mat)] <- 0
+gene_order <- rownames(fc_mat)[hclust(dist(fc_mat))$order]
+ggplot(hm %>% mutate(gene = factor(as.character(gene), levels = rev(gene_order))),
+       aes(comparison, gene, fill = pmax(pmin(logFC, 4), -4))) + geom_tile(colour = "white") +
+  geom_point(data = hm %>% filter(sig) %>% mutate(gene = factor(as.character(gene), levels = rev(gene_order))), size = 1, colour = "black") +
+  scale_fill_gradient2(low = "#2166AC", mid = "white", high = "#B2182B", limits = c(-4, 4), name = "log2FC") +
+  labs(x = NULL, y = NULL, title = "Surface-protein genes up in AML, genes clustered (dot = significant)") +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1), axis.text.y = element_text(size = 7))
+```
+
+# 3. CITE-seq antibodies vs the matching normal state
+
+Script 50's CITE-seq marker test compares each marker group with **the other four
+together**. An antibody that is high in, for example, both TP53 HSC and FLT3 HSC is
+then compared against a "rest" that contains the other high group, so it can look
+unremarkable. Here every antibody (isotypes left out, uncapped DSB) is tested in each
+AML group **against its matching normal state**, the same pairs as the RNA pseudobulk:
+
+- TP53 HSC and FLT3 HSC vs normal HSC;
+- FLT3 GMP and KRAS GMP vs normal GMP (normal-donor cells annotated Early or Late GMP,
+  as defined in script 50);
+- plus TP53 HSC and FLT3 HSC **pooled** vs normal HSC.
+
+The AML groups use only cells from donors of the matching genotype, as in script 50.
+
+Three numbers are reported per antibody and comparison:
+
+- **AUC** (cell level): the probability that a random AML cell has a higher DSB than a
+  random normal cell. 0.5 means no difference.
+- **delta** (donor level): the mean of the AML donors' median DSB minus the mean of
+  the normal donors' median DSB. Each donor x group needs at least
+  `r params$pb_min_cells` cells.
+- **donor FDR**: limma on those donor medians. With 2-5 donors per side this test is
+  weak, so it is shown as support, not used as a filter.
+
+An antibody is **up** in a comparison at AUC >= `r params$auc_min` and delta >=
+`r params$delta_min`. The normal side is **low** when its median DSB is below
+`r params$normal_low_max`. The candidates are the antibodies up in at least two AML
+groups, or up in the pooled HSC comparison.
+
+```{r cite-groups}
+# Cells per comparison group: the genotype-matched marker groups from script
+# 50 (pb_group) and the normal GMP reference rebuilt with script 50's rule
+# (normal-donor Early/Late GMP cells not already in normal HSC). Only cells
+# with ADT values.
+cg <- um %>% filter(cell %in% colnames(dsb_all)) %>%
+  mutate(cite_group = case_when(pb_group %in% c(aml_groups, "normal HSC") ~ pb_group,
+                                category == "Normal" & celltype %in% c("Early GMP", "Late GMP") ~ "normal GMP",
+                                TRUE ~ NA_character_)) %>%
+  filter(!is.na(cite_group)) %>% mutate(sample = paste(cite_group, donor, sep = "||"))
+
+# Isotype controls are left out (same regex as script 50).
+ISOTYPE <- "^((Mouse|Rat|Armenian)[-_].*Ig.*|IgG[-_]Fc)$"
+adt_keep <- rownames(dsb_all)[!grepl(ISOTYPE, rownames(dsb_all))]
+X <- dsb_all[adt_keep, cg$cell, drop = FALSE]
+
+# Donor x group samples and their median DSB per antibody.
+samp <- cg %>% count(sample, cite_group, donor, name = "n_cells") %>% mutate(used = n_cells >= params$pb_min_cells)
+med <- sapply(samp$sample, function(s) apply(X[, cg$sample == s, drop = FALSE], 1, median))
+knitr::kable(samp %>% group_by(group = cite_group) %>%
+               summarise(donors_used = sum(used), cells_used = sum(n_cells[used]), donors_dropped = sum(!used), .groups = "drop"),
+             caption = sprintf("Cells with ADT values per comparison group (donor needs >= %d cells)", params$pb_min_cells))
+```
+
+```{r cite-test}
+# One comparison: AML group(s) vs reference, using the donors that pass the
+# cell floor on both sides.
+cite_vs_normal <- function(aml, ref) {
+  sa <- samp %>% filter(used, cite_group %in% aml); sr <- samp %>% filter(used, cite_group == ref)
+  ia <- cg$sample %in% sa$sample; ir <- cg$sample %in% sr$sample
+  Xc <- X[, ia | ir, drop = FALSE]; a <- ia[ia | ir]; na <- sum(a); nr <- sum(!a)
+  # Cell-level AUC from ranks (Mann-Whitney U / (n1 n2)), the same
+  # quantity as in script 50's wilcox_ovr, here AML vs normal only.
+  rk <- t(apply(Xc, 1, rank))
+  auc <- (rowSums(rk[, a, drop = FALSE]) - na * (na + 1) / 2) / (na * nr)
+  ma <- med[, sa$sample, drop = FALSE]; mr <- med[, sr$sample, drop = FALSE]
+  res <- tibble(adt = rownames(Xc), auc = unname(auc), delta = rowMeans(ma) - rowMeans(mr),
+                aml_median = apply(Xc[, a, drop = FALSE], 1, median), ref_median = apply(Xc[, !a, drop = FALSE], 1, median),
+                # How many AML donors sit above every normal donor: a
+                # consistency check that does not depend on the p value.
+                aml_donors_above_all_ref = rowSums(ma > apply(mr, 1, max)), aml_donors = ncol(ma), ref_donors = ncol(mr),
+                aml_cells = na, ref_cells = nr)
+  # Donor-level limma on the medians (DSB is already on a log-like scale,
+  # so no voom); needs >= 2 donors per side.
+  if (ncol(ma) >= 2 && ncol(mr) >= 2) {
+    grp <- factor(c(rep("normal", ncol(mr)), rep("AML", ncol(ma))), levels = c("normal", "AML"))
+    tt <- topTable(eBayes(lmFit(cbind(mr, ma), model.matrix(~ grp)), robust = TRUE), coef = "grpAML", number = Inf, sort.by = "none")
+    res$donor_FDR <- tt[res$adt, "adj.P.Val"]
+  } else res$donor_FDR <- NA_real_
+  res
+}
+
+# The four group comparisons plus the pooled HSC one.
+comparisons <- c(map(setNames(aml_groups, aml_groups), ~ list(aml = .x, ref = ref_of[[.x]])),
+                 list(`AML HSC pooled` = list(aml = c("TP53 HSC", "FLT3 HSC"), ref = "normal HSC")))
+cite_res <- imap_dfr(comparisons, ~ cite_vs_normal(.x$aml, .x$ref) %>% mutate(comparison = .y, reference = .x$ref)) %>%
+  mutate(up = auc >= params$auc_min & delta >= params$delta_min, ref_low = ref_median < params$normal_low_max) %>%
+  left_join(adt_to_gene, by = "adt")
+write.csv(cite_res, file.path(TAB_DIR, "cite_vs_normal_all.csv"), row.names = FALSE)
+knitr::kable(cite_res %>% group_by(comparison) %>% summarise(antibodies = n(), up = sum(up), up_and_normal_low = sum(up & ref_low), .groups = "drop"),
+             caption = sprintf("Antibodies up vs the matching normal state (AUC >= %g, delta >= %g DSB)", params$auc_min, params$delta_min))
+```
+
+```{r cite-candidates}
+# Script 50's one-vs-rest CITE markers (significant, positive), to show which
+# candidates that test already found and which it missed.
+s50 <- read.csv(file.path(params$r50_dir, "tables", "named_group_cite_markers.csv")) %>%
+  filter(padj < 0.05, delta_dsb > 0) %>% group_by(adt) %>% summarise(script50_marker_of = paste(group, collapse = ", "), .groups = "drop")
+
+# One row per antibody: in how many of the four AML groups it is up, the
+# pooled HSC result, the normal medians and the script 50 flag.
+cite_sum <- cite_res %>% filter(comparison %in% aml_groups) %>% group_by(adt, gene) %>%
+  summarise(n_groups_up = sum(up), groups_up = paste(comparison[up], collapse = ", "),
+            n_up_normal_low = sum(up & ref_low), mean_delta_up = ifelse(any(up), mean(delta[up]), NA_real_),
+            max_auc = max(auc), .groups = "drop") %>%
+  left_join(cite_res %>% filter(comparison == "AML HSC pooled") %>%
+              transmute(adt, pooled_HSC_up = up, pooled_HSC_auc = auc, pooled_HSC_delta = delta, pooled_HSC_donor_FDR = donor_FDR,
+                        normal_HSC_median = ref_median), by = "adt") %>%
+  left_join(cite_res %>% filter(comparison == "FLT3 GMP") %>% transmute(adt, normal_GMP_median = ref_median), by = "adt") %>%
+  left_join(s50, by = "adt") %>%
+  mutate(section1_candidate = adt %in% params$cite, new_vs_script50 = is.na(script50_marker_of))
+cite_cand <- cite_sum %>% filter(n_groups_up >= 2 | pooled_HSC_up) %>% arrange(desc(n_groups_up), desc(n_up_normal_low), desc(mean_delta_up))
+write.csv(cite_sum, file.path(TAB_DIR, "cite_vs_normal_summary.csv"), row.names = FALSE)
+write.csv(cite_cand, file.path(TAB_DIR, "cite_shared_candidates.csv"), row.names = FALSE)
+
+knitr::kable(cite_cand %>% transmute(adt, gene, n_groups_up, groups_up, n_up_normal_low, mean_delta_up = round(mean_delta_up, 2),
+                                     pooled_HSC_up, pooled_HSC_auc = round(pooled_HSC_auc, 2),
+                                     normal_HSC_median = round(normal_HSC_median, 2), normal_GMP_median = round(normal_GMP_median, 2),
+                                     script50_marker_of, section1_candidate),
+             caption = "Candidate antibodies: up in >= 2 AML groups vs normal, or up in pooled AML HSC vs normal HSC")
+```
+
+```{r cite-heatmap, fig.height=10, fig.width=8}
+# Delta (donor level) of the candidate antibodies in every comparison: dot =
+# up; filled dot = up and the normal side is low. Rows in candidate order.
+hm <- cite_res %>% filter(adt %in% cite_cand$adt) %>%
+  mutate(adt = factor(adt, levels = rev(cite_cand$adt)),
+         comparison = factor(comparison, levels = names(comparisons),
+                             labels = c(contrast_lab[aml_groups], "AML HSC pooled vs normal HSC")))
+ggplot(hm, aes(comparison, adt, fill = pmax(pmin(delta, 2), -2))) + geom_tile(colour = "white") +
+  geom_point(data = hm %>% filter(up), aes(shape = ref_low), size = 1.6) +
+  scale_shape_manual(values = c(`TRUE` = 16, `FALSE` = 1), labels = c(`TRUE` = "up, normal low", `FALSE` = "up, normal not low"), name = NULL) +
+  scale_fill_gradient2(low = "#2166AC", mid = "white", high = "#B2182B", limits = c(-2, 2), name = "delta DSB\n(donor medians)") +
+  labs(x = NULL, y = NULL, title = "Candidate antibodies vs the matching normal state") +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+```
+
+```{r cite-all-table}
+# Every antibody and comparison, searchable, for checking any other marker.
+DT::datatable(cite_res %>% mutate(across(c(auc, delta, aml_median, ref_median), ~ round(.x, 2)), donor_FDR = signif(donor_FDR, 3)) %>%
+                select(comparison, adt, gene, up, ref_low, auc, delta, aml_median, ref_median, aml_donors_above_all_ref, aml_donors, ref_donors, donor_FDR),
+              rownames = FALSE, filter = "top", options = list(pageLength = 15, scrollX = TRUE),
+              caption = "All antibodies, all comparisons vs the matching normal state")
+```
+
+# 4. Candidates across the haematopoietic hierarchy, per patient
+
+There is one dot plot per candidate, covering **every annotated cell of the cohort**
+(the whole marrow, not only the stem/progenitor compartment):
+
+- **columns:** broad cell types in hierarchy order. The coloured strip underneath uses
+  the shared cell type palette.
+- **rows:** donors, grouped by oncoprint genotype group, in oncoprint order.
+- **dot size:** % of the donor's cells of that type with any signal (RNA > 0, DSB > 0,
+  isoform count > 0).
+- **dot colour:** mean log-normalised RNA, mean DSB, or isoform CPM. Isoform CPM is
+  summed counts over the summed isoform library of those cells, because per-cell
+  isoform counts are too sparse for a mean. Colours stop at the panel's 99th
+  percentile, so one extreme dot does not flatten the rest.
+- A donor x cell type with fewer than `r params$dot_min_cells` cells has no dot.
+
+The candidates are the section 1 genes and antibodies, plus the top
+`r params$n_dot_examples` of each modality:
+
+- **RNA:** surface DE genes from section 2, ranked by the number of contrasts they are
+  up in;
+- **CITE-seq:** the shared antibody candidates from section 3;
+- **isoforms:** script 51's AML-only novel isoforms of surface genes, ranked by CPM.
+
+```{r dot-select}
+# Features shown per modality: the section 1 candidates first, then the top
+# n_dot_examples from sections 2 / 3 and script 51 (section 1 ones not
+# repeated). Script 51's surface table is already ranked by expression.
+sel_rna  <- c(params$genes, head(setdiff(surf_gene$gene[surf_gene$n_up >= 1], params$genes), params$n_dot_examples))
+sel_cite <- c(params$cite, head(setdiff(cite_cand$adt, params$cite), params$n_dot_examples))
+iso_sel  <- read.csv(params$iso_surface_table) %>% arrange(rank) %>% slice_head(n = params$n_dot_examples) %>%
+  mutate(label = sprintf("%s (%s)", gene_name, merged_id))
+knitr::kable(bind_rows(tibble(modality = "RNA", feature = sel_rna, source = ifelse(sel_rna %in% params$genes, "section 1", "section 2")),
+                       tibble(modality = "CITE-seq", feature = sel_cite, source = ifelse(sel_cite %in% params$cite, "section 1", "section 3")),
+                       tibble(modality = "isoform", feature = iso_sel$label, source = "script 51")),
+             caption = "Features in the dot plots")
+```
+
+```{r dot-cells}
+# Every annotated cell of the cohort with its donor and broad cell type, from
+# script 50's cohort table (donors already filtered there), and the donor
+# order / genotype groups from script 50's donor table.
+md_all <- readRDS(file.path(params$r50_dir, "cache", "cohort_cells_md.rds")) %>%
+  transmute(cell, donor = as.character(donor), celltype, genotype_group = as.character(genotype_group))
+dm <- readRDS(file.path(params$r50_dir, "cache", "cohort_donor_meta.rds"))
+ct_levels <- levels(droplevels(md_all$celltype))
+celltype_cols <- check_palette(as.character(md_all$celltype))
+geno_levels <- c("Normal", "TP53", "FLT3", "KRAS/NRAS", "Other")
+stopifnot(all(md_all$genotype_group %in% geno_levels), setequal(dm$donor_order, unique(md_all$donor)))
+
+# Per feature x donor x cell type: cells, % with signal and a value. M is
+# features x cells. "mean" = mean over the cells; "cpm" = summed counts over
+# the summed library (lib = per-cell library size). Groups are summed with a
+# sparse indicator matrix, as in script 50's pseudobulk.
+dot_summary <- function(M, value = c("mean", "cpm"), lib = NULL) {
+  value <- match.arg(value)
+  ct <- md_all[match(colnames(M), md_all$cell), ] %>% mutate(key = paste(donor, celltype, sep = "||"))
+  K <- Matrix::sparse.model.matrix(~ 0 + k, data.frame(k = factor(ct$key))); colnames(K) <- sub("^k", "", colnames(K))
+  n <- Matrix::colSums(K)
+  S <- as.matrix(M %*% K)
+  # (M > 0) * 1 turns the logical (sparse or dense) matrix into a numeric
+  # one that can be multiplied.
+  P <- as.matrix(((M > 0) * 1) %*% K)
+  V <- if (value == "mean") sweep(S, 2, n, "/") else sweep(S, 2, as.numeric(Matrix::crossprod(K, lib)), "/") * 1e6
+  tibble(feature = rep(rownames(M), times = ncol(S)), key = rep(colnames(S), each = nrow(S)),
+         n_cells = rep(n, each = nrow(S)), pct = as.vector(sweep(P, 2, n, "/")) * 100, value = as.vector(V)) %>%
+    filter(n_cells >= params$dot_min_cells) %>%
+    separate(key, c("donor", "celltype"), sep = "\\|\\|") %>%
+    left_join(md_all %>% distinct(donor, genotype_group), by = "donor") %>%
+    mutate(donor = factor(donor, levels = rev(dm$donor_order)), celltype = factor(celltype, levels = ct_levels),
+           genotype_group = factor(genotype_group, levels = geno_levels))
+}
+```
+
+```{r dot-rna}
+# RNA for all cell types from script 46's joint LK1-6 object (1.3 GB, read
+# once and freed). Log-normalised "data" layer as for the stem/progenitor
+# object; if the layers are split per run they are joined first, and if
+# there is no data layer the same LogNormalize (counts / library x 1e4,
+# log1p) is computed for the selected genes only.
+joint <- readRDS(file.path(params$joint_cache, "joint_LK1-6_harmony.rds"))
+rna_cells <- intersect(md_all$cell, colnames(joint))
+cat(sprintf("%s of %s cohort cells are in the joint object\n", comma(length(rna_cells)), comma(nrow(md_all))))
+# Genes read: the dot plot candidates plus the RNA side of the comparison
+# pairs (CD33, IL3RA).
+rna_genes <- union(sel_rna, map_chr(params$compare_pairs, "rna"))
+missing_genes <- setdiff(rna_genes, rownames(joint[["RNA"]]))
+if (length(missing_genes) > 0) stop("Genes not in the joint object: ", paste(missing_genes, collapse = ", "))
+if (length(Layers(joint[["RNA"]], search = "data")) > 1 || length(Layers(joint[["RNA"]], search = "counts")) > 1)
+  joint[["RNA"]] <- JoinLayers(joint[["RNA"]])
+rna <- if ("data" %in% Layers(joint[["RNA"]])) {
+  LayerData(joint, assay = "RNA", layer = "data")[rna_genes, rna_cells, drop = FALSE]
+} else {
+  cnt <- LayerData(joint, assay = "RNA", layer = "counts")[, rna_cells]
+  # Dense for the few selected genes only; base sweep() is not reliable on
+  # sparse Matrix objects.
+  log1p(sweep(as.matrix(cnt[rna_genes, , drop = FALSE]), 2, Matrix::colSums(cnt), "/") * 1e4)
+}
+rm(joint); invisible(gc(verbose = FALSE))
+dot_rna <- dot_summary(rna, "mean")
+```
+
+```{r dot-cite}
+# Uncapped per-run DSB for all cell types (the section 1 matrix only covers
+# the compartment), selected antibodies plus the CITE side of the comparison
+# pairs (CD33, CD123). A missing antibody stops the render.
+cite_abs <- union(sel_cite, map_chr(params$compare_pairs, "cite"))
+dsb_wm <- do.call(cbind, map(paste0("LK", 1:6), function(r) {
+  x <- readRDS(file.path(params$dsb_cache, paste0("slim_", r, ".rds")))
+  missing_adt <- setdiff(cite_abs, rownames(x$dsb))
+  if (length(missing_adt) > 0) stop(r, ": antibodies not in the DSB matrix: ", paste(missing_adt, collapse = ", "))
+  as.matrix(x$dsb[cite_abs, intersect(colnames(x$dsb), md_all$cell), drop = FALSE])
+}))
+dot_cite <- dot_summary(dsb_wm, "mean")
+```
+
+```{r dot-iso}
+# Isoform counts for the selected isoforms over all cells, from script 46's
+# full matrix. As in script 51, the matrix is copied to local disk and its
+# size checked before reading (the network mount has dropped mid-read). The
+# library is the per-cell sum over all isoforms except UTR-only ones (script
+# 51's definition). Only the selected rows and the library are cached, keyed
+# by the isoform ids, so re-renders skip the 2-step read.
+ISO_PATH <- file.path(OUT_DIR, "cache_dot_isoforms.rds")
+iso_key <- sort(iso_sel$merged_id)
+I <- if (file.exists(ISO_PATH)) readRDS(ISO_PATH) else NULL
+if (is.null(I) || !identical(I$key, iso_key)) {
+  src <- file.path(params$iso_cache, "isoform_counts_all.rds"); local_rds <- tempfile(fileext = ".rds")
+  stopifnot(file.copy(src, local_rds), file.size(local_rds) == file.size(src))
+  counts_all <- readRDS(local_rds); unlink(local_rds)
+  iso_class <- fread(file.path(params$iso_dir, "isoform_classification.tsv.gz"))
+  stopifnot(all(iso_key %in% rownames(counts_all)))
+  keep_iso <- rownames(counts_all) %in% iso_class$merged_id[iso_class$category != "UTR"]
+  cells_iso <- intersect(md_all$cell, colnames(counts_all))
+  I <- list(key = iso_key, counts = counts_all[iso_key, cells_iso, drop = FALSE],
+            lib = Matrix::colSums(counts_all[keep_iso, cells_iso, drop = FALSE]))
+  rm(counts_all); invisible(gc(verbose = FALSE))
+  saveRDS(I, ISO_PATH)
+}
+# Rows renamed to "gene (isoform id)" for the panel titles.
+iso_counts <- I$counts[iso_sel$merged_id, , drop = FALSE]; rownames(iso_counts) <- iso_sel$label
+dot_iso <- dot_summary(iso_counts, "cpm", lib = I$lib)
+cat(sprintf("%s of %s cohort cells have isoform data\n", comma(ncol(iso_counts)), comma(nrow(md_all))))
+
+write.csv(bind_rows(dot_rna %>% mutate(modality = "RNA"), dot_cite %>% mutate(modality = "CITE (DSB)"), dot_iso %>% mutate(modality = "isoform (CPM)")),
+          file.path(TAB_DIR, "dotplot_feature_donor_celltype.csv"), row.names = FALSE)
+```
+
+```{r dot-helper}
+# One panel: donors (rows, grouped by genotype) x cell types (columns), with
+# a cell type colour strip underneath. Colour stops at the panel's 99th
+# percentile (oob = squish). RNA uses the grey -> red ramp of script 50's
+# marker UMAPs, CITE viridis (as section 1), isoforms plasma.
+# title: panel title, the feature name unless given.
+dot_panel <- function(d, f, modality, value_lab, title = f) {
+  d <- d %>% filter(feature == f)
+  hi <- quantile(d$value, 0.99, na.rm = TRUE)
+  col_scale <- switch(modality,
+    rna  = scale_colour_gradientn(colours = c("grey88", "#FEE08B", "#F46D43", "#A50026"), limits = c(0, hi), oob = squish, name = value_lab),
+    cite = scale_colour_viridis_c(option = "D", limits = c(NA, hi), oob = squish, name = value_lab),
+    iso  = scale_colour_viridis_c(option = "C", end = 0.9, limits = c(0, hi), oob = squish, name = value_lab))
+  # Dot size: 0-100% for RNA and CITE. Isoforms are detected in few cells
+  # (rarely > 10%), so their scale stops at 20% (larger values drawn as 20%)
+  # with breaks 5 / 10 / >= 20, so the differences at low % stay visible.
+  size_scale <- if (modality == "iso")
+    scale_size_area(max_size = 3.5, limits = c(0, 20), breaks = c(5, 10, 20), labels = c("5", "10", "≥ 20"), oob = squish, name = "% cells")
+  else scale_size_area(max_size = 3.5, limits = c(0, 100), breaks = c(10, 50, 100), name = "% cells")
+  p <- ggplot(d, aes(celltype, donor)) + geom_point(aes(size = pct, colour = value)) +
+    facet_grid(genotype_group ~ ., scales = "free_y", space = "free_y", switch = "y") +
+    scale_x_discrete(drop = FALSE) + size_scale +
+    col_scale + labs(title = title, x = NULL, y = NULL) +
+    theme(axis.text.x = element_blank(), axis.ticks.x = element_blank(), axis.text.y = element_text(size = 6),
+          strip.placement = "outside", strip.text.y.left = element_text(angle = 0, size = 7),
+          panel.spacing = unit(1, "pt"), plot.title = element_text(face = "bold", size = 11),
+          legend.key.size = unit(0.3, "cm"), legend.text = element_text(size = 7), legend.title = element_text(size = 8))
+  strip <- ggplot(tibble(celltype = factor(ct_levels, levels = ct_levels)), aes(celltype, 1, fill = celltype)) + geom_tile() +
+    scale_fill_manual(values = celltype_cols, guide = "none") + scale_x_discrete(drop = FALSE) + theme_void() +
+    theme(axis.text.x = element_text(angle = 60, hjust = 1, vjust = 1, size = 7))
+  p / strip + plot_layout(heights = c(1, 0.025))
+}
+```
+
+## CD33 and CD123: RNA vs CITE-seq
+
+Each row is one marker: gene expression on the left, the antibody on the right, with the
+same donors and cell types. CD123 is encoded by **IL3RA**. The two sides show different
+things: RNA shows whether the gene is transcribed, and CITE-seq shows protein on the cell
+surface. A donor without ADT data has no row in the CITE-seq panel.
+
+```{r dot-plot-compare, fig.height=6 * length(params$compare_pairs), fig.width=16}
+# For each pair, the RNA panel and the CITE-seq panel next to each other,
+# drawn with the same helper as the sections below (colours capped at each
+# panel's 99th percentile).
+wrap_plots(unlist(imap(params$compare_pairs, function(p, nm) list(
+  dot_panel(dot_rna, p[["rna"]], "rna", "mean\nlog-norm", title = sprintf("%s - RNA (%s)", nm, p[["rna"]])),
+  dot_panel(dot_cite, p[["cite"]], "cite", "mean DSB", title = sprintf("%s - CITE-seq", nm)))), recursive = FALSE), ncol = 2)
+```
+
+## RNA
+
+```{r dot-plot-rna, fig.height=ceiling(length(sel_rna) / 2) * 6, fig.width=16}
+wrap_plots(map(sel_rna, ~ dot_panel(dot_rna, .x, "rna", "mean\nlog-norm")), ncol = 2)
+```
+
+## CITE-seq
+
+```{r dot-plot-cite, fig.height=ceiling(length(sel_cite) / 2) * 6, fig.width=16}
+wrap_plots(map(sel_cite, ~ dot_panel(dot_cite, .x, "cite", "mean DSB")), ncol = 2)
+```
+
+## Novel isoforms (surface genes)
+
+```{r dot-plot-iso, fig.height=ceiling(nrow(iso_sel) / 2) * 6, fig.width=16}
+wrap_plots(map(iso_sel$label, ~ dot_panel(dot_iso, .x, "iso", "CPM")), ncol = 2)
+```
+
+```{r session}
+sessionInfo()
+```

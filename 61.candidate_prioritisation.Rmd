@@ -1,0 +1,870 @@
+---
+title: "Candidate prioritisation: one score per gene"
+subtitle: "Script 50's AML groups vs normal, penetrance, absence from normal mature cells, surface, AML-only isoforms; Bordeleau 2024 clinical antigens as positive controls"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  # Script 50's output folder: pseudobulk DE (volcanoes), named groups and
+  # cohort tables are read from here, never re-derived.
+  r50_dir: "../results/report_261009"
+  # Per-run slim RNA objects (raw counts, all cells of each run), read one at
+  # a time for the detection summaries (as script 48's safety panel).
+  slim_dir: "../results/joint_umap/cache"
+  runs: !r paste0("LK", 1:6)
+  protein_db: "../proteome/protein_db"
+  # Script 51's AML-only novel isoforms (present in >= 1 AML group, 0 counts
+  # in every normal-donor cell), before its surface filter. Script 50.1 uses
+  # the surface-filtered subset of this same table.
+  iso_table: "../results/novel_isoforms_surface/tables/aml_only_novel_isoforms.csv"
+  # Bordeleau et al. 2024 (Cell Reports, PMID 38838225), Table S3 sheet
+  # "AML": antigens targeted by therapeutic antibodies that entered clinical
+  # testing in AML. Used as positive controls.
+  bordeleau_trials: "../proteome/protein_db/downloads/Bordeleau2024/mmc4.xlsx"
+  # Bordeleau 2024 Table S4 (mmc5): its transcriptome sheets ("Trans ...")
+  # carry the gene-level SPAT score of every gene with SPAT >= 8, whether or
+  # not the protein was detected by their mass spectrometry. The protein db's
+  # SPAT column only covers MS-detected proteins (build_protein_db.R reads it
+  # from the MaxQuant output), so it misses e.g. CD274 (SPAT 10).
+  bordeleau_spat: "../proteome/protein_db/downloads/Bordeleau2024/mmc5.xlsx"
+  out_dir: "../results/candidate_prioritisation"
+  # HBDN498-TP53 = B-ALL; AWEI486 = removed from the cohort; MOLM13 = cell
+  # line; normal-CD34-01 = CD34-depleted, not whole marrow.
+  exclude_donors: !r c("HBDN498-TP53", "AWEI486", "MOLM13", "normal-CD34-01")
+  expected_normals: !r c("normal-01", "normal-02", "HBDN557", "HBDN619", "HBDN601")
+  # Significance rule of script 50 (only used to count contrasts a gene is
+  # up in; the score itself uses the moderated t).
+  fdr_cutoff: 0.05
+  logfc_cutoff: 1
+  # Surface: Bordeleau SPAT score > spat_min, as in scripts 50.1 and 51.
+  spat_min: 8
+  # A donor x AML group enters the penetrance with this many cells (script
+  # 50's pseudobulk floor); a normal mature cell type enters the absence
+  # term with this many cells pooled over the normal donors (script 48's
+  # safety_min_cells).
+  pb_min_cells: 10
+  mature_min_cells: 20
+  # Weights of the five score components. Isoform is deliberately low;
+  # section 6 shows the ranking with isoform at 0 and at 1.
+  # Specificity and breadth (section 6, pattern across contrasts) are
+  # computed for every gene but enter the main score at weight 0, so the
+  # ranking is unchanged by them; section 7 ranks with each at weight 1.
+  # normal_breadth (median % normal mature cells, section 3) is likewise at
+  # weight 0 here and adjustable in the app.
+  weights: !r c(target = 1, penetrance = 1, absence = 1, surface = 1, isoform = 0.25, specificity = 0, breadth = 0, normal_breadth = 0)
+  # normal_breadth context: a mature cell type counts as "expressing" a gene
+  # when at least this % of its cells have a count (reported, not scored).
+  normal_breadth_pct: 5
+  # Tau needs at least this many contrasts with a tested gene to be read;
+  # with fewer it is set to NA and the specificity component to 0.
+  tau_min_contrasts: 2
+  n_pattern: 10
+  # Genes shown in the component heatmap and labelled in the ranking plot.
+  n_top: 40
+  n_label: 20
+  rebuild: FALSE
+---
+
+```{r setup, include=FALSE}
+# Same conventions as scripts 50 and 50.1: every figure is a PNG in the HTML
+# and a PDF in the shared figure folder, here with the prefix "61_".
+PDF_DIR <- "../results/figures/pdfs"
+dir.create(PDF_DIR, recursive = TRUE, showWarnings = FALSE)
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 7, dev = c("png", "pdf"), dpi = 150,
+                      fig.path = file.path(PDF_DIR, "61_"))
+
+# Packages: Seurat/SeuratObject only to read the counts layer of the slim
+# objects; Matrix for the sparse group sums; readxl for the Bordeleau table;
+# tidyverse pieces, ggrepel and patchwork for the figures; DT for the tables.
+suppressPackageStartupMessages({
+  library(Seurat); library(SeuratObject); library(Matrix)
+  library(dplyr); library(tidyr); library(tibble); library(purrr); library(stringr)
+  library(ggplot2); library(scales); library(patchwork); library(ggrepel)
+  library(data.table); library(DT); library(readxl); library(knitr)
+})
+# data.table is loaded after dplyr and masks dplyr's first(), last() and
+# between(); none of them is called in this report.
+set.seed(1234)
+theme_set(theme_bw(base_size = 12))
+
+# This report's own output folders (script 50's folder is only read).
+OUT_DIR <- params$out_dir; TAB_DIR <- file.path(OUT_DIR, "tables"); CACHE_DIR <- file.path(OUT_DIR, "cache")
+for (d in c(OUT_DIR, TAB_DIR, CACHE_DIR)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+# Shared bespoke cell type palette and lineage_of(), which defines "mature"
+# below (Myeloid / DC, Lymphoid, Erythroid), as in script 48.
+source("lab_archives/7.Benchmarking-cell_type_annotation/00.celltype_palette.R")
+
+# AML groups and their normal references, as in scripts 50 and 50.1.
+AML_GROUPS <- c("TP53 HSC", "FLT3 HSC", "FLT3 GMP", "KRAS GMP")
+MATURE_LINEAGES <- c("Myeloid / DC", "Lymphoid", "Erythroid")
+# Score components, in the order used in every table and figure.
+COMP <- c("target", "penetrance", "absence", "surface", "isoform", "specificity", "breadth", "normal_breadth")
+W <- params$weights
+stopifnot(setequal(names(W), COMP), all(W >= 0), sum(W) > 0)
+W <- W[COMP]
+
+# Surface classes (Bordeleau SPAT only, binary) and their colours.
+tier_levels <- c(sprintf("SPAT > %g", params$spat_min), sprintf("not SPAT > %g", params$spat_min))
+tier_cols <- setNames(c("#D95F02", "grey80"), tier_levels)
+```
+
+```{r legends, include=FALSE}
+# Numbered legends (html_document does not number captions), as in script
+# 57. LEG holds one entry per figure / table; entries whose numbers depend
+# on the results are filled in by the chunk before the figure or table.
+# figcap()/tabcap() stop the render if the document order drifts from
+# FIG_ORDER / TAB_ORDER.
+LEG <- list()
+FIG_ORDER <- c("ranking", "heatmap", "tradeoff", "pattern", "sens-controls")
+TAB_ORDER <- c("target-cells", "mature-cells", "components", "top-table", "controls", "pattern-specific", "pattern-broad", "sensitivity")
+fr <- function(key) paste("Figure", match(key, FIG_ORDER))
+tr <- function(key) paste("Table", match(key, TAB_ORDER))
+fig_n <- 0; tab_n <- 0
+figcap <- function(key) {
+  fig_n <<- fig_n + 1
+  if (!isTRUE(match(key, FIG_ORDER) == fig_n)) stop("Figure order drifted at ", key)
+  sprintf("**Figure %d.** %s", fig_n, paste(LEG[[key]], collapse = " "))
+}
+tabcap <- function(key) {
+  tab_n <<- tab_n + 1
+  if (!isTRUE(match(key, TAB_ORDER) == tab_n)) stop("Table order drifted at ", key)
+  sprintf("**Table %d.** %s", tab_n, paste(LEG[[key]], collapse = " "))
+}
+# DT tables do not render markdown in captions: same numbering, bold as HTML.
+dtcap <- function(key) htmltools::tags$caption(style = "caption-side: top; text-align: left; color: #333;",
+  htmltools::HTML(sub("^\\*\\*(Table [0-9]+\\.)\\*\\*", "<b>\\1</b>", tabcap(key))))
+EXCL <- "Script 50 cohort (HBDN498-TP53, AWEI486, MOLM13 and normal-CD34-01 excluded; 19 donors, 5 normal, 14 AML)."
+```
+
+# Aim
+
+Rank genes as candidate AML targets for follow-up, with one score per gene. The score
+combines five components:
+
+1. **Target (AML vs normal):** the gene is up in an AML stem/progenitor group compared
+   with the matching normal state. These are script 50's pseudobulk contrasts, the
+   ones behind its volcanoes: TP53 HSC and FLT3 HSC vs normal HSC, FLT3 GMP and KRAS GMP
+   vs normal GMP.
+2. **Penetrance:** the fraction of the AML group's cells that express the gene. A
+   target needs to be on most leukaemic cells, not just a few.
+3. **Absence in mature cells:** the gene is not expressed in normal mature blood cells
+   (myeloid/DC, lymphoid, erythroid) of the normal donors, which would be on-target
+   toxicity.
+4. **Surface:** the protein is on the cell surface (Bordeleau 2024 surfaceome, as in
+   scripts 50.1 and 51).
+5. **Isoform (low weight):** the gene has an AML-only novel isoform (script 51, the
+   isoforms script 50.1 shows).
+
+Two further components describe the **pattern across the four contrasts**:
+**specificity** (strongly up in one comparison, not the others; tau index) and
+**breadth** (up in all comparisons, even weakly; minimum t). They are reported and used
+in the sensitivity section and the app, but are at weight 0 in the main score (section 6).
+
+The target and mature populations are those of script 50.1. As positive controls, the
+25 antigens targeted by therapeutic antibodies in AML clinical trials (Bordeleau et al.
+2024, Table S3) are marked on every ranking.
+
+# Conclusions
+
+*To be filled in once the figures have been reviewed.*
+
+# 1. Cohort, groups and mature cell types
+
+```{r load-cohort}
+# Script 50's per-cell tables: the cohort (all annotated cells, whole
+# marrow, donors already filtered) and the named groups with the
+# genotype-matched pb_group (TP53 HSC, FLT3 HSC, FLT3 GMP, KRAS GMP, normal
+# HSC). Read, not re-derived, so the groups are exactly those of scripts 50
+# and 50.1.
+g50 <- readRDS(file.path(params$r50_dir, "cache", "named_group_cells.rds"))
+md_all <- readRDS(file.path(params$r50_dir, "cache", "cohort_cells_md.rds")) %>%
+  mutate(cell = as.character(cell), donor = as.character(donor), celltype = as.character(celltype),
+         genotype_group = as.character(genotype_group))
+
+# Hard checks on the cohort: none of the four excluded samples, exactly the
+# five normals, and every named-group cell in the cohort table. They stop the
+# render rather than letting a wrong cohort into the score.
+stopifnot(!any(md_all$donor %in% params$exclude_donors),
+          setequal(unique(md_all$donor[md_all$category == "Normal"]), params$expected_normals),
+          all(g50$cells$cell %in% md_all$cell))
+
+# Cells per summary unit ("key" = set || group || donor):
+# - target: AML group cells (pb_group, i.e. only donors of the group's
+#   genotype, as in script 50's pseudobulk);
+# - normal reference: normal HSC (pb_group) and normal GMP (normal-donor
+#   Early/Late GMP cells not in normal HSC; script 50's rule, as in 50.1).
+#   Shown in the tables only, not scored;
+# - mature: normal-donor cells of the mature lineages (lineage_of()).
+gc50 <- g50$cells %>% mutate(cell = as.character(cell), donor = as.character(donor), celltype = as.character(celltype),
+                              pb_group = as.character(pb_group))
+keys <- bind_rows(
+  gc50 %>% filter(pb_group %in% AML_GROUPS) %>% transmute(cell, set = "target", group = pb_group, donor),
+  gc50 %>% filter(pb_group == "normal HSC") %>% transmute(cell, set = "normal ref", group = "normal HSC", donor),
+  gc50 %>% filter(category == "Normal", celltype %in% c("Early GMP", "Late GMP"), is.na(pb_group) | pb_group != "normal HSC") %>%
+    transmute(cell, set = "normal ref", group = "normal GMP", donor),
+  md_all %>% filter(category == "Normal", lineage_of(celltype) %in% MATURE_LINEAGES) %>%
+    transmute(cell, set = "mature", group = celltype, donor)) %>%
+  mutate(key = paste(set, group, donor, sep = "||")) %>% arrange(cell)
+# A cell in two units would be counted twice; the sets are disjoint by
+# construction (AML donors / normal stem-progenitor / normal mature).
+stopifnot(!anyDuplicated(keys$cell))
+```
+
+# 2. Expression summaries for every gene
+
+For every gene and every unit (donor x AML group, normal reference, normal donor x
+mature cell type), this section sums the raw RNA counts, counts the cells with at
+least one count, and records the library size. The counts come from the per-run slim
+objects, read one run at a time. The result is cached and only recomputed when the
+cell set changes.
+
+```{r gene-summaries}
+# Per run: counts of the cells in `keys`, summed per unit with a sparse
+# indicator matrix (as script 50's pseudobulk). S = summed counts, P = cells
+# with count > 0, lib = summed library size, n = cells. Cell names are
+# prefixed "LK<n>_" to match script 50's tables; this is what script 48's
+# RenameCells(add.cell.id) does, done on the matrix here to skip the
+# object copy.
+SUM_PATH <- file.path(CACHE_DIR, "gene_unit_summaries.rds")
+sm <- if (file.exists(SUM_PATH) && !params$rebuild) readRDS(SUM_PATH) else NULL
+if (is.null(sm) || !identical(sm$keys, keys[, c("cell", "key")])) {
+  parts <- map(params$runs, function(r) {
+    o <- readRDS(file.path(params$slim_dir, paste0("slim_", r, ".rds")))
+    cnt <- LayerData(o, assay = "RNA", layer = "counts"); rm(o); invisible(gc(verbose = FALSE))
+    colnames(cnt) <- paste(r, colnames(cnt), sep = "_")
+    kr <- keys %>% filter(cell %in% colnames(cnt))
+    cnt <- cnt[, kr$cell, drop = FALSE]
+    # Cell x unit indicator built directly with sparseMatrix(): unlike
+    # sparse.model.matrix() (scripts 48, 50) it also works when a run has
+    # only one unit (LK1 has a single AML group unit and no normal donor).
+    kf <- factor(kr$key)
+    K <- Matrix::sparseMatrix(i = seq_along(kf), j = as.integer(kf), x = 1, dims = c(length(kf), nlevels(kf)),
+                              dimnames = list(NULL, levels(kf)))
+    # (cnt > 0) * 1 turns the logical sparse matrix into a numeric one.
+    list(S = as.matrix(cnt %*% K), P = as.matrix(((cnt > 0) * 1) %*% K),
+         lib = setNames(as.vector(Matrix::colSums(cnt) %*% K), colnames(K)), n = setNames(Matrix::colSums(K), colnames(K)),
+         n_found = nrow(kr))
+  })
+  # Every cell must be found in its run's object.
+  stopifnot(sum(map_dbl(parts, "n_found")) == nrow(keys))
+  # Genes are aligned on the union across runs (zero where a run lacks a
+  # gene), then units with the same key are summed (rowsum on the
+  # transpose), in case a donor appears in more than one run.
+  genes_all <- Reduce(union, map(parts, ~ rownames(.x$S)))
+  pad <- function(M) { out <- matrix(0, length(genes_all), ncol(M), dimnames = list(genes_all, colnames(M))); out[rownames(M), ] <- M; out }
+  comb <- function(slot) { M <- do.call(cbind, map(parts, ~ pad(.x[[slot]]))); t(rowsum(t(M), colnames(M))) }
+  sum_named <- function(v) { x <- unlist(unname(v)); tapply(x, names(x), sum) }
+  sm <- list(keys = keys[, c("cell", "key")], S = comb("S"), P = comb("P"),
+             lib = sum_named(map(parts, "lib")), n = sum_named(map(parts, "n")))
+  rm(parts); invisible(gc(verbose = FALSE))
+  saveRDS(sm, SUM_PATH)
+}
+# One row per unit, columns in the same order as the matrices.
+unit <- tibble(key = colnames(sm$S)) %>% separate(key, c("set", "group", "donor"), sep = "\\|\\|", remove = FALSE) %>%
+  mutate(n = as.numeric(sm$n[key]), lib = as.numeric(sm$lib[key]))
+stopifnot(identical(colnames(sm$S), colnames(sm$P)), !anyNA(unit$n))
+```
+
+```{r unit-tables}
+# Table 1: AML group units (and the normal references) with cells per
+# donor; a unit below pb_min_cells is not used for the penetrance.
+LEG[["target-cells"]] <- c(
+  "Cells behind the target and penetrance components.",
+  "One row per group: AML groups are script 50's genotype-matched groups (TP53 HSC from TP53 donors, FLT3 HSC and FLT3 GMP from FLT3 donors, KRAS GMP from KRAS/NRAS donors).",
+  "Normal HSC (cluster 3, normal donors) and normal GMP (normal-donor Early/Late GMP cells not in normal HSC) are the DE references and are shown for context only.",
+  sprintf("A donor x group unit is used from %d cells (script 50's pseudobulk floor).", params$pb_min_cells), EXCL)
+tab1 <- unit %>% filter(set %in% c("target", "normal ref")) %>% group_by(set, group) %>%
+  summarise(donors_used = sum(n >= params$pb_min_cells), cells_used = sum(n[n >= params$pb_min_cells]),
+            donors_dropped = sum(n < params$pb_min_cells),
+            donors = paste(sprintf("%s (%d)", donor[n >= params$pb_min_cells], n[n >= params$pb_min_cells]), collapse = ", "), .groups = "drop") %>%
+  arrange(set != "target", match(group, c(AML_GROUPS, "normal HSC", "normal GMP")))
+kable(tab1, format.args = list(big.mark = ","), caption = tabcap("target-cells"))
+```
+
+```{r mature-table}
+# Table 2: normal mature cell types, pooled over the five normal donors;
+# types below mature_min_cells are dropped from the absence component.
+mat_ct <- unit %>% filter(set == "mature") %>% group_by(celltype = group) %>%
+  summarise(cells = sum(n), donors = n_distinct(donor), .groups = "drop") %>%
+  mutate(lineage = lineage_of(celltype), used = cells >= params$mature_min_cells) %>%
+  arrange(match(celltype, rev(celltype_order)))
+MATURE_TYPES <- mat_ct$celltype[mat_ct$used]
+LEG[["mature-cells"]] <- c(
+  sprintf("Normal mature cell types used for the absence component (%d of %d types, %s cells).",
+          length(MATURE_TYPES), nrow(mat_ct), comma(sum(mat_ct$cells[mat_ct$used]))),
+  "Mature = BoneMarrowMap broad cell types of the Myeloid / DC, Lymphoid and Erythroid lineages (shared palette's lineage_of(), as in script 48's safety panel); Early Lymphoid and Pro-B count as lymphoid there.",
+  sprintf("Cells from the five normal donors only, pooled per cell type; a type needs >= %d cells. Stromal cells are not included.", params$mature_min_cells),
+  EXCL)
+kable(mat_ct, format.args = list(big.mark = ","), caption = tabcap("mature-cells"))
+```
+
+# 3. Score components
+
+Each component is scaled to 0-1, with 1 the best value for a target. The two continuous
+"presence" components and the absence component are **percentile ranks across all
+scored genes**. That makes them free of units (t statistics, % of cells), so no single
+component dominates because of its scale. Surface and isoform are 0/1.
+
+**Surface** uses Bordeleau et al. 2024 only: 1 when the gene's **SPAT score** is >
+`r params$spat_min` (the cut-off of scripts 50.1 and 51), otherwise 0. SPAT is
+Bordeleau's *predicted* likelihood (0-10) that a gene's protein sits at the cell surface.
+It is a property of the gene, not of a measurement, so it exists whether or not their
+surface mass spectrometry (MS) detected the protein on AML cells. It is read here
+**gene by gene from their Table S4** (`mmc5.xlsx`), which lists every gene with SPAT >= 8.
+
+- **Detection is not required.** The protein db (`proteome/protein_db`) holds SPAT only
+  for proteins their MS detected, so it loses e.g. CD274 / PD-L1 (SPAT 10) and ROR1 (SPAT 9),
+  which are predicted surface but were not detected on AML blasts. Scripts 48, 50.1 and
+  51 use that narrower protein db column.
+- **MS detection is reported, not scored.** `bordeleau_ms_detected` and
+  `bordeleau_pct_AML` (% of their 100 AML specimens with the protein) are in the tables.
+  Section 7 ranks once with surface requiring detection, and the app has the same option.
+- Other studies in the protein db (CSPA, Triana Abseq panel, de Boer plasma-membrane
+  list) are **not** used.
+- The authors used SPAT >= 8, so genes scoring exactly 8 count as not surface here. The
+  cut-off is `spat_min` in the parameters and can be changed in the app.
+- SPAT is not graded into the score: it says how likely the protein is to be at the
+  surface, not how much of it is there.
+
+**Normal breadth** complements absence. Absence takes the **max** % normal mature cells,
+the single worst mature cell type. A gene expressed at a modest level across many
+mature populations has a low max but a large total normal footprint. **Normal breadth**
+is 1 &minus; the percentile rank of the **median** % normal mature cells across the
+`r length(MATURE_TYPES)` mature cell types. The median is only high when at least half the
+types express the gene, and one high type does not move it. A gene in 80% of monocytes
+only has median 0%; a gene in 10% of every mature type has median 10%. So the two
+components penalise different patterns. The number of mature types with >=
+`r params$normal_breadth_pct`% of cells expressing is reported alongside. Normal breadth is
+at weight 0 in the main score; section 7 ranks with it at weight 1, and the app has a
+slider.
+
+```{r components}
+# Target: script 50's pseudobulk DE (limma-voom, AML group vs matching normal
+# state, donors as replicates). Per gene, the best contrast = highest
+# moderated t. t combines effect size and its donor-level support, so a big
+# log2FC resting on one noisy donor scores lower than a consistent one.
+de <- readRDS(file.path(params$r50_dir, "cache", "pseudobulk_DE_vs_normal.rds"))
+stopifnot(setequal(names(de), AML_GROUPS))
+de_g <- bind_rows(de) %>% group_by(gene) %>%
+  summarise(max_t = max(t), best_contrast = contrast[which.max(t)], best_logFC = logFC[which.max(t)], best_FDR = FDR[which.max(t)],
+            n_contrasts_tested = n(),
+            n_contrasts_up = sum(FDR < params$fdr_cutoff & logFC >= params$logfc_cutoff),
+            contrasts_up = paste(contrast[FDR < params$fdr_cutoff & logFC >= params$logfc_cutoff], collapse = ", "), .groups = "drop")
+
+# Penetrance: % of a unit's cells with >= 1 count, median over the group's
+# donors (each donor counts once, so one large donor does not set the
+# value), then the best AML group. FLT3 donors enter both FLT3 groups.
+tu <- unit %>% filter(set == "target", n >= params$pb_min_cells)
+pct_t <- sweep(sm$P[, tu$key, drop = FALSE], 2, tu$n, "/") * 100
+pen_grp <- sapply(AML_GROUPS, function(g) apply(pct_t[, tu$group == g, drop = FALSE], 1, median))
+pen <- tibble(gene = rownames(pen_grp), penetrance = apply(pen_grp, 1, max), best_pen_group = AML_GROUPS[apply(pen_grp, 1, which.max)]) %>%
+  bind_cols(as_tibble(pen_grp) %>% rename_with(~ paste0("pct_", str_replace_all(.x, " ", "_"))))
+
+# Absence: per normal mature cell type (pooled over normal donors), % cells
+# with >= 1 count and CPM (summed counts / summed library). The worst
+# (highest-%) type drives the component.
+mu <- unit %>% filter(set == "mature", group %in% MATURE_TYPES)
+pool_ct <- function(M, denom) sapply(MATURE_TYPES, function(t) { k <- mu$key[mu$group == t]; rowSums(M[, k, drop = FALSE]) / sum(denom[k]) })
+mat_pct <- pool_ct(sm$P, setNames(mu$n, mu$key)) * 100
+mat_cpm <- pool_ct(sm$S, setNames(mu$lib, mu$key)) * 1e6
+mature <- tibble(gene = rownames(mat_pct), mature_max_pct = apply(mat_pct, 1, max),
+                 mature_max_type = MATURE_TYPES[apply(mat_pct, 1, which.max)], mature_max_cpm = apply(mat_cpm, 1, max),
+                 # Normal breadth: median % over the mature types (each type
+                 # counts once), and how many types reach normal_breadth_pct.
+                 mature_median_pct = apply(mat_pct, 1, median),
+                 n_mature_types_expr = rowSums(mat_pct >= params$normal_breadth_pct))
+
+# Normal references (context columns only): pooled % expressing.
+ref_pct <- map_dfc(set_names(c("normal HSC", "normal GMP")), function(g) {
+  k <- unit$key[unit$set == "normal ref" & unit$group == g]; rowSums(sm$P[, k, drop = FALSE]) / sum(unit$n[unit$key %in% k]) * 100 }) %>%
+  rename_with(~ paste0("pct_", str_replace_all(.x, " ", "_"))) %>% mutate(gene = rownames(sm$P))
+
+# Surface: gene-level SPAT from Bordeleau Table S4. Every "Trans ..." sheet
+# (one per AML subgroup) lists the same genes with their SPAT score in the
+# last column, header on row 2 (skip = 1); the sheets are pooled and must
+# agree. A gene absent from all of them has SPAT < 8 or no SPAT: NA here,
+# surface 0.
+spat_sheets <- grep("^Trans ", excel_sheets(params$bordeleau_spat), value = TRUE)
+spat_gene <- map_dfr(spat_sheets, function(s) {
+  d <- suppressMessages(read_excel(params$bordeleau_spat, sheet = s, skip = 1))
+  stopifnot(names(d)[1] == "Gene name", names(d)[ncol(d)] == "SPAT score")
+  tibble(gene = d[[1]], SPAT = suppressWarnings(as.numeric(d[[ncol(d)]])))
+}) %>% filter(!is.na(gene), !is.na(SPAT)) %>%
+  # One gene (PCDHB3) is listed twice per sheet, with SPAT 9 and 10 (two
+  # protein entries); the highest SPAT per gene is kept.
+  group_by(gene) %>% summarise(SPAT = max(SPAT), .groups = "drop")
+
+# Protein db: MS detection (% of Bordeleau's 100 AML specimens with the
+# protein; NA = not detected) and its MS-derived SPAT, plus context columns
+# that do not enter the score. A gene with an MS SPAT but missing from the
+# Table S4 sheets (a handful) keeps its MS SPAT; where both exist they agree.
+pdb_s <- fread(file.path(params$protein_db, "proteome_gene_summary.csv")) %>% as_tibble() %>%
+  transmute(gene, SPAT_ms = suppressWarnings(as.numeric(Bordeleau_SPAT_score)), bordeleau_pct_AML = Bordeleau_surface_pct_AML,
+            bordeleau_class = Bordeleau_AML_surface_class, CSPA_category)
+stopifnot(!anyDuplicated(pdb_s$gene))
+surf <- full_join(spat_gene, pdb_s, by = "gene") %>%
+  mutate(spat_conflict = !is.na(SPAT) & !is.na(SPAT_ms) & SPAT != SPAT_ms,
+         SPAT = coalesce(SPAT, SPAT_ms), bordeleau_ms_detected = !is.na(bordeleau_pct_AML) & bordeleau_pct_AML > 0)
+stopifnot(!any(surf$spat_conflict))
+surf <- surf %>% select(-spat_conflict)
+
+# Isoform: genes with >= 1 AML-only novel isoform in script 51 (present in
+# an AML group, 0 counts in every normal-donor cell).
+iso <- read.csv(params$iso_table)
+iso_g <- iso %>% group_by(gene = gene_name) %>%
+  summarise(n_aml_only_isoforms = n(), best_isoform = merged_id[which.max(best_cpm)], best_isoform_cpm = max(best_cpm),
+            isoform_groups = paste(sort(unique(unlist(str_split(groups_present, ", ")))), collapse = ", "), .groups = "drop")
+
+# Pattern across the four contrasts (section 6). x_i = max(t_i, 0), the
+# "up" part of each contrast's moderated t; a contrast where the gene was not
+# tested (filterByExpr in script 50) counts as 0, i.e. not up.
+# - tau (Yanai et al. 2005): sum_i (1 - x_i / max x) / (n - 1); 1 = up in
+#   one contrast only, 0 = equally up in all. Undefined when no contrast is
+#   up (max x = 0) or when fewer than tau_min_contrasts were tested: NA.
+# - specificity strength = max x * tau (tau alone ignores how strong the
+#   effect is); specific_contrast = the contrast holding max x.
+# - breadth = min_i t_i over the four contrasts (untested = 0): high only
+#   when the gene is up in every contrast, however weakly.
+tw <- bind_rows(de) %>% select(gene, contrast, t) %>% pivot_wider(names_from = contrast, values_from = t)
+T0 <- as.matrix(tw[, AML_GROUPS]); rownames(T0) <- tw$gene
+n_tested <- rowSums(!is.na(T0))
+T0[is.na(T0)] <- 0
+X <- pmax(T0, 0); xmax <- apply(X, 1, max)
+tau <- ifelse(xmax > 0 & n_tested >= params$tau_min_contrasts,
+              rowSums(1 - X / ifelse(xmax > 0, xmax, 1)) / (ncol(X) - 1), NA_real_)
+pattern <- tibble(gene = rownames(X), tau = tau, specific_contrast = ifelse(xmax > 0, AML_GROUPS[apply(X, 1, which.max)], NA_character_),
+                  spec_strength = replace_na(xmax * tau, 0), min_t = apply(T0, 1, min)) %>%
+  bind_cols(as_tibble(T0) %>% rename_with(~ paste0("t_", str_replace_all(.x, " ", "_"))))
+
+# One row per gene. The scored universe = genes tested in >= 1 of script
+# 50's contrasts (filterByExpr there) and in the count summaries.
+sc <- de_g %>% inner_join(pen, by = "gene") %>% inner_join(mature, by = "gene") %>% left_join(ref_pct, by = "gene") %>%
+  left_join(surf, by = "gene") %>% left_join(iso_g, by = "gene") %>% left_join(pattern, by = "gene") %>%
+  mutate(surface_tier = factor(ifelse(!is.na(SPAT) & SPAT > params$spat_min, tier_levels[1], tier_levels[2]), levels = tier_levels),
+         has_isoform = !is.na(n_aml_only_isoforms),
+         # A gene absent from the protein db was not detected by Bordeleau's
+         # MS: FALSE, not NA (NA would drop the gene from the "surface needs
+         # MS" ranking in section 7).
+         bordeleau_ms_detected = replace_na(bordeleau_ms_detected, FALSE),
+         c_target = percent_rank(max_t), c_penetrance = percent_rank(penetrance), c_absence = 1 - percent_rank(mature_max_pct),
+         c_surface = as.numeric(surface_tier == tier_levels[1]), c_isoform = as.numeric(has_isoform),
+         c_specificity = percent_rank(spec_strength), c_breadth = percent_rank(min_t),
+         c_normal_breadth = 1 - percent_rank(mature_median_pct))
+stopifnot(!anyNA(sc[, paste0("c_", COMP)]))
+cat(sprintf("%s genes scored (of %s tested in script 50's DE)\n", comma(nrow(sc)), comma(nrow(de_g))))
+```
+
+```{r component-table}
+# Table 3: what each component is, its weight and how many genes reach it.
+LEG[["components"]] <- c(
+  "The eight score components, their scaling and weights; specificity and breadth (section 6) and normal breadth (section 3) are at weight 0 in the main score.",
+  sprintf("Score = weighted mean of the components (weights sum to %g), so it runs from 0 to 1; rank 1 = highest score.", sum(W)),
+  "Percentile rank = dplyr::percent_rank() across all scored genes (0 = lowest, 1 = highest).",
+  sprintf("%s genes scored: every gene tested in at least one of script 50's four pseudobulk contrasts.", comma(nrow(sc))),
+  EXCL)
+kable(tibble(
+  component = COMP, weight = unname(W),
+  measure = c("max moderated t over script 50's four contrasts (AML group vs matching normal, limma-voom on donor pseudobulks)",
+              "% of cells with >= 1 count, median over the group's donors, best AML group",
+              "max % normal mature cells: % cells with >= 1 count in each normal mature cell type (pooled normal donors), the worst (highest) cell type",
+              sprintf("Bordeleau 2024 SPAT score > %g (other studies not used)", params$spat_min),
+              "gene has >= 1 AML-only novel isoform (script 51)",
+              "max(t+) x tau over the four contrasts: strongly up in one contrast, not the others (section 6)",
+              "min t over the four contrasts: up in all of them, however weakly (section 6)",
+              "median % normal mature cells over the mature cell types: low-level expression across many normal populations"),
+  scaling = c("percentile rank", "percentile rank", "1 - percentile rank", "1 / 0", "1 / 0", "percentile rank", "percentile rank", "1 - percentile rank"),
+  genes = c(sprintf("%s up (FDR < %g, log2FC >= %g) in >= 1 contrast", comma(sum(sc$n_contrasts_up > 0)), params$fdr_cutoff, params$logfc_cutoff),
+            sprintf("%s with median >= 50%% in their best group", comma(sum(sc$penetrance >= 50))),
+            sprintf("%s with < 1%% in every mature type", comma(sum(sc$mature_max_pct < 1))),
+            sprintf("%s with SPAT > %g", comma(sum(sc$surface_tier == tier_levels[1])), params$spat_min),
+            sprintf("%s genes", comma(sum(sc$has_isoform))),
+            sprintf("%s with tau >= 0.8 and max t >= 3", comma(sum(replace_na(sc$tau, 0) >= 0.8 & sc$max_t >= 3))),
+            sprintf("%s with t > 0 in all four contrasts", comma(sum(sc$min_t > 0))),
+            sprintf("%s with >= %g%% of cells expressing in at least half of the %d mature types", comma(sum(sc$mature_median_pct >= params$normal_breadth_pct)),
+                    params$normal_breadth_pct, length(MATURE_TYPES)))),
+  caption = tabcap("components"))
+```
+
+# 4. Ranking
+
+```{r score}
+# Weighted mean of the components; rank 1 = best. score_with() is reused
+# for the alternative weightings in section 6.
+score_with <- function(d, w) as.vector(as.matrix(d[, paste0("c_", COMP)]) %*% w[COMP]) / sum(w)
+sc <- sc %>% mutate(score = score_with(sc, W), rank = min_rank(desc(score))) %>% arrange(rank)
+
+# Positive controls: Bordeleau 2024 Table S3, sheet "AML". The header is on
+# row 4 (skip = 3); the first data row is a sub-header and the last two are
+# footnotes, so rows are kept by their clinical status. Columns are taken by
+# position after checking the header, because the names are long sentences.
+ctrl_raw <- read_excel(params$bordeleau_trials, sheet = "AML", skip = 3)
+stopifnot(names(ctrl_raw)[1] == "AML antigen", grepl("^Clinical development status", names(ctrl_raw)[4]))
+ctrl <- ctrl_raw %>% transmute(gene = .[[1]], alias = .[[2]], pan_AML = .[[3]] == "Y", status = .[[4]], antibody = .[[5]]) %>%
+  filter(status %in% c("Active", "Inactive")) %>%
+  mutate(label = ifelse(is.na(alias) | alias == "-", gene, sprintf("%s (%s)", gene, alias)))
+stopifnot(nrow(ctrl) == 25)
+sc <- sc %>% left_join(ctrl %>% transmute(gene, control_status = status, control_label = label), by = "gene")
+write.csv(sc, file.path(TAB_DIR, "candidate_ranking_all_genes.csv"), row.names = FALSE)
+
+# Numbers quoted in the legends.
+N <- nrow(sc)
+ctrl_in <- sc %>% filter(!is.na(control_status))
+top10_ctrl <- sum(ctrl_in$rank <= 0.1 * N)
+```
+
+```{r ranking-legend}
+LEG[["ranking"]] <- c(
+  sprintf("%d of the %d clinical antigens that are scored rank in the top 10%% of %s genes (median rank %s).",
+          top10_ctrl, nrow(ctrl_in), comma(N), comma(median(ctrl_in$rank))),
+  sprintf("A: every scored gene, ordered by score (x = rank, y = score); colour = surface (Bordeleau SPAT > %g).", params$spat_min),
+  sprintf("B: the top 300 genes, with the %d highest-ranked genes that are not controls labelled.", params$n_label),
+  "Black points = positive controls, antigens targeted by therapeutic antibodies that entered AML clinical trials (Bordeleau et al. 2024, Table S3): filled = active trial, open = no active trial.",
+  sprintf("Score = weighted mean of the components in %s (weights %s).",
+          tr("components"), paste(sprintf("%s %g", COMP, W[COMP]), collapse = ", ")),
+  sprintf("Controls not tested in script 50's DE (%s) are not scored and not shown.",
+          ifelse(nrow(ctrl_in) == nrow(ctrl), "none", paste(setdiff(ctrl$gene, sc$gene), collapse = ", "))),
+  EXCL)
+```
+
+```{r ranking-plot, fig.height=11, fig.width=13, fig.cap = figcap("ranking")}
+# A: full ranking, controls labelled. B: top 300, top non-control genes
+# labelled. Non-controls are drawn first so the controls sit on top.
+ctrl_pts <- function(d) list(
+  geom_point(data = d %>% filter(!is.na(control_status)), aes(shape = control_status), colour = "black", fill = "white", size = 2.6, stroke = 0.9),
+  scale_shape_manual(values = c(Active = 16, Inactive = 21), name = "clinical antigen\n(Bordeleau 2024)"))
+pA <- ggplot(sc, aes(rank, score)) + geom_point(aes(colour = surface_tier), size = 0.5) +
+  ctrl_pts(sc) +
+  geom_text_repel(data = sc %>% filter(!is.na(control_status)), aes(label = control_label), size = 3, max.overlaps = 50,
+                  min.segment.length = 0, box.padding = 0.4, segment.colour = "grey40") +
+  scale_colour_manual(values = tier_cols, name = "surface") + guides(colour = guide_legend(override.aes = list(size = 3))) +
+  labs(title = "A. All scored genes", x = "rank", y = "prioritisation score")
+top300 <- sc %>% filter(rank <= 300)
+pB <- ggplot(top300, aes(rank, score)) + geom_point(aes(colour = surface_tier), size = 1.2) + ctrl_pts(top300) +
+  geom_text_repel(data = top300 %>% filter(is.na(control_status)) %>% slice_head(n = params$n_label), aes(label = gene),
+                  size = 3, colour = "firebrick4", max.overlaps = 50, min.segment.length = 0) +
+  geom_text_repel(data = top300 %>% filter(!is.na(control_status)), aes(label = control_label), size = 3, max.overlaps = 50, min.segment.length = 0) +
+  scale_colour_manual(values = tier_cols, name = "surface") +
+  labs(title = "B. Top 300", x = "rank", y = "prioritisation score")
+(pA / pB) + plot_layout(guides = "collect")
+```
+
+```{r top-table}
+# Table 4: the top 300 genes with every component and the raw values behind
+# them (the full ranking is in the CSV).
+LEG[["top-table"]] <- c(
+  "Top 300 genes by prioritisation score, with the components (c_, 0-1) and the values they come from.",
+  "max_t / best_contrast / best_logFC / best_FDR = script 50 pseudobulk contrast with the highest moderated t; n_contrasts_up = contrasts with FDR < 0.05 and log2FC >= 1.",
+  "penetrance = median over donors of % cells with >= 1 count in the best AML group (best_pen_group); pct_<group> = the same per group; pct_normal_HSC / pct_normal_GMP = pooled normal references (context only).",
+  "mature_max_pct / _type / _cpm = highest % expressing among normal mature cell types and its CPM.",
+  "SPAT = Bordeleau 2024 gene-level SPAT score (Table S4); bordeleau_ms_detected / bordeleau_pct_AML = protein detected by their surface mass spectrometry / % of their 100 AML specimens (via the protein db); n_aml_only_isoforms / best_isoform = script 51.",
+  sprintf("Full table for all %s genes: candidate_ranking_all_genes.csv.", comma(N)), EXCL)
+show_cols <- c("rank", "gene", "score", "control_status", paste0("c_", COMP), "max_t", "best_contrast", "best_logFC", "best_FDR", "n_contrasts_up",
+               "penetrance", "best_pen_group", paste0("pct_", str_replace_all(AML_GROUPS, " ", "_")), "pct_normal_HSC", "pct_normal_GMP",
+               "mature_max_pct", "mature_max_type", "mature_max_cpm", "mature_median_pct", "n_mature_types_expr", "surface_tier", "SPAT", "bordeleau_ms_detected", "bordeleau_pct_AML", "bordeleau_class",
+               "n_aml_only_isoforms", "best_isoform")
+DT::datatable(sc %>% filter(rank <= 300) %>% select(all_of(show_cols)) %>%
+                mutate(across(where(is.double) & !c(best_FDR, rank), ~ round(.x, 2)), best_FDR = signif(best_FDR, 3)),
+              rownames = FALSE, filter = "top", extensions = "Buttons", caption = dtcap("top-table"),
+              options = list(pageLength = 20, scrollX = TRUE, dom = "Bfrtip", buttons = "csv"))
+```
+
+## What drives the top of the ranking
+
+```{r heatmap-legend}
+# Rows of the component heatmap: the top n_top genes, then every scored
+# control in rank order (a control in the top n_top appears in both).
+hm_rows <- bind_rows(sc %>% slice_head(n = params$n_top) %>% mutate(block = sprintf("top %d", params$n_top)),
+                     sc %>% filter(!is.na(control_status)) %>% mutate(block = "clinical antigens")) %>%
+  mutate(row_lab = sprintf("%s (%s)", gene, comma(rank)), block = factor(block, levels = unique(block)))
+LEG[["heatmap"]] <- c(
+  "Component values of the top genes and of the clinical antigens.",
+  sprintf("Rows: the %d highest-scoring genes, then the %d scored clinical antigens (Bordeleau 2024 Table S3), each labelled with its rank; columns: the eight components (0-1, %s) and the score. Specificity, breadth and normal breadth are at weight 0 and do not add to the score.",
+          params$n_top, nrow(ctrl_in), tr("components")),
+  "Cell text = the raw value behind the component: max t, median % cells (penetrance), max % cells in a normal mature type (absence), SPAT score, number of AML-only isoforms, tau, min t, median % cells over normal mature types (normal breadth).",
+  EXCL)
+```
+
+```{r heatmap, fig.height=16, fig.width=10, fig.cap = figcap("heatmap")}
+# Long table: one tile per row x component, filled by the 0-1 component,
+# labelled with the raw value it comes from.
+# Labels are made before the component columns take the names target,
+# penetrance, ...: transmute evaluates in order, so a label made after
+# "penetrance = c_penetrance" would print the 0-1 component, not the %.
+hm <- hm_rows %>% mutate(row_id = paste(block, row_lab)) %>%
+  transmute(block, row_lab, row_id, score,
+            lab_target = sprintf("%.1f", max_t), lab_penetrance = sprintf("%.0f%%", penetrance),
+            lab_absence = sprintf("%.1f%%", mature_max_pct), lab_surface = ifelse(is.na(SPAT), "-", as.character(SPAT)),
+            lab_isoform = ifelse(is.na(n_aml_only_isoforms), "", as.character(n_aml_only_isoforms)),
+            lab_specificity = ifelse(is.na(tau), "-", sprintf("%.2f", tau)), lab_breadth = sprintf("%.1f", min_t),
+            lab_normal_breadth = sprintf("%.1f%%", mature_median_pct),
+            target = c_target, penetrance = c_penetrance, absence = c_absence, surface = c_surface, isoform = c_isoform,
+            specificity = c_specificity, breadth = c_breadth, normal_breadth = c_normal_breadth) %>%
+  pivot_longer(all_of(COMP), names_to = "component", values_to = "value") %>%
+  mutate(label = case_when(component == "target" ~ lab_target, component == "penetrance" ~ lab_penetrance,
+                           component == "absence" ~ lab_absence, component == "surface" ~ lab_surface,
+                           component == "specificity" ~ lab_specificity, component == "breadth" ~ lab_breadth,
+                           component == "normal_breadth" ~ lab_normal_breadth, TRUE ~ lab_isoform),
+         component = factor(component, levels = COMP))
+row_levels <- rev(unique(hm$row_id))
+p_hm <- ggplot(hm, aes(component, factor(row_id, levels = row_levels), fill = value)) + geom_tile(colour = "white") +
+  geom_text(aes(label = label), size = 2.4) +
+  facet_grid(block ~ ., scales = "free_y", space = "free_y") +
+  scale_y_discrete(labels = setNames(hm$row_lab, hm$row_id)) +
+  scale_fill_gradient(low = "white", high = "#2171B5", limits = c(0, 1), name = "component\n(0-1)") +
+  labs(x = NULL, y = NULL) + theme(axis.text.y = element_text(size = 7), axis.text.x = element_text(angle = 30, hjust = 1))
+p_sc <- ggplot(hm %>% distinct(block, row_id, score), aes(score, factor(row_id, levels = row_levels))) + geom_col(fill = "grey40") +
+  facet_grid(block ~ ., scales = "free_y", space = "free_y") + scale_x_continuous(limits = c(0, 1)) +
+  labs(x = "score", y = NULL) + theme(axis.text.y = element_blank(), axis.ticks.y = element_blank(), strip.text = element_blank())
+(p_hm | p_sc) + plot_layout(widths = c(5, 1.2), guides = "collect")
+```
+
+```{r tradeoff-legend}
+surf1 <- sc %>% filter(surface_tier == tier_levels[1])
+LEG[["tradeoff"]] <- c(
+  "The trade-off between AML-vs-normal strength and expression on normal mature cells, for surface genes.",
+  sprintf("One point per gene with Bordeleau SPAT > %g (%s genes). x = highest %% of cells with >= 1 count among the normal mature cell types (%s; log scale, +0.1); y = best moderated t over script 50's four contrasts; colour = penetrance (median %% of cells expressing in the best AML group).",
+          params$spat_min, comma(nrow(surf1)), tr("mature-cells")),
+  sprintf("Top-left = strong in AML, absent from mature cells. Labelled: clinical antigens (black) and the %d highest-ranked surface genes that are not controls (red).", params$n_label),
+  EXCL)
+```
+
+```{r tradeoff, fig.height=8, fig.width=11, fig.cap = figcap("tradeoff")}
+# Surface genes only; controls and the top non-control surface genes labelled.
+lab_new <- surf1 %>% filter(is.na(control_status)) %>% slice_head(n = params$n_label)
+ggplot(surf1, aes(mature_max_pct + 0.1, max_t)) +
+  geom_point(aes(colour = penetrance), size = 1.2, alpha = 0.8) +
+  geom_point(data = surf1 %>% filter(!is.na(control_status)), aes(shape = control_status), colour = "black", fill = "white", size = 2.6, stroke = 0.9) +
+  geom_text_repel(data = surf1 %>% filter(!is.na(control_status)), aes(label = control_label), size = 3, max.overlaps = 50, min.segment.length = 0) +
+  geom_text_repel(data = lab_new, aes(label = gene), size = 3, colour = "firebrick4", max.overlaps = 50, min.segment.length = 0) +
+  geom_hline(yintercept = 0, colour = "grey60") +
+  scale_x_log10() + scale_colour_viridis_c(option = "D", name = "penetrance\n(% cells)") +
+  scale_shape_manual(values = c(Active = 16, Inactive = 21), name = "clinical antigen") +
+  labs(x = "max % cells expressing in a normal mature cell type (+0.1, log scale)", y = "best moderated t (AML group vs matching normal)")
+```
+
+# 5. Positive controls
+
+```{r controls}
+# Table 5: every Bordeleau clinical antigen with its rank and components.
+# An antigen not tested in script 50's DE has no rank.
+LEG[["controls"]] <- c(
+  sprintf("Where the %d antigens targeted by therapeutic antibodies in AML clinical trials land in the ranking.", nrow(ctrl)),
+  "Source: Bordeleau et al. 2024 (Cell Reports; PMID 38838225), Table S3 sheet \"AML\": status Active = at least one antibody in an ongoing trial; pan_AML = selected as a pan-AML antigen in that study; antibody = the one that reached the highest phase.",
+  sprintf("top_pct = rank / %s scored genes x 100. Components as in %s.", comma(N), tr("components")),
+  EXCL)
+ctrl_tab <- ctrl %>% select(gene, alias, status, pan_AML, antibody) %>%
+  left_join(sc %>% select(gene, rank, score, all_of(paste0("c_", COMP)), max_t, best_contrast, n_contrasts_up, penetrance, best_pen_group,
+                          mature_max_pct, mature_max_type, surface_tier), by = "gene") %>%
+  mutate(top_pct = round(100 * rank / N, 1)) %>% relocate(top_pct, .after = rank) %>% arrange(rank)
+write.csv(ctrl_tab, file.path(TAB_DIR, "positive_controls_ranks.csv"), row.names = FALSE)
+kable(ctrl_tab %>% mutate(across(where(is.double) & !c(rank, top_pct), ~ round(.x, 2))), format.args = list(big.mark = ","),
+      caption = tabcap("controls"))
+```
+
+# 6. Pattern across contrasts: specific or broad
+
+The target component only uses a gene's **best** contrast. Two genes with the same best
+t can behave very differently across the four comparisons. One can be strongly up in a
+single AML group and flat in the others, i.e. specific to one genotype or state. The
+other can be moderately up in all four, i.e. a shared AML feature. Two metrics capture
+this. Both use the moderated t of each of script 50's four contrasts (TP53 HSC and FLT3
+HSC vs normal HSC; FLT3 GMP and KRAS GMP vs normal GMP).
+
+**Specificity: tau index.** Only the "up" direction counts, so for each gene
+
+- x<sub>i</sub> = max(t<sub>i</sub>, 0) for each contrast i (a contrast where script 50's
+  `filterByExpr` did not test the gene counts as 0, i.e. not up);
+- **tau** = &Sigma;<sub>i</sub> (1 &minus; x<sub>i</sub> / max x) / (n &minus; 1), with n = 4.
+
+Tau is 1 when only one contrast is up and 0 when all are equally up (Yanai et al. 2005,
+*Bioinformatics* 21:650). It is undefined, and set to NA, when no contrast is up (max x =
+0) or when fewer than `r params$tau_min_contrasts` contrasts were tested. Tau was chosen
+over a Shannon-entropy specificity score (1 &minus; H / log n, with p<sub>i</sub> =
+x<sub>i</sub> / &Sigma;x). In a benchmark of tissue-specificity measures, tau was the
+most robust, while the entropy-based scores depended more on noise in the low values and on the number
+of groups (Kryuchkova-Mostacci & Robinson-Rechavi 2017, *Brief Bioinform* 18:205). Tau
+alone ignores strength: t = 0.5 in one contrast and 0 elsewhere gives tau = 1. So the
+**specificity component** is the percentile rank of **max x &times; tau**. It needs a
+gene that is both strongly up and up in one contrast only. The contrast holding max x is
+reported as `specific_contrast`.
+
+**Breadth: minimum t.** The **breadth component** is the percentile rank of
+**min<sub>i</sub> t<sub>i</sub>** over the four contrasts (untested = 0). It is high only
+when the gene is up in every contrast, even if weakly. A sum or Stouffer-combined t
+(&Sigma;t / &radic;n) was not used, because a single very large contrast can carry a sum.
+That is the specific pattern, not the broad one.
+
+The two are close to mutually exclusive by construction: a gene with high breadth has
+low tau. Both enter the main score at weight 0, so the ranking in section 4 does not
+change. Section 7 ranks with each at weight 1, and the app lets you set them freely.
+
+**Caveat:** the four contrasts are not independent. FLT3 HSC and FLT3 GMP share the FLT3
+donors, and both HSC contrasts share the normal HSC reference (dominated by HBDN557).
+Breadth therefore partly reflects shared donors and a shared reference. Specificity
+between the two FLT3 groups reflects HSC vs GMP state more than genotype.
+
+```{r pattern-legend}
+LEG[["pattern"]] <- c(
+  "Specific and broad patterns across script 50's four contrasts, for surface genes.",
+  sprintf("One point per gene with Bordeleau SPAT > %g (%s genes). A: x = tau (0 = equally up in all contrasts, 1 = up in one only), y = max(t+), the strongest up contrast; colour = that contrast; NA tau (no contrast up) not shown. B: x = min t over the four contrasts (breadth), y = max t; genes on the right are up in every contrast.",
+          params$spat_min, comma(nrow(surf1))),
+  sprintf("Labelled: the %d surface genes with the highest specificity component (A) and breadth component (B), and the clinical antigens (black; filled = active trial, Bordeleau 2024 Table S3).", params$n_pattern),
+  "t = limma-voom moderated t on donor pseudobulks (script 50); untested contrasts count as 0.", EXCL)
+contrast_cols <- c(`TP53 HSC` = "#B2182B", `FLT3 HSC` = "#E08214", `FLT3 GMP` = "#8C510A", `KRAS GMP` = "#7B3294")
+```
+
+```{r pattern, fig.height=8, fig.width=16, fig.cap = figcap("pattern")}
+# A: specificity plane; B: breadth plane. Surface genes only.
+pa <- surf1 %>% filter(!is.na(tau))
+lab_a <- surf1 %>% slice_max(c_specificity, n = params$n_pattern, with_ties = FALSE)
+lab_b <- surf1 %>% slice_max(c_breadth, n = params$n_pattern, with_ties = FALSE)
+ctl <- surf1 %>% filter(!is.na(control_status))
+p_a <- ggplot(pa, aes(tau, pmax(max_t, 0))) + geom_point(aes(colour = specific_contrast), size = 1, alpha = 0.7) +
+  geom_point(data = ctl %>% filter(!is.na(tau)), aes(shape = control_status), colour = "black", fill = "white", size = 2.4, stroke = 0.9) +
+  geom_text_repel(data = lab_a, aes(label = gene), size = 3, colour = "firebrick4", max.overlaps = 50, min.segment.length = 0) +
+  geom_text_repel(data = ctl %>% filter(!is.na(tau)), aes(label = gene), size = 2.8, max.overlaps = 50, min.segment.length = 0) +
+  scale_colour_manual(values = contrast_cols, name = "strongest contrast") +
+  scale_shape_manual(values = c(Active = 16, Inactive = 21), name = "clinical antigen") +
+  labs(title = "A. Specificity", x = "tau (0 = all contrasts equally up, 1 = one contrast only)", y = "max t+ (strongest up contrast)")
+p_b <- ggplot(surf1, aes(min_t, max_t)) + geom_point(colour = "grey55", size = 1, alpha = 0.6) +
+  geom_vline(xintercept = 0, colour = "grey40", linetype = 2) +
+  geom_point(data = ctl, aes(shape = control_status), colour = "black", fill = "white", size = 2.4, stroke = 0.9) +
+  geom_text_repel(data = lab_b, aes(label = gene), size = 3, colour = "#08519C", max.overlaps = 50, min.segment.length = 0) +
+  geom_text_repel(data = ctl, aes(label = gene), size = 2.8, max.overlaps = 50, min.segment.length = 0) +
+  scale_shape_manual(values = c(Active = 16, Inactive = 21), name = "clinical antigen") +
+  labs(title = "B. Breadth", x = "min t over the four contrasts (untested = 0)", y = "max t")
+(p_a | p_b) + plot_layout(guides = "collect")
+```
+
+```{r pattern-specific}
+# Table: top specific surface genes per contrast (specific_contrast), with
+# the t of every contrast so the pattern can be read off.
+LEG[["pattern-specific"]] <- c(
+  sprintf("The %d surface genes (SPAT > %g) with the highest specificity component for each contrast.", params$n_pattern, params$spat_min),
+  "specific_contrast = the contrast with the largest positive t; tau over the four contrasts (untested = 0); t_<contrast> = script 50 moderated t of each contrast; rank = rank in the main score (specificity at weight 0 there).", EXCL)
+t_cols <- paste0("t_", str_replace_all(AML_GROUPS, " ", "_"))
+spec_tab <- surf1 %>% filter(!is.na(specific_contrast)) %>% group_by(specific_contrast) %>%
+  slice_max(c_specificity, n = params$n_pattern, with_ties = FALSE) %>% ungroup() %>%
+  mutate(specific_contrast = factor(specific_contrast, levels = AML_GROUPS)) %>% arrange(specific_contrast, desc(c_specificity)) %>%
+  transmute(specific_contrast, gene, tau = round(tau, 2), spec_strength = round(spec_strength, 2), c_specificity = round(c_specificity, 3),
+            across(all_of(t_cols), ~ round(.x, 1)), penetrance = round(penetrance, 0), mature_max_pct = round(mature_max_pct, 1),
+            rank, control = control_status)
+write.csv(spec_tab, file.path(TAB_DIR, "pattern_specific_surface_genes.csv"), row.names = FALSE)
+kable(spec_tab, format.args = list(big.mark = ","), caption = tabcap("pattern-specific"))
+```
+
+```{r pattern-broad}
+# Table: top broad surface genes (highest min t).
+LEG[["pattern-broad"]] <- c(
+  sprintf("The %d surface genes (SPAT > %g) with the highest breadth component (min t over the four contrasts).", 3 * params$n_pattern, params$spat_min),
+  "t_<contrast> = script 50 moderated t of each contrast (untested = 0); tau as in the previous table; rank = rank in the main score.", EXCL)
+broad_tab <- surf1 %>% slice_max(c_breadth, n = 3 * params$n_pattern, with_ties = FALSE) %>%
+  transmute(gene, min_t = round(min_t, 2), c_breadth = round(c_breadth, 3), across(all_of(t_cols), ~ round(.x, 1)), tau = round(tau, 2),
+            penetrance = round(penetrance, 0), mature_max_pct = round(mature_max_pct, 1), rank, control = control_status)
+write.csv(broad_tab, file.path(TAB_DIR, "pattern_broad_surface_genes.csv"), row.names = FALSE)
+kable(broad_tab, format.args = list(big.mark = ","), caption = tabcap("pattern-broad"))
+```
+
+# 7. Sensitivity to the weights
+
+The weights are a choice. This section re-ranks with the isoform component removed or
+given full weight, with each of the other components left out in turn, and with
+specificity or breadth added at weight 1. It then shows how the controls move and how
+stable the top 100 is.
+
+```{r sensitivity}
+# Alternative weightings; ranks under each, for every gene.
+variants <- list(`main` = W, `isoform 0` = replace(W, "isoform", 0), `isoform 1` = replace(W, "isoform", 1),
+                 `no target` = replace(W, "target", 0), `no penetrance` = replace(W, "penetrance", 0),
+                 `no absence` = replace(W, "absence", 0), `no surface` = replace(W, "surface", 0),
+                 `+ specificity` = replace(W, "specificity", 1), `+ breadth` = replace(W, "breadth", 1),
+                 `+ normal breadth` = replace(W, "normal_breadth", 1))
+var_rank <- map_dfc(variants, ~ min_rank(desc(score_with(sc, .x))))
+# One variant changes the surface definition instead of a weight: surface
+# = SPAT > spat_min AND detected by Bordeleau's MS (the protein db's
+# narrower rule), main weights.
+SURF_MS <- "surface needs MS"
+sc_ms <- sc %>% mutate(c_surface = c_surface * bordeleau_ms_detected)
+var_rank[[SURF_MS]] <- min_rank(desc(score_with(sc_ms, W)))
+# Every gene must be ranked in every variant; an NA would silently shrink
+# the ranking and flatter the genes below it.
+stopifnot(!anyNA(var_rank))
+variants[[SURF_MS]] <- W
+var_rank$gene <- sc$gene
+write.csv(var_rank, file.path(TAB_DIR, "ranks_alternative_weights.csv"), row.names = FALSE)
+
+# Per variant: agreement with the main ranking and where the controls sit.
+is_ctrl <- !is.na(sc$control_status)
+sens <- imap_dfr(variants, function(w, v) tibble(
+  variant = v, weights = paste0(paste(sprintf("%s %g", COMP, w[COMP]), collapse = ", "), ifelse(v == SURF_MS, " (surface = SPAT and MS-detected)", "")),
+  spearman_vs_main = cor(var_rank[[v]], var_rank$main, method = "spearman"),
+  top100_shared_with_main = sum(var_rank[[v]] <= 100 & var_rank$main <= 100),
+  controls_top10pct = sum(var_rank[[v]][is_ctrl] <= 0.1 * N),
+  controls_median_rank = median(var_rank[[v]][is_ctrl])))
+LEG[["sens-controls"]] <- c(
+  "Rank of each clinical antigen under alternative weightings.",
+  sprintf("Columns: main = the weights of %s; isoform 0 / 1 = isoform weight set to 0 or 1; no <component> = that component's weight set to 0; + specificity / + breadth / + normal breadth = that component at weight 1 (sections 6 and 3); surface needs MS = main weights, but surface = 1 only for genes with SPAT > %g that Bordeleau's mass spectrometry also detected on AML cells; the rest unchanged.", tr("components"), params$spat_min),
+  sprintf("Tile colour = top %% of %s scored genes (rank / N x 100), text = rank; rows = the scored Bordeleau 2024 clinical antigens, ordered by main rank.", comma(N)),
+  EXCL)
+LEG[["sensitivity"]] <- c(
+  "Agreement of each alternative weighting with the main ranking, and how well it places the clinical antigens.",
+  sprintf("spearman_vs_main = rank correlation over all %s genes; top100_shared_with_main = genes in the top 100 of both; controls_top10pct / controls_median_rank = the %d scored clinical antigens.", comma(N), nrow(ctrl_in)),
+  "The controls are a check, not a target to optimise: they are validated antigens, many of them also on normal HSPCs or mature myeloid cells (CD33, CD123, CD45), so a weighting that places them highest is not necessarily the best one for finding new targets.",
+  EXCL)
+```
+
+```{r sens-controls, fig.height=9, fig.width=11, fig.cap = figcap("sens-controls")}
+# Controls x variants: tile = top %, text = rank.
+sv <- var_rank %>% filter(gene %in% ctrl_in$gene) %>% pivot_longer(-gene, names_to = "variant", values_to = "rank") %>%
+  left_join(ctrl %>% select(gene, label), by = "gene") %>%
+  mutate(variant = factor(variant, levels = names(variants)),
+         label = factor(label, levels = rev(ctrl$label[match(ctrl_in$gene[order(ctrl_in$rank)], ctrl$gene)])))
+ggplot(sv, aes(variant, label, fill = 100 * rank / N)) + geom_tile(colour = "white") +
+  geom_text(aes(label = comma(rank)), size = 2.8) +
+  # Log scale: most controls sit in the top few %, which a linear 0-100
+  # scale shows as one colour.
+  scale_fill_gradient(low = "#2171B5", high = "white", trans = "log10", limits = c(0.01, 100), oob = squish,
+                      breaks = c(0.1, 1, 10, 100), labels = c("0.1", "1", "10", "100"), name = "top %\n(log scale)") +
+  labs(x = NULL, y = NULL) + theme(axis.text.x = element_text(angle = 30, hjust = 1))
+```
+
+```{r sens-table}
+kable(sens %>% mutate(spearman_vs_main = round(spearman_vs_main, 3)), format.args = list(big.mark = ","), caption = tabcap("sensitivity"))
+```
+
+# Limitations
+
+- **RNA, not protein, for presence and absence.** Penetrance and absence count cells
+  with at least one RNA count. Surface protein is scored only at gene level, from the
+  published surfaceome, so a gene can score as present on RNA while its protein is low.
+  The CITE-seq panel (185 antibodies) is not in the score, because it covers too few
+  genes to be a component for all of them.
+- **Surface rests on one prediction.** Only Bordeleau 2024's SPAT score is used. It
+  predicts surface localisation; it does not show that the protein is on *these* AML
+  cells. Bordeleau's mass spectrometry did not detect several predicted-surface
+  antigens, including CD274 (PD-L1) and ROR1. The `surface needs MS` variant (section 7)
+  and the app show the ranking with detection required.
+- **Few donors.** The target component rests on script 50's contrasts: 2-5 donors per
+  side, normal HSC dominated by HBDN557, and each GMP group resting mostly on one donor
+  (see script 50). Penetrance uses the median over the same donors.
+- **Mature cells are marrow only** and from five normal donors. Other tissues
+  (GTEx / HPA / Tabula Sapiens) are not checked.
+- **Detection depends on depth.** % of cells with a count is lower for lowly expressed
+  genes and in shallow cell types, so the absence component favours lowly expressed
+  genes. The percentile scaling limits this but does not remove it. The CPM in the
+  tables gives the level.
+- **Isoforms are a flag at gene level.** Whether an AML-only isoform keeps the
+  extracellular and transmembrane parts of the protein is not tested (see script 48).
+- **Percentile ranks are relative.** A component near 1 means "better than most genes",
+  not "good enough". Read the raw values in the tables before taking a candidate
+  forward.
+
+```{r session}
+sessionInfo()
+```

@@ -1,0 +1,405 @@
+---
+title: "HSC/MPP and LMPP compartment: Harmony parameter sweep"
+subtitle: "8 runs (LK1-LK8), 26 donors (7 normals, 19 AML) plus the two repeat copies of AWEI501 as a ground truth"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+    self_contained: true
+params:
+  joint_cache: "../results/joint_umap_LK1-8/cache"
+  results_nf: "../results_nf"
+  out_dir: "../results/hsc_lmpp_harmony_sweep_LK1-8"
+  annot_dir: "../annotation"
+  onco_dir: "../results/oncoprint_LK1-8"
+  compartments: !r c("HSC MPP", "LMPP")
+  # Same exclusions as 34.1 EXCEPT HBDN501-KMT2A: here the LK1 and LK8
+  # copies of AWEI501's 3/11/2025 sample are deliberately kept, as separate
+  # samples, so the sweep can be judged on whether they come together.
+  exclude_donors: !r c("HBDN498-TP53", "AWEI486", "normal-CD34-01", "MOLM13", "AWEI287")
+  # The LK8 copy is not in 32.1's per-run cache, so it is read from LK8's
+  # final object.
+  lk8_copy_path: "../results_nf/261126_VH01624_526_222MGKGNX_LK8/rds/11_final/LK8-GEX/rds/LK8_final.rds"
+  # Same embedding settings as 34.1.
+  n_hvg: 2000
+  n_pcs: 50
+  n_dims: 30
+  cluster_resolution: 0.3
+  # Harmony settings swept: what is corrected for x diversity penalty theta
+  # (34.1 used run only, theta 2 = Harmony's default).
+  thetas: !r c(2, 4, 8)
+  k_nn: 30
+  # Recommendation rule: the AWEI501 copies must share clusters at least this
+  # well (1 = identical cluster make-up in all three copies).
+  min_copy_agreement: 0.9
+  rebuild: FALSE
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 7, dev = "png", dpi = 150)
+
+suppressPackageStartupMessages({
+  library(Seurat); library(SeuratObject); library(harmony)
+  library(dplyr); library(tidyr); library(tibble); library(stringr); library(purrr)
+  library(ggplot2); library(scales); library(readxl); library(patchwork)
+})
+
+set.seed(1234)
+theme_set(theme_bw(base_size = 12))
+
+# Output tree, outside scripts/.
+OUT_DIR   <- params$out_dir
+CACHE_DIR <- file.path(OUT_DIR, "cache")
+TAB_DIR   <- file.path(OUT_DIR, "tables")
+for (d in c(OUT_DIR, CACHE_DIR, TAB_DIR)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+# Project cell-type palette (Stromal grey), extended with hue colours for any
+# fine state it lacks.
+PALETTE_PATH <- file.path(params$annot_dir, "celltype_color_palette.rds")
+celltype_palette <- if (file.exists(PALETTE_PATH)) readRDS(PALETTE_PATH) else list()
+celltype_cols <- c(celltype_palette$celltype_cols, "Stromal" = "grey70")
+extend_palette <- function(base_cols, all_levels) {
+  missing <- setdiff(all_levels[!is.na(all_levels)], names(base_cols))
+  if (length(missing) > 0) base_cols <- c(base_cols, setNames(scales::hue_pal()(length(missing)), missing))
+  base_cols
+}
+run_cols  <- setNames(RColorBrewer::brewer.pal(8, "Dark2"), paste0("LK", 1:8))
+copy_cols <- c(LK1 = "#D95F02", LK5 = "#1B9E77", LK8 = "#7570B3")
+cat_cols  <- c(AML = "#E31A1C", Normal = "#2171B5")
+shuffle_rows <- function(d) d[sample.int(nrow(d)), , drop = FALSE]
+```
+
+# Aim
+
+The HSC/MPP-LMPP UMAP in 34.1 is split into islands that are single patients.
+34.1 corrected with Harmony for run only, at Harmony's default strength, so
+donors within a run are never pulled together. This report re-embeds the same
+compartment under nine Harmony settings plus no correction, and scores each one.
+
+AWEI501's 3/11/2025 sample was sequenced in three runs: LK1 (named
+HBDN501-KMT2A there), LK5 and LK8. Here all three copies are kept, labelled as
+three separate samples, so Harmony is not told they are the same cells. A good
+setting puts the three copies in the same clusters. A setting that over-corrects
+gets there too, but by dissolving every patient into every other, so it is also
+scored on whether cell states, the normal-vs-AML difference and AWEI501's own
+identity survive.
+
+# Conclusions
+
+*To be filled in once the analysis is complete.*
+
+# Data
+
+```{r build-object}
+# Same construction as 34.1: HSC MPP + LMPP cells from 32.1's per-run RNA
+# caches, re-normalised, 2000 variable genes chosen within the compartment,
+# 50 PCs. The difference: HBDN501-KMT2A (LK1 copy) is kept, and the LK8 copy
+# of AWEI501, which 32.1 dropped, is added from LK8's final object.
+BASE_PATH <- file.path(CACHE_DIR, "hsc_lmpp_with_repeats_pca.rds")
+RUNS <- paste0("LK", 1:8)
+if (!file.exists(BASE_PATH) || params$rebuild) {
+  objs <- lapply(RUNS, function(r) {
+    o <- readRDS(file.path(params$joint_cache, paste0("slim_", r, ".rds")))
+    keep <- o$predicted_CellType_Broad %in% params$compartments & !(o$sample_name %in% params$exclude_donors)
+    subset(o, cells = colnames(o)[keep])
+  })
+  names(objs) <- RUNS
+
+  # LK8 copy of AWEI501: RNA counts and the same metadata columns as 32.1.
+  KEEP_MD <- c("orig.ident", "nCount_RNA", "nFeature_RNA", "percent.mt", "percent.ribo",
+               "sample_name", "vireo_donor", "hto_class", "HTO_singlet",
+               "predicted_CellType", "predicted_CellType_Broad", "predicted_CellType_prob",
+               "mapping_error_score")
+  o8 <- readRDS(params$lk8_copy_path)
+  md8 <- o8@meta.data[, intersect(KEEP_MD, colnames(o8@meta.data)), drop = FALSE]
+  keep8 <- md8$sample_name == "AWEI501" & md8$predicted_CellType_Broad %in% params$compartments
+  stopifnot(sum(keep8) > 0)
+  md8$run <- "LK8"
+  rep8 <- CreateSeuratObject(counts = LayerData(o8, assay = "RNA", layer = "counts")[, keep8, drop = FALSE],
+                             meta.data = md8[keep8, , drop = FALSE], project = "LK8")
+  rm(o8); gc(verbose = FALSE)
+  # Its barcodes are absent from the cached LK8 object, so the same "LK8_"
+  # prefix stays unique.
+  stopifnot(!any(colnames(rep8) %in% colnames(objs$LK8)))
+
+  obj <- merge(objs[[1]], y = c(objs[-1], rep8), add.cell.ids = c(RUNS, "LK8"))
+  rm(objs, rep8); gc(verbose = FALSE)
+  obj <- JoinLayers(obj)
+  obj <- NormalizeData(obj, verbose = FALSE)
+  obj <- FindVariableFeatures(obj, nfeatures = params$n_hvg, verbose = FALSE)
+  obj <- ScaleData(obj, features = VariableFeatures(obj), verbose = FALSE)
+  obj <- RunPCA(obj, features = VariableFeatures(obj), npcs = params$n_pcs, verbose = FALSE)
+  obj[["RNA"]]$scale.data <- NULL
+  saveRDS(obj, BASE_PATH)
+} else {
+  obj <- readRDS(BASE_PATH)
+}
+
+# Sample = run + sample name, so the three AWEI501 copies are three samples.
+# donor puts the LK1 copy under its real donor (AWEI501) for plotting.
+obj$sample_id <- paste0(obj$run, "_", obj$sample_name)
+obj$donor <- ifelse(obj$sample_name == "HBDN501-KMT2A", "AWEI501", obj$sample_name)
+obj$copy  <- ifelse(obj$donor == "AWEI501", obj$run, NA_character_)
+
+# Normal vs AML from the LK1-8 oncoprint table (normals already resolved there).
+onco_files <- sort(list.files(params$onco_dir, pattern = "^AML_cohort_oncoprint_table_.*\\.xlsx$", full.names = TRUE))
+onco <- as.data.frame(read_excel(tail(onco_files, 1), sheet = 1))
+cat_map <- setNames(ifelse(onco$Sample_category == "Normal", "Normal", "AML"), onco$Donor_ID)
+obj$category <- unname(cat_map[obj$donor])
+stopifnot(!any(is.na(obj$category)))
+```
+
+```{r cohort-table}
+# Cells per sample, with the AWEI501 copies marked.
+cohort <- obj@meta.data %>% count(run, sample_id, donor, category, copy, name = "cells") %>%
+  arrange(category, donor, run)
+knitr::kable(cohort %>% filter(!is.na(copy)) %>% select(copy, sample_id, cells), format.args = list(big.mark = ","))
+```
+
+**Table 1.** The three copies of AWEI501's 3/11/2025 sample in this compartment
+(HSC MPP + LMPP, BoneMarrowMap broad annotation): cells per copy. In total
+`r comma(ncol(obj))` cells from `r n_distinct(obj$sample_id)` samples
+(`r n_distinct(obj$donor)` donors: `r n_distinct(obj$donor[obj$category == "Normal"])`
+normal, `r n_distinct(obj$donor[obj$category == "AML"])` AML), runs LK1-LK8.
+Source: 32.1 per-run caches plus the LK8 final object; cache
+`results/hsc_lmpp_harmony_sweep_LK1-8/cache/hsc_lmpp_with_repeats_pca.rds`.
+
+# The sweep
+
+```{r settings}
+# Nine Harmony settings + none. "run" = correct for sequencing run (as 34.1);
+# "sample" = correct for each sample (run + donor); "run + sample" = both.
+# theta is Harmony's diversity penalty: higher = harder push to mix.
+settings <- bind_rows(
+  tibble(setting = "none", batch = "none", theta = NA_real_),
+  expand_grid(batch = c("run", "sample", "run + sample"), theta = params$thetas) %>%
+    mutate(setting = paste0(batch, ", theta ", theta))
+) %>% mutate(setting = factor(setting, levels = setting))
+knitr::kable(settings %>% select(setting, batch, theta))
+```
+
+**Table 2.** Harmony settings compared. Every setting starts from the same 50
+PCs and uses 30 dimensions downstream; clusters at resolution
+`r params$cluster_resolution` (as 34.1). 34.1 is "run, theta 2".
+
+```{r run-sweep}
+# For each setting: Harmony embedding (30 dims), clusters and a UMAP. Cached,
+# since this is the slow part.
+SWEEP_PATH <- file.path(CACHE_DIR, "sweep_embeddings.rds")
+if (!file.exists(SWEEP_PATH) || params$rebuild) {
+  sweep <- vector("list", nrow(settings))
+  for (i in seq_len(nrow(settings))) {
+    s <- settings[i, ]
+    if (s$batch == "none") {
+      red <- "pca"
+    } else {
+      vars <- switch(s$batch, run = "run", sample = "sample_id", `run + sample` = c("run", "sample_id"))
+      red  <- "h_tmp"
+      obj <- RunHarmony(obj, group.by.vars = vars, theta = rep(s$theta, length(vars)),
+                        reduction.use = "pca", reduction.save = red, project.dim = FALSE, verbose = FALSE)
+    }
+    obj <- FindNeighbors(obj, reduction = red, dims = 1:params$n_dims, graph.name = c("nn_tmp", "snn_tmp"), verbose = FALSE)
+    obj <- FindClusters(obj, graph.name = "snn_tmp", resolution = params$cluster_resolution, verbose = FALSE)
+    obj <- RunUMAP(obj, reduction = red, dims = 1:params$n_dims, reduction.name = "umap_tmp", verbose = FALSE)
+    sweep[[i]] <- list(E = Embeddings(obj, red)[, 1:params$n_dims], cluster = as.character(Idents(obj)),
+                       umap = Embeddings(obj, "umap_tmp"))
+  }
+  names(sweep) <- as.character(settings$setting)
+  saveRDS(sweep, SWEEP_PATH)
+} else {
+  sweep <- readRDS(SWEEP_PATH)
+}
+md <- obj@meta.data %>% rownames_to_column("cell") %>%
+  select(cell, run, sample_id, donor, category, copy, predicted_CellType)
+```
+
+## Scores
+
+```{r metrics}
+# All scores use each cell's 30 nearest neighbours in the 30-dimensional
+# embedding (not the UMAP).
+knn_idx <- function(E, k = params$k_nn) RANN::nn2(E, k = k + 1)$nn.idx[, -1, drop = FALSE]
+# Fraction of a cell's neighbours that share its label.
+purity <- function(nn, lab) rowMeans(matrix(lab[nn], nrow = nrow(nn)) == lab)
+# Effective number of labels among a cell's neighbours (inverse Simpson), as
+# a fraction of the value under perfect mixing given the label proportions.
+ilisi_ratio <- function(nn, lab) {
+  L <- matrix(lab[nn], nrow = nrow(nn))
+  obs <- apply(L, 1, function(v) { p <- table(v) / length(v); 1 / sum(p^2) })
+  mean(obs) / (1 / sum((table(lab) / length(lab))^2))
+}
+# 1 - mean pairwise total-variation distance between the copies' cluster
+# make-up: 1 = the three copies are spread over clusters identically.
+copy_agreement <- function(cl, copy) {
+  P <- prop.table(table(cl, copy), 2)
+  pr <- combn(colnames(P), 2)
+  1 - mean(apply(pr, 2, function(j) 0.5 * sum(abs(P[, j[1]] - P[, j[2]]))))
+}
+
+is_rep  <- !is.na(md$copy)
+is_norm <- md$category == "Normal"
+scores <- imap_dfr(sweep, function(s, nm) {
+  nn_all <- knn_idx(s$E)
+  tibble(
+    setting = nm,
+    # Ground truth: the three AWEI501 copies.
+    copy_cluster_agreement = copy_agreement(s$cluster[is_rep], md$copy[is_rep]),
+    copy_mixing = ilisi_ratio(knn_idx(s$E[is_rep, ]), md$copy[is_rep]),
+    # Normal donors share biology, so they should mix.
+    normal_donor_mixing = ilisi_ratio(knn_idx(s$E[is_norm, ]), md$donor[is_norm]),
+    # Biology that must survive: fine cell state, normal vs AML, and AWEI501
+    # staying recognisable as one patient among the others.
+    cell_state_purity = mean(purity(nn_all, md$predicted_CellType)),
+    normal_vs_aml_purity = mean(purity(nn_all, md$category)),
+    awei501_identity = mean(purity(nn_all, md$donor)[is_rep]),
+    n_clusters = n_distinct(s$cluster))
+}) %>% mutate(setting = factor(setting, levels = levels(settings$setting)))
+
+# Recommendation: among settings whose AWEI501 copies agree at least
+# min_copy_agreement, the one that keeps fine cell states best; if none
+# reaches it, the setting with the highest agreement.
+ok <- scores %>% filter(copy_cluster_agreement >= params$min_copy_agreement)
+recommended <- if (nrow(ok) > 0) as.character(ok$setting[which.max(ok$cell_state_purity)]) else
+  as.character(scores$setting[which.max(scores$copy_cluster_agreement)])
+scores <- scores %>% mutate(recommended = setting == recommended)
+write.csv(scores, file.path(TAB_DIR, "harmony_sweep_scores.csv"), row.names = FALSE)
+knitr::kable(scores, digits = 3)
+```
+
+**Table 3.** Scores per Harmony setting (`r comma(ncol(obj))` HSC MPP + LMPP
+cells, `r n_distinct(md$sample_id)` samples, LK1-LK8; 30 nearest neighbours in
+the 30-dimensional embedding). Higher is better for the first three:
+**copy_cluster_agreement** = 1 minus the mean pairwise difference in cluster
+make-up between AWEI501's three copies (1 = identical);
+**copy_mixing** and **normal_donor_mixing** = effective number of copies /
+normal donors among a cell's neighbours, as a fraction of perfect mixing.
+The last three measure biology kept, and should not fall far below "none":
+**cell_state_purity** = fraction of neighbours with the same BoneMarrowMap fine
+state; **normal_vs_aml_purity** = same for normal vs AML;
+**awei501_identity** = for AWEI501 cells, fraction of neighbours that are
+AWEI501 (any copy). Recommended setting (rule: copy agreement at least
+`r params$min_copy_agreement`, then best cell-state purity):
+**`r recommended`**. Source: `tables/harmony_sweep_scores.csv`.
+
+```{r tradeoff, fig.height=6, fig.width=11}
+# Each point is one setting: how well the AWEI501 copies come together (x)
+# against how much fine cell-state structure is kept (y).
+ggplot(scores, aes(copy_cluster_agreement, cell_state_purity)) +
+  geom_vline(xintercept = params$min_copy_agreement, linetype = 2, colour = "grey50") +
+  geom_point(aes(size = normal_donor_mixing, colour = awei501_identity)) +
+  ggrepel::geom_text_repel(aes(label = setting, fontface = ifelse(recommended, "bold", "plain")), size = 3.5) +
+  scale_colour_viridis_c(option = "magma", end = 0.9) +
+  labs(x = "AWEI501 copies: cluster agreement (1 = identical)", y = "fine cell-state purity of neighbours",
+       size = "normal-donor mixing", colour = "AWEI501 identity",
+       title = "Harmony settings: AWEI501 copies together vs cell states kept")
+```
+
+**Figure 1.** Trade-off between bringing AWEI501's three copies together
+(x; dashed line = the `r params$min_copy_agreement` threshold) and keeping fine
+cell states apart (y), one point per Harmony setting; point size = normal-donor
+mixing, colour = how recognisable AWEI501 stays among the other patients.
+Recommended setting in bold. HSC MPP + LMPP cells, `r n_distinct(md$sample_id)`
+samples, LK1-LK8. Source: `tables/harmony_sweep_scores.csv`.
+
+## UMAPs
+
+```{r umap-data}
+# One long table of UMAP coordinates for every setting, for the grids below.
+um <- imap_dfr(sweep, ~ bind_cols(md, UMAP_1 = .x$umap[, 1], UMAP_2 = .x$umap[, 2], cluster = .x$cluster) %>%
+                 mutate(setting = .y)) %>%
+  mutate(setting = factor(setting, levels = levels(settings$setting)),
+         setting_lab = factor(ifelse(setting == recommended, paste0(setting, "  [recommended]"), as.character(setting)),
+                              levels = ifelse(levels(setting) == recommended, paste0(levels(setting), "  [recommended]"),
+                                              levels(setting))))
+umap_grid <- function(d, aes_col, scale, title, size = 0.15) {
+  ggplot(d, aes(UMAP_1, UMAP_2, colour = {{ aes_col }})) +
+    geom_point(size = size, alpha = 0.6) + facet_wrap(~ setting_lab, ncol = 5, scales = "free") + scale +
+    guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+    theme_void(base_size = 11) + theme(strip.text = element_text(margin = margin(b = 3))) + labs(title = title)
+}
+```
+
+```{r umap-copies, fig.height=8, fig.width=17}
+# The test itself: AWEI501's three copies coloured, everything else grey.
+bg <- um %>% filter(is.na(copy))
+fg <- um %>% filter(!is.na(copy)) %>% shuffle_rows()
+ggplot(mapping = aes(UMAP_1, UMAP_2)) +
+  geom_point(data = bg, colour = "grey88", size = 0.1) +
+  geom_point(data = fg, aes(colour = copy), size = 0.25, alpha = 0.7) +
+  facet_wrap(~ setting_lab, ncol = 5, scales = "free") + scale_colour_manual(values = copy_cols) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+  theme_void(base_size = 11) + labs(colour = "AWEI501 copy", title = "AWEI501's three copies on each UMAP")
+```
+
+**Figure 2.** AWEI501's 3/11/2025 sample sequenced in LK1 (as HBDN501-KMT2A),
+LK5 and LK8, coloured by copy, on the UMAP of each Harmony setting; all other
+cells grey. Copies that overlap = the run effect is removed for this sample.
+`r comma(sum(is_rep))` AWEI501 cells among `r comma(ncol(obj))` HSC MPP +
+LMPP cells, LK1-LK8.
+
+```{r umap-donor, fig.height=8, fig.width=17}
+# Every donor coloured (AWEI501's copies share one colour): patient islands
+# show as single-colour blobs.
+donor_cols <- setNames(scales::hue_pal()(n_distinct(um$donor)), sort(unique(um$donor)))
+umap_grid(shuffle_rows(um), donor, scale_colour_manual(values = donor_cols), "Donor") +
+  theme(legend.position = "bottom") + guides(colour = guide_legend(ncol = 9, override.aes = list(size = 3, alpha = 1)))
+```
+
+**Figure 3.** Donor on each UMAP; AWEI501's three copies share one colour.
+`r n_distinct(um$donor)` donors (`r n_distinct(md$donor[is_norm])` normal),
+`r comma(ncol(obj))` HSC MPP + LMPP cells, LK1-LK8.
+
+```{r umap-category, fig.height=7, fig.width=17}
+# Normal vs AML: correction should not merge normal and leukaemic stem cells.
+umap_grid(shuffle_rows(um), category, scale_colour_manual(values = cat_cols), "Normal vs AML")
+```
+
+**Figure 4.** Normal (blue) vs AML (red) cells on each UMAP.
+`r comma(sum(is_norm))` normal and `r comma(sum(!is_norm))` AML cells, HSC MPP
++ LMPP, LK1-LK8.
+
+```{r umap-state, fig.height=8, fig.width=17}
+# Fine cell state: correction should keep these separate.
+state_cols <- extend_palette(celltype_cols, unique(um$predicted_CellType))
+umap_grid(shuffle_rows(um), predicted_CellType, scale_colour_manual(values = state_cols), "BoneMarrowMap fine cell state") +
+  theme(legend.position = "bottom")
+```
+
+**Figure 5.** BoneMarrowMap fine cell state (`predicted_CellType`) on each UMAP.
+`r comma(ncol(obj))` HSC MPP + LMPP cells, `r n_distinct(md$sample_id)` samples,
+LK1-LK8.
+
+## AWEI501 copies across clusters
+
+```{r copy-clusters, fig.height=7, fig.width=15}
+# For each setting, how each copy's cells divide over that setting's clusters.
+# Matching bars = the copies land in the same clusters.
+cc <- um %>% filter(!is.na(copy)) %>% count(setting_lab, copy, cluster) %>%
+  group_by(setting_lab, copy) %>% mutate(frac = n / sum(n)) %>% ungroup()
+ggplot(cc, aes(copy, frac, fill = cluster)) + geom_col(width = 0.8) +
+  facet_wrap(~ setting_lab, ncol = 5) + scale_y_continuous(labels = percent) +
+  labs(x = "AWEI501 copy", y = "% of the copy's cells", fill = "cluster",
+       title = "Cluster make-up of each AWEI501 copy") + theme(legend.position = "none")
+```
+
+**Figure 6.** Share of each AWEI501 copy's cells in each cluster, per Harmony
+setting (clusters at resolution `r params$cluster_resolution`; cluster numbers
+are per setting, so colours are not comparable between panels). Identical bars
+within a panel = the copies are split across clusters the same way.
+`r comma(sum(is_rep))` AWEI501 cells (LK1, LK5, LK8).
+
+# Next step
+
+Once a setting is chosen, it replaces "run, theta 2" in 34.1 (and wherever the
+same compartment embedding is used downstream). In 34.1 the LK1 and LK8 copies
+of AWEI501 stay excluded; they are only here as the yardstick.
+
+# Session info
+
+```{r session}
+sessionInfo()
+```

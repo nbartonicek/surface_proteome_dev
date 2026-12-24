@@ -1,0 +1,804 @@
+---
+title: "CITE-seq vs RNA: which proteins follow their gene, per cell type"
+subtitle: "Joint DSB (report 53) against the antibody's own RNA, across broad cell types and script 50's named groups"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  # Script 50's cohort (its donor exclusions, genotype groups, broad cell
+  # types) and its named groups at resolution 0.8; never written here.
+  cohort_md: "../results/report_261009/cache/cohort_cells_md.rds"
+  named_groups: "../results/report_261009/cache/named_group_cells.rds"
+  # Script 50's pseudobulk RNA DE of each AML group vs its normal state
+  # (limma-voom, donor pseudobulks), reused as the RNA side of the contrasts.
+  rna_de: "../results/report_261009/cache/pseudobulk_DE_vs_normal.rds"
+  # The adopted CITE normalisation: joint DSB without pooled clipping
+  # (script 55), the matrix 53b attached to the _CITE_v2 objects.
+  joint_dsb: "../results/joint_dsb_noclip/joint_dsb_noclip_matrix.rds"
+  # Per-run RNA counts (report 32), one run in memory at a time, as in 54.
+  rna_cache: "../results/joint_umap/cache"
+  feature_ref: "../annotation/feature_ref.csv"
+  gtf: "../annotation/refdata-gex-GRCh38-2024-A/genes/genes.gtf.gz"
+  out_dir: "../results/CITE_RNA_concordance"
+  # Same four exclusions as script 50 (re-checked here, not re-applied).
+  exclude_donors: !r c("HBDN498-TP53", "AWEI486", "MOLM13", "normal-CD34-01")
+  # Runs where biotin staining failed: biotin is left out for these runs.
+  biotin_failed_runs: !r c("LK1", "LK2")
+  # A donor x cell-type (or donor x group) unit is used from this many cells;
+  # a cell type / group is summarised from this many donor units.
+  min_cells: 20
+  min_donors: 3
+  # Share of cells above the joint gate (~1.3, report 53) is reported per
+  # unit for reference only: it is not used to call presence, because
+  # ubiquitous antigens sit near zero on the joint scale (section "Joint DSB
+  # scale"). RNA is "detected" in a unit when >= rna_det_frac of cells have
+  # >= 1 UMI of the gene.
+  joint_gate: 1.3
+  rna_det_frac: 0.10
+  # An antibody is "expressed" (informative) when its RNA is detected in at
+  # least one cell type, or its mean joint DSB spans at least prot_range
+  # between its lowest and highest cell type.
+  prot_range: 0.5
+  # Per-cell-type call (scale-free): within each donor, protein and RNA are
+  # z-scored across the donor's cell types; a cell type is discordant when
+  # the median (over donors) of z_protein - z_RNA is at least dz_cut SD.
+  dz_cut: 1
+  # Run used for the per-run vs joint DSB scale check.
+  scale_run: "LK3"
+  dsb_cache: "../results/DSB_normalisation/cache"
+  # Across-cell-type (lineage) concordance: median within-donor rho across
+  # a donor's cell types; a donor needs this many cell types.
+  rho_lineage_conc: 0.5
+  rho_lineage_weak: 0.2
+  min_celltypes_per_donor: 5
+  # Contrasts (section 4): a protein "changes" when the mean joint DSB
+  # differs by at least this much; RNA uses script 50's DE cutoffs.
+  delta_dsb: 0.5
+  fdr_cutoff: 0.05
+  logfc_cutoff: 1
+  n_examples: 6
+  rebuild: FALSE
+---
+
+<!--
+# ------------------------------------------------------------------
+# 53c.CITE_RNA_concordance.Rmd
+#
+# Follows 53 / 53b (joint DSB adopted as the CITE normalisation, 19 Oct
+# 2026). Asks, per broad cell type and per script-50 named group, which
+# antibodies track their gene's RNA and which do not. Reads the same
+# joint DSB matrix 53b attached to the _CITE_v2 objects and the per-run
+# RNA counts, so the 1.7 GB joint object is never loaded.
+#
+# The first render reads the joint matrix and the six RNA caches once
+# (several minutes over the mount) and caches the paired protein / RNA
+# matrices in results/CITE_RNA_concordance/cache.
+# ------------------------------------------------------------------
+-->
+
+```{r setup, include=FALSE}
+# Chunk defaults: code folded, figures embedded as PNG.
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 6, dev = "png", dpi = 150)
+
+# Packages: SeuratObject to read the RNA caches, ComplexHeatmap for the rho
+# heatmaps, DT for the long tables, tidyverse for the rest.
+suppressPackageStartupMessages({
+  library(SeuratObject); library(Matrix)
+  library(dplyr); library(tidyr); library(tibble); library(readr); library(purrr); library(stringr)
+  library(ggplot2); library(scales); library(knitr); library(ggrepel); library(patchwork)
+  library(ComplexHeatmap); library(DT)
+})
+set.seed(53)
+theme_set(theme_bw(base_size = 12))
+
+# Output folders.
+CACHE_DIR <- file.path(params$out_dir, "cache")
+TAB_DIR   <- file.path(params$out_dir, "tables")
+for (d in c(CACHE_DIR, TAB_DIR)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+# Shared bespoke cell-type palette (Stromal grey), celltype_order and
+# check_palette().
+source("lab_archives/7.Benchmarking-cell_type_annotation/00.celltype_palette.R")
+RUNS <- paste0("LK", 1:6)
+
+# Script 50's group colours, plus normal GMP (script 50's lighter blue).
+GROUP_LEVELS <- c("normal HSC", "TP53 HSC", "FLT3 HSC", "normal GMP", "FLT3 GMP", "KRAS GMP")
+group_cols <- c(`normal HSC` = "#2171B5", `TP53 HSC` = "#B2182B", `FLT3 HSC` = "#E08214",
+                `normal GMP` = "#6BAED6", `FLT3 GMP` = "#8C510A", `KRAS GMP` = "#7B3294")
+
+# Per-cell-type class colours: concordant above / below the protein's
+# average cell type, protein higher than its RNA predicts, RNA higher.
+class_cols <- c(`concordant, high` = "#1B7837", `concordant, low` = "#A6DBA0",
+                `protein > RNA` = "#C51B7D", `RNA > protein` = "#4393C3")
+
+# Proteins whose run spread joint DSB widens (report 53, Figure 2c; 53b
+# usage caveat): their between-group differences can carry run gain.
+RUN_CAVEAT <- c("CD33", "CD34", "c-Kit", "CD123", "HLA-DR", "CD3", "CD4", "NCAM", "CD235ab")
+
+# Fail fast on inputs.
+needed <- c(params$cohort_md, params$named_groups, params$rna_de, params$joint_dsb,
+            file.path(params$dsb_cache, paste0("slim_", params$scale_run, ".rds")),
+            file.path(params$rna_cache, paste0("slim_", RUNS, ".rds")), params$feature_ref, params$gtf)
+if (!all(file.exists(needed))) stop("Missing inputs:\n", paste(needed[!file.exists(needed)], collapse = "\n"))
+```
+
+```{r legends, include=FALSE}
+# Numbered legends (html_document does not number captions), as in 57.
+# LEG entries are filled inside the chunk that draws the figure or table, so
+# they can quote numbers computed there; figcap/tabcap stop the render if the
+# document order drifts from FIG_ORDER / TAB_ORDER.
+LEG <- list()
+FIG_ORDER <- c("lineage-rank", "lineage-examples", "ct-heatmap", "ct-classes", "grp-heatmap", "contrast-scatter")
+TAB_ORDER <- c("map-table", "scale-table", "units-table", "protein-table", "ct-table", "grp-units", "contrast-summary", "contrast-table")
+fr <- function(key) paste("Figure", match(key, FIG_ORDER))
+tr <- function(key) paste("Table", match(key, TAB_ORDER))
+fig_n <- 0; tab_n <- 0
+figcap <- function(key) {
+  fig_n <<- fig_n + 1
+  if (!isTRUE(match(key, FIG_ORDER) == fig_n)) stop("Figure order drifted at ", key)
+  sprintf("**Figure %d.** %s", fig_n, paste(LEG[[key]], collapse = " "))
+}
+tabcap <- function(key) {
+  tab_n <<- tab_n + 1
+  if (!isTRUE(match(key, TAB_ORDER) == tab_n)) stop("Table order drifted at ", key)
+  sprintf("**Table %d.** %s", tab_n, paste(LEG[[key]], collapse = " "))
+}
+# DT tables print their caption as HTML, not markdown, so the bold label
+# is converted here.
+dtcap <- function(key) htmltools::tags$caption(style = "caption-side: top; text-align: left;",
+                                              htmltools::HTML(sub("\\*\\*(Table [0-9]+\\.)\\*\\*", "<b>\\1</b>", tabcap(key))))
+COHORT <- "script 50 cohort (HBDN498-TP53, AWEI486, MOLM13 and normal-CD34-01 excluded; 19 donors, 5 normal, 14 AML; LK1-LK6)"
+```
+
+**Runs:** LK1-LK6 (the superseded LK1 pilot `260423_…` is not used).<br>
+**Data:** joint DSB without clipping (`joint_dsb_noclip_matrix.rds`, script 55, the
+`CITE_DSB_joint` layer of the `_CITE_v2` objects, 53b), per-run RNA counts (report 32),
+script 50's cohort, named groups and pseudobulk RNA DE.<br>
+**Report generated:** `r Sys.Date()` by `53c.CITE_RNA_concordance.Rmd`.
+
+Report 53 settled the CITE normalisation on joint DSB. This report asks the next
+question: for each antibody, does the protein follow its own gene's RNA, and does that
+hold in every cell type? A protein that tracks its RNA can be read from either layer. One
+that does not is either regulated after transcription (stable surface protein, shedding,
+internalisation), or measured badly by the antibody, and needs the CITE layer to be read on
+its own terms. The same question is asked for script 50's named groups (normal, TP53 and
+FLT3 HSC; normal, FLT3 and KRAS GMP), where the target-discovery comparisons are made.
+
+# Aim
+
+- which antibodies follow their gene's RNA **across cell types** (does the protein peak in
+  the cell types where the RNA peaks)
+- **within each cell type**, is the protein present with its RNA, present without it
+  (protein only), absent despite RNA (RNA only), or present with RNA but not coupled
+  cell to cell
+- in script 50's **named groups**, which proteins are concordant, and do the **AML vs
+  normal differences** agree between protein and RNA
+
+# Conclusions
+
+Numbers behind each point: [Summary in numbers](#summary-in-numbers).
+
+- **most of the panel follows its RNA across cell types.** Of 162 antibodies with a gene,
+  74 are concordant (ρ ≥ 0.5), 52 weakly concordant, 25 discordant and 11 not expressed. The
+  AML targets are all concordant: CD33, CLEC12A, CD123, c-Kit, CD34, CD38, FLT3, HLA-DR
+- **the discordant antibodies are mostly explained by biology or binding, not by the
+  normalisation.** Platelet antigens (CD41, CD61, CLEC2) are read on cells that do not make
+  them, most likely platelets bound to those cells. IgG-Fc and IgM pick up Fc and surface
+  immunoglobulin. Plasma-cell and B-cell antigens (BCMA, Syndecan-1, CD79b, TACI) and chemokine
+  receptors (CXCR4, CCR7, CCR3) differ between protein and RNA
+- **per cell type, about 91% of antibody x cell-type pairs agree.** Discordance concentrates
+  in plasma cells (26%), pro-B, CD8 memory T, monocytes and NK. The stem/progenitor compartment
+  is the most concordant (HSC/MPP 3%, LMPP 1%, Early GMP 1%), so in the cells this project
+  targets the two layers tell the same story
+- **cell to cell inside one cell type, protein and RNA barely co-vary** (median ρ about 0.1).
+  That is expected with sparse 10x RNA: the concordance is between cell types, not between
+  single cells, and single-cell RNA cannot stand in for the protein of an individual cell
+- **an absolute presence gate does not work on the joint scale.** Ubiquitous antigens (CD45,
+  HLA-ABC, CD47, CD44, CD18) sit near zero per run and below zero after joint DSB, which
+  compresses them about 3x while keeping their ranks (r ≥ 0.96). Presence calls on joint DSB
+  should be relative (within a donor, across cell types), not a fixed cutoff
+- **AML vs normal differences agree in direction, but the protein moves more often than the
+  RNA.** Across script 50's four contrasts, protein delta and RNA log2FC correlate (ρ 0.26 to
+  0.64) and no antibody changes in opposite directions. Most protein changes have no
+  significant RNA change (CD45RA, EMR2, CD62L, CD82). TP53 HSC vs normal HSC agrees least
+- **the cleanest same-direction targets are CD123, CD33, CLEC12A (up) and CD34, CD133 (down)**
+  in the FLT3 and KRAS groups. CD33, CD34, c-Kit, CD123 and HLA-DR carry report 53's run-spread
+  caveat, so their deltas need a run-consistency check before they are quoted as effect sizes
+
+# Data
+
+## Antibody to gene
+
+```{r ab-gene}
+# Each antibody's target gene comes from the 10x feature reference
+# (Ensembl IDs), translated to the RNA row names (gene symbols) with the 10x
+# reference GTF - the same route as script 54. Deviation from 54: three
+# antibodies (CD49f, CD44, ICOS) list a mouse and a human ID; the human
+# ENSG is kept rather than the antibody dropped. An antibody with several
+# human genes would get their summed counts; isotypes, biotin and TCR / Ig
+# chain antibodies have no gene and are left out. Only the GTF's "gene"
+# lines are read (awk); gzip -dc because macOS zcat does not read .gz.
+gtf_genes <- data.table::fread(cmd = paste("gzip -dc", shQuote(params$gtf), "| awk -F'\\t' '$3 == \"gene\"'"),
+                               header = FALSE, sep = "\t", quote = "")
+ens2sym <- tibble(ensembl = sub("\\..*$", "", str_match(gtf_genes$V9, 'gene_id "([^"]+)"')[, 2]),
+                  symbol  = str_match(gtf_genes$V9, 'gene_name "([^"]+)"')[, 2]) %>% distinct()
+rm(gtf_genes)
+
+# The reference writes "_" where the per-run DSB matrices use "-"; both the
+# reference and the joint matrix are put on the per-run spelling (as 53b).
+fr_ab <- read.csv(params$feature_ref, fileEncoding = "UTF-8-BOM", check.names = FALSE) %>%
+  filter(feature_type == "antibody_capture") %>%
+  transmute(protein = gsub("_", "-", id), name, ensembl = str_extract_all(ensembl_id, "ENSG[0-9]+"))
+ab_long <- fr_ab %>% select(protein, ensembl) %>% unnest(ensembl) %>%
+  left_join(ens2sym, by = "ensembl") %>%
+  # RNA row name: the symbol where the GTF has one, else the Ensembl ID
+  # (which is what Seurat uses for symbol-less genes).
+  mutate(gene = coalesce(symbol, ensembl))
+```
+
+```{r pair-cache}
+# Paired protein / RNA matrices for every cohort cell, built once and cached:
+#   dsb    proteins x cells, joint DSB (dense, as stored by script 55)
+#   counts genes x cells, raw RNA UMI of the antibodies' genes (sparse)
+#   lib    RNA library size per cell (all genes)
+# The RNA caches use unprefixed barcodes; the run prefix is added to match
+# the cohort's cell IDs. One RNA cache is in memory at a time.
+md <- readRDS(params$cohort_md) %>% mutate(run = as.character(run), celltype = as.character(celltype))
+stopifnot(!any(md$donor %in% params$exclude_donors))
+PAIR_PATH <- file.path(CACHE_DIR, "paired_protein_rna.rds")
+if (!file.exists(PAIR_PATH) || params$rebuild) {
+  jx <- readRDS(params$joint_dsb)
+  if (!isFALSE(jx$clipping)) stop("Joint DSB matrix was not made without clipping: ", params$joint_dsb)
+  jd <- jx$dsb_joint; rownames(jd) <- gsub("_", "-", rownames(jd))
+  if (!all(md$cell %in% colnames(jd))) stop("Cohort cells missing from the joint DSB matrix")
+  genes <- unique(ab_long$gene)
+  per_run <- map(RUNS, function(r) {
+    rna <- readRDS(file.path(params$rna_cache, paste0("slim_", r, ".rds")))
+    cts <- LayerData(rna, assay = "RNA", layer = "counts")
+    colnames(cts) <- paste0(r, "_", colnames(cts))
+    cells <- intersect(md$cell[md$run == r], colnames(cts))
+    # Genes absent from a run's matrix would silently shift rows when the
+    # runs are bound, so they are added as zero rows explicitly.
+    g <- cts[intersect(genes, rownames(cts)), cells, drop = FALSE]
+    miss <- setdiff(genes, rownames(g))
+    if (length(miss)) g <- rbind(g, Matrix(0, length(miss), ncol(g), sparse = TRUE, dimnames = list(miss, cells)))
+    out <- list(counts = g[genes, , drop = FALSE], lib = colSums(cts[, cells, drop = FALSE]),
+                genes_in_run = intersect(genes, rownames(cts)))
+    rm(rna, cts); gc(verbose = FALSE)
+    out
+  })
+  counts <- do.call(cbind, map(per_run, "counts"))
+  lib    <- unlist(map(per_run, "lib"))
+  genes_in_rna <- Reduce(intersect, map(per_run, "genes_in_run"))
+  pair <- list(dsb = jd[, colnames(counts), drop = FALSE], counts = counts, lib = lib, genes_in_rna = genes_in_rna,
+               joint = list(made_by = jx$made_by, made = jx$made, md5 = unname(tools::md5sum(params$joint_dsb))),
+               created = format(Sys.time(), "%Y-%m-%d %H:%M:%S"))
+  rm(jx, jd, per_run); gc(verbose = FALSE)
+  saveRDS(pair, PAIR_PATH)
+}
+pair <- readRDS(PAIR_PATH)
+md <- md %>% filter(cell %in% colnames(pair$counts))
+```
+
+```{r map-table}
+# Mapping status per antibody: no human gene; gene not in the RNA of every
+# run; protein not in the joint matrix; or mapped. Only mapped antibodies
+# go on. Biotin has no gene, so the LK1/LK2 biotin failure never enters
+# (checked).
+ab_status <- fr_ab %>% mutate(n_genes = lengths(ensembl)) %>% select(protein, name, n_genes) %>%
+  left_join(ab_long %>% group_by(protein) %>% summarise(gene = paste(gene, collapse = "+"),
+                                                       in_rna = all(gene %in% pair$genes_in_rna), .groups = "drop"), by = "protein") %>%
+  mutate(status = case_when(n_genes == 0 ~ "no human gene (isotype, biotin, TCR / Ig chain)",
+                            !protein %in% rownames(pair$dsb) ~ "not in joint DSB matrix",
+                            !in_rna ~ "gene not in the RNA matrix",
+                            TRUE ~ "mapped"))
+ab_map <- ab_status %>% filter(status == "mapped")
+stopifnot(!"biotin" %in% ab_map$protein)
+write_csv(ab_status, file.path(TAB_DIR, "antibody_gene_map.csv"))
+
+LEG[["map-table"]] <- c(sprintf("%d of %d antibodies have a gene in the RNA and go into this report.", nrow(ab_map), nrow(ab_status)),
+  "Antibody target genes from the 10x feature reference (Ensembl IDs, human ID kept where a mouse ID is also listed), translated to",
+  "RNA gene symbols with the 10x GRCh38-2024-A GTF. Full list: tables/antibody_gene_map.csv.")
+ab_status %>% count(status, name = "antibodies") %>% arrange(desc(antibodies)) %>% kable(caption = tabcap("map-table"))
+```
+
+```{r rna-lognorm}
+# Protein-level RNA: an indicator matrix (proteins x genes) sums the genes
+# of a multi-gene antibody, then log-normalisation as Seurat's
+# LogNormalize (log1p of counts per 10,000) on the cell's full library.
+P <- sparseMatrix(i = match(ab_long$protein[ab_long$protein %in% ab_map$protein], ab_map$protein),
+                  j = match(ab_long$gene[ab_long$protein %in% ab_map$protein], rownames(pair$counts)), x = 1,
+                  dims = c(nrow(ab_map), nrow(pair$counts)), dimnames = list(ab_map$protein, rownames(pair$counts)))
+# The library sizes must be in the same cell order as the counts columns.
+stopifnot(identical(names(pair$lib), colnames(pair$counts)))
+rna_cnt <- as(P %*% pair$counts, "CsparseMatrix")
+# Column of every stored value (dgCMatrix stores column pointers, not
+# column indices), so each value is divided by its own cell's library.
+col_of_x <- rep(seq_len(ncol(rna_cnt)), diff(rna_cnt@p))
+rna_ln <- rna_cnt; rna_ln@x <- log1p(1e4 * rna_ln@x / pair$lib[col_of_x])
+dsb <- pair$dsb[ab_map$protein, colnames(rna_cnt), drop = FALSE]
+```
+
+## Joint DSB scale
+
+```{r scale-table}
+# Per-run vs joint DSB for a few ubiquitous and lineage antigens, in one run
+# (scale_run): medians and 90th percentiles over its cohort cells, and the
+# cell-level correlation of the two scales.
+sx <- readRDS(file.path(params$dsb_cache, paste0("slim_", params$scale_run, ".rds")))
+sc_cells <- intersect(colnames(sx$dsb), md$cell[md$run == params$scale_run])
+SCALE_MARKERS <- intersect(c("CD45", "HLA-ABC", "CD47", "CD44", "CD18", "CD3", "CD19", "CD14", "CD33", "CD34"), rownames(dsb))
+scale_tbl <- map_dfr(SCALE_MARKERS, function(p) tibble(
+  antibody = p, `per-run median` = median(sx$dsb[p, sc_cells]), `per-run p90` = quantile(sx$dsb[p, sc_cells], 0.9),
+  `joint median` = median(dsb[p, sc_cells]), `joint p90` = quantile(dsb[p, sc_cells], 0.9),
+  r = cor(sx$dsb[p, sc_cells], dsb[p, sc_cells])))
+rm(sx)
+LEG[["scale-table"]] <- c("Ubiquitous antigens sit near or below zero on the joint DSB scale, so an absolute presence gate is not used; ranks are unchanged.",
+  sprintf("Per-run pipeline DSB (CITE_DSB) vs joint DSB (script 55) for %s cohort cells of run %s: median, 90th percentile and Pearson r",
+          comma(length(sc_cells)), params$scale_run), "between the two scales across cells.")
+kable(scale_tbl %>% mutate(across(where(is.double), ~ round(.x, 2))), caption = tabcap("scale-table"))
+```
+
+Ubiquitous antigens (CD45, HLA-ABC, CD47, CD44, CD18) have DSB values near zero even
+per run, and the joint scale compresses and shifts them further below zero. Ranks across cells
+barely change (r close to 1). So every call below is **relative**: protein against its own RNA,
+ranked across cell types within a donor. The joint gate is reported for reference only.
+
+## Units and statistics
+
+Every statistic is computed **within a donor**, then summarised across donors. Joint DSB
+still carries part of the run gain (report 53), and no donor is shared between runs, so
+anything compared across donors carries run as well as biology. Within a donor, run is
+constant.
+
+- **Across cell types (lineage concordance), the main measure:** per donor, the Spearman ρ
+  between pseudobulk protein (mean joint DSB) and RNA (log2 CPM of summed counts) across that
+  donor's cell types (at least `r params$min_celltypes_per_donor` of at least
+  `r params$min_cells` cells). Summarised as the median over donors.
+- **Per cell type (where the two disagree):** within each donor, protein and RNA are each
+  z-scored across that donor's cell types. For a cell type, Δz = z~protein~ − z~RNA~,
+  summarised as the median over donors (at least `r params$min_donors`).
+  - |Δz| < `r params$dz_cut`: *concordant, high* (cell type above the protein's average on
+    both layers) or *concordant, low*.
+  - Δz ≥ `r params$dz_cut`: *protein > RNA*, more protein than the RNA predicts.
+  - Δz ≤ −`r params$dz_cut`: *RNA > protein*.
+- **Within a cell type (coupling):** the cell-level Spearman ρ between joint DSB and
+  log-normalised RNA within each donor x cell type, median over donors. It is only shown where
+  the RNA is detected (at least `r percent(params$rna_det_frac)` of cells with a UMI).
+- **Expressed:** an antibody counts as informative when its RNA is detected in at least one
+  cell type, or its mean joint DSB spans at least `r params$prot_range` between cell types.
+  The others are *not expressed* and are left out of the calls.
+
+All of these are computed within a donor, so the run gain cancels. Δz is a relative call. A
+cell type can be *protein > RNA* because the protein persists after the RNA falls
+(differentiation), because the antibody binds something acquired (platelet-bound, Fc
+binding), or because the RNA is poorly captured. Within-cell-type ρ is bounded by the spread
+inside one cell type and by 10x sparsity, so a low value means no cell-to-cell co-variation,
+not a contradiction.
+
+```{r unit-functions}
+# Row-wise Spearman between two proteins x cells matrices (ranks per row,
+# then Pearson); a row that is constant on either side gives NA.
+row_spearman <- function(a, b) {
+  ra <- t(apply(a, 1, rank)); rb <- t(apply(b, 1, rank))
+  ra <- ra - rowMeans(ra); rb <- rb - rowMeans(rb)
+  r <- rowSums(ra * rb) / sqrt(rowSums(ra^2) * rowSums(rb^2))
+  r[!is.finite(r)] <- NA
+  r
+}
+# Statistics for every protein in one unit (a set of cells of one donor).
+unit_stats <- function(cells) {
+  a <- dsb[, cells, drop = FALSE]; b <- as.matrix(rna_ln[, cells, drop = FALSE]); cn <- rna_cnt[, cells, drop = FALSE]
+  tibble(protein = rownames(a), rho = row_spearman(a, b), dsb_mean = rowMeans(a),
+         prot_pos = rowMeans(a > params$joint_gate), rna_det = Matrix::rowMeans(cn > 0),
+         rna_log2cpm = log2(1 + 1e6 * Matrix::rowSums(cn) / sum(pair$lib[cells])))
+}
+# Per-cell-type class from the median z-scores (see "Units and
+# statistics"); NA where the z-scores could not be computed.
+classify <- function(z_p, z_r) {
+  dz <- z_p - z_r
+  factor(case_when(is.na(dz) ~ NA_character_, dz >= params$dz_cut ~ "protein > RNA", dz <= -params$dz_cut ~ "RNA > protein",
+                   (z_p + z_r) / 2 >= 0 ~ "concordant, high", TRUE ~ "concordant, low"), levels = names(class_cols))
+}
+# All units of a cells -> unit table (columns cell, donor, run, unit), with
+# the minimum-cells filter; biotin is dropped for the failed runs (a no-op
+# while biotin has no gene, kept so the rule holds if that changes).
+run_units <- function(cells_tbl, unit_col) {
+  u <- cells_tbl %>% filter(!is.na(.data[[unit_col]])) %>% add_count(donor, .data[[unit_col]], name = "n_cells") %>%
+    filter(n_cells >= params$min_cells)
+  u %>% group_by(donor, run, unit = .data[[unit_col]], n_cells) %>% group_modify(~ unit_stats(.x$cell)) %>% ungroup() %>%
+    filter(!(protein == "biotin" & run %in% params$biotin_failed_runs))
+}
+```
+
+```{r units-celltype}
+# Donor x broad cell type units over the whole cohort. Cached with the
+# settings it depends on.
+UNIT_PATH <- file.path(CACHE_DIR, "units_celltype.rds")
+unit_key <- list(min_cells = params$min_cells, gate = params$joint_gate, proteins = ab_map$protein, pair = pair$created)
+if (!file.exists(UNIT_PATH) || params$rebuild || !identical(attr(readRDS(UNIT_PATH), "key"), unit_key)) {
+  ut <- run_units(md %>% select(cell, donor, run, celltype), "celltype")
+  attr(ut, "key") <- unit_key
+  saveRDS(ut, UNIT_PATH)
+}
+units_ct <- readRDS(UNIT_PATH) %>% rename(celltype = unit) %>%
+  left_join(md %>% distinct(donor, category, genotype_group), by = "donor")
+celltype_cols <- check_palette(unique(units_ct$celltype))
+CT_LEVELS <- intersect(celltype_order, unique(units_ct$celltype))
+
+LEG[["units-table"]] <- c("Most cell types have enough donors; rare ones are summarised from few.",
+  sprintf("Donor x broad cell type units with >= %d cells (BoneMarrowMap broad call, script 50); a cell type is summarised", params$min_cells),
+  sprintf("only with >= %d donor units. Cohort: %s.", params$min_donors, COHORT))
+units_ct %>% distinct(celltype, donor, category, n_cells) %>% group_by(celltype = factor(celltype, levels = rev(CT_LEVELS))) %>%
+  summarise(donors = n(), `normal donors` = sum(category == "Normal"), `median cells / donor` = median(n_cells), .groups = "drop") %>%
+  kable(caption = tabcap("units-table"))
+```
+
+# 1. Across cell types: which proteins follow their RNA
+
+```{r lineage}
+# Lineage concordance per protein: within each donor, Spearman of mean
+# joint DSB vs RNA log2 CPM across the donor's cell types; median over
+# donors. Proteins never present and never detected anywhere carry no
+# information and are labelled "not expressed".
+lin <- units_ct %>% group_by(protein, donor) %>% filter(n() >= params$min_celltypes_per_donor) %>%
+  summarise(rho = suppressWarnings(cor(dsb_mean, rna_log2cpm, method = "spearman")), .groups = "drop") %>%
+  group_by(protein) %>% summarise(lineage_rho = median(rho, na.rm = TRUE), lineage_donors = sum(!is.na(rho)), .groups = "drop")
+
+# Within-donor z-scores across the donor's cell types (donors with enough
+# cell types only); a constant layer gives NaN, set to NA.
+zsc <- function(v) { s <- sd(v); if (!is.finite(s) || s == 0) rep(NA_real_, length(v)) else (v - mean(v)) / s }
+units_ct <- units_ct %>% group_by(protein, donor) %>%
+  mutate(n_ct = n(), z_p = ifelse(n_ct >= params$min_celltypes_per_donor, zsc(dsb_mean), NA),
+         z_r = ifelse(n_ct >= params$min_celltypes_per_donor, zsc(rna_log2cpm), NA)) %>% ungroup()
+
+# Per cell type summary (median over donor units).
+ct_sum <- units_ct %>% group_by(protein, celltype) %>%
+  summarise(n_donors = n(), rho = median(rho, na.rm = TRUE), dsb_mean = median(dsb_mean), prot_pos = median(prot_pos),
+            rna_det = median(rna_det), rna_log2cpm = median(rna_log2cpm),
+            z_p = median(z_p, na.rm = TRUE), z_r = median(z_r, na.rm = TRUE), dz = median(z_p - z_r, na.rm = TRUE), .groups = "drop") %>%
+  filter(n_donors >= params$min_donors) %>%
+  mutate(across(c(rho, z_p, z_r, dz), ~ ifelse(is.nan(.x), NA, .x)))
+
+# Per protein: is it expressed at all, lineage rho, and where the protein
+# and the RNA peak (median over donors per cell type).
+peak <- ct_sum %>% group_by(protein) %>%
+  summarise(protein_peak = celltype[which.max(dsb_mean)], rna_peak = celltype[which.max(rna_log2cpm)],
+            prot_span = max(dsb_mean) - min(dsb_mean), ever_detected = any(rna_det >= params$rna_det_frac), .groups = "drop") %>%
+  mutate(expressed = ever_detected | prot_span >= params$prot_range)
+# Class per cell type (Delta z from the median z-scores' difference, i.e.
+# the median over donors of z_p - z_r); only for expressed antibodies.
+ct_sum <- ct_sum %>% left_join(peak %>% select(protein, expressed), by = "protein") %>%
+  mutate(class = factor(ifelse(expressed, as.character(classify(z_p + 0, z_p - dz)), NA), levels = names(class_cols)))
+write_csv(ct_sum, file.path(TAB_DIR, "concordance_per_celltype.csv"))
+prot_sum <- ab_map %>% select(protein, gene) %>% left_join(lin, by = "protein") %>% left_join(peak, by = "protein") %>%
+  left_join(ct_sum %>% count(protein, class) %>% pivot_wider(names_from = class, values_from = n, values_fill = 0), by = "protein") %>%
+  select(-any_of("NA")) %>%
+  mutate(across(any_of(names(class_cols)), ~ replace_na(.x, 0L)),
+         lineage_class = factor(case_when(!expressed ~ "not expressed",
+                                          is.na(lineage_rho) ~ "not estimable",
+                                          lineage_rho >= params$rho_lineage_conc ~ "concordant",
+                                          lineage_rho >= params$rho_lineage_weak ~ "weak",
+                                          TRUE ~ "discordant"),
+                                levels = c("concordant", "weak", "discordant", "not estimable", "not expressed")),
+         peaks_agree = protein_peak == rna_peak)
+write_csv(prot_sum, file.path(TAB_DIR, "concordance_per_protein.csv"))
+lin_n <- table(prot_sum$lineage_class)
+```
+
+Of the `r nrow(prot_sum)` mapped antibodies, **`r lin_n[["concordant"]]` are concordant**
+across cell types (median within-donor ρ ≥ `r params$rho_lineage_conc`),
+`r lin_n[["weak"]]` weakly and **`r lin_n[["discordant"]]` discordant**
+(ρ < `r params$rho_lineage_weak`). `r lin_n[["not expressed"]]` are not expressed (RNA not
+detected anywhere and protein flat across cell types) and carry no information.
+
+```{r lineage-rank, fig.height=22, fig.width=10, fig.cap = figcap("lineage-rank")}
+# Ranked lineage rho per protein with its spread over donors (IQR).
+lin_d <- units_ct %>% group_by(protein, donor) %>% filter(n() >= params$min_celltypes_per_donor) %>%
+  summarise(rho = suppressWarnings(cor(dsb_mean, rna_log2cpm, method = "spearman")), .groups = "drop") %>%
+  group_by(protein) %>% summarise(lo = quantile(rho, 0.25, na.rm = TRUE), hi = quantile(rho, 0.75, na.rm = TRUE), .groups = "drop")
+d <- prot_sum %>% filter(lineage_class != "not expressed", !is.na(lineage_rho)) %>% left_join(lin_d, by = "protein") %>%
+  mutate(label = ifelse(protein == gene, protein, sprintf("%s (%s)", protein, gene)),
+         label = factor(label, levels = label[order(lineage_rho)]))
+LEG[["lineage-rank"]] <- c(sprintf("%d proteins follow their RNA across cell types; %d do not.", lin_n[["concordant"]], lin_n[["discordant"]]),
+  "One row per antibody (target gene in brackets where its name differs); point = median over donors of the within-donor Spearman rho",
+  sprintf("between mean joint DSB and RNA log2 CPM across the donor's broad cell types (donors with >= %d cell types of >= %d cells);", params$min_celltypes_per_donor, params$min_cells),
+  sprintf("bar = interquartile range over donors. Dashed lines: %g (concordant) and %g (discordant below). Not shown: antibodies not", params$rho_lineage_conc, params$rho_lineage_weak),
+  sprintf("expressed (RNA in < %s of cells in every cell type and mean joint DSB spanning < %g). %s.", percent(params$rna_det_frac), params$prot_range, COHORT))
+ggplot(d, aes(lineage_rho, label, colour = lineage_class)) +
+  geom_vline(xintercept = c(params$rho_lineage_weak, params$rho_lineage_conc), linetype = 2, colour = "grey60") +
+  # geom_errorbar with orientation = "y": geom_errorbarh is deprecated in ggplot2 4.
+  geom_errorbar(aes(xmin = lo, xmax = hi), width = 0, orientation = "y", alpha = 0.5) + geom_point(size = 2) +
+  scale_colour_manual(values = c(concordant = "#1B7837", weak = "#E6AB02", discordant = "#C51B7D", `not estimable` = "grey60")) +
+  labs(x = "Lineage concordance (median within-donor Spearman rho across cell types)", y = NULL, colour = NULL) +
+  theme(axis.text.y = element_text(size = 7), legend.position = "top")
+```
+
+```{r lineage-examples, fig.height=9, fig.width=15, fig.cap = figcap("lineage-examples")}
+# Examples: the most concordant and the most discordant proteins among those
+# with RNA detected somewhere and a protein span across cell types (so a
+# mismatch is a real mismatch, not two flat layers). One point = donor x
+# cell type.
+both <- prot_sum %>% filter(ever_detected, prot_span >= params$prot_range, !is.na(lineage_rho))
+ex <- bind_rows(both %>% slice_max(lineage_rho, n = params$n_examples, with_ties = FALSE) %>% mutate(kind = "concordant"),
+                both %>% slice_min(lineage_rho, n = params$n_examples, with_ties = FALSE) %>% mutate(kind = "discordant"))
+d <- units_ct %>% inner_join(ex %>% select(protein, gene, kind, lineage_rho), by = "protein") %>%
+  mutate(panel = sprintf("%s: %s (rho %.2f)", kind, protein, lineage_rho),
+         panel = factor(panel, levels = unique(panel[order(kind, -abs(lineage_rho))])),
+         celltype = factor(celltype, levels = CT_LEVELS))
+LEG[["lineage-examples"]] <- c(sprintf("The %d most concordant and %d most discordant proteins, among those with RNA detected in a cell type and a protein span >= %g.", params$n_examples, params$n_examples, params$prot_range),
+  "One point = one donor x broad cell type (>= 20 cells), coloured by cell type (project palette); x = RNA log2 CPM of the summed counts,",
+  "y = mean joint DSB. Panel title = lineage rho of", fr("lineage-rank"), "The y scale is shared across runs, so part of the vertical spread",
+  sprintf("between donors is run gain (report 53); rho itself is computed within donors. %s.", COHORT))
+ggplot(d, aes(rna_log2cpm, dsb_mean, colour = celltype)) + geom_point(size = 1.4, alpha = 0.8) +
+  facet_wrap(~ panel, scales = "free", ncol = params$n_examples) + scale_colour_manual(values = celltype_cols) +
+  guides(colour = guide_legend(override.aes = list(size = 3), ncol = 2)) +
+  labs(x = "RNA (log2 CPM, donor x cell-type pseudobulk)", y = "Protein (mean joint DSB)", colour = NULL) +
+  theme(strip.text = element_text(size = 8))
+```
+
+```{r protein-table}
+# Per-protein summary, searchable.
+LEG[["protein-table"]] <- c("Per-antibody concordance summary.",
+  "lineage_rho / lineage_class as in", fr("lineage-rank"), "; protein_peak and rna_peak = broad cell type with the highest median (over donors)",
+  "mean joint DSB and RNA log2 CPM; peaks_agree = they are the same cell type; class columns = number of cell types in each",
+  "within-cell-type class (", fr("ct-classes"), "). Full table: tables/concordance_per_protein.csv.")
+datatable(prot_sum %>% arrange(desc(lineage_rho)) %>%
+            transmute(protein, gene, lineage_rho = round(lineage_rho, 2), lineage_class, lineage_donors, protein_peak, rna_peak, peaks_agree,
+                      across(any_of(names(class_cols)))),
+          rownames = FALSE, filter = "top", options = list(pageLength = 15, scrollX = TRUE), caption = dtcap("protein-table"))
+```
+
+# 2. Within each cell type
+
+```{r ct-heatmap, fig.height=24, fig.width=12, fig.cap = figcap("ct-heatmap")}
+# Delta z per antibody and cell type (magenta = more protein than its RNA
+# predicts, blue = less). Rows = expressed antibodies, grouped by lineage
+# class and ordered by lineage rho; columns = cell types in palette order.
+rows <- prot_sum %>% filter(expressed) %>% arrange(lineage_class, desc(lineage_rho)) %>% pull(protein)
+m <- ct_sum %>% filter(protein %in% rows) %>% select(protein, celltype, dz) %>%
+  pivot_wider(names_from = celltype, values_from = dz) %>% column_to_rownames("protein") %>% as.matrix()
+m <- m[rows, intersect(rev(CT_LEVELS), colnames(m)), drop = FALSE]
+lin_lab <- as.character(prot_sum$lineage_class[match(rows, prot_sum$protein)])
+rownames(m) <- with(ab_map, ifelse(protein == gene, protein, sprintf("%s (%s)", protein, gene)))[match(rownames(m), ab_map$protein)]
+n_disc <- sum(abs(ct_sum$dz) >= params$dz_cut & ct_sum$expressed, na.rm = TRUE)
+LEG[["ct-heatmap"]] <- c(sprintf("Where each antibody's protein departs from its RNA: %d of %d expressed antibody x cell-type pairs differ by >= %g SD.",
+                                 n_disc, sum(!is.na(ct_sum$dz) & ct_sum$expressed), params$dz_cut),
+  "Colour = Delta z, the median over donors of z(protein) - z(RNA), each z-scored within the donor across its broad cell types",
+  sprintf("(mean joint DSB; RNA log2 CPM of summed counts; donor x cell-type units >= %d cells, donors with >= %d cell types, >= %d donors per cell type).",
+          params$min_cells, params$min_celltypes_per_donor, params$min_donors),
+  sprintf("Magenta = more protein than the RNA predicts, blue = less; |Delta z| >= %g is called discordant. Grey = not estimable. Left bar = lineage class (%s). %s.",
+          params$dz_cut, fr("lineage-rank"), COHORT))
+draw(Heatmap(m, name = "Δz", cluster_rows = FALSE, cluster_columns = FALSE, na_col = "grey92",
+             col = circlize::colorRamp2(c(-2.5, 0, 2.5), c("#2166AC", "white", "#C51B7D")),
+             left_annotation = rowAnnotation(lineage = lin_lab, show_annotation_name = FALSE,
+                                             col = list(lineage = c(concordant = "#1B7837", weak = "#E6AB02", discordant = "#C51B7D", `not estimable` = "grey60"))),
+             top_annotation = HeatmapAnnotation(celltype = colnames(m), col = list(celltype = celltype_cols[colnames(m)]),
+                                                show_legend = FALSE, show_annotation_name = FALSE),
+             row_names_gp = grid::gpar(fontsize = 7), column_names_gp = grid::gpar(fontsize = 9), use_raster = FALSE))
+```
+
+```{r ct-classes, fig.height=8, fig.width=14, fig.cap = figcap("ct-classes")}
+# Left: class composition per cell type (expressed antibodies). Right:
+# within-cell-type coupling - distribution over antibodies of the median
+# within-donor cell-level rho, where the RNA is detected in the cell type.
+d <- ct_sum %>% filter(!is.na(class)) %>% count(celltype, class) %>% mutate(celltype = factor(celltype, levels = CT_LEVELS))
+dr <- ct_sum %>% filter(expressed, rna_det >= params$rna_det_frac, !is.na(rho)) %>% mutate(celltype = factor(celltype, levels = CT_LEVELS))
+LEG[["ct-classes"]] <- c("Per cell type: how many antibodies agree with their RNA, and how weakly protein and RNA co-vary cell to cell.",
+  sprintf("Left: number of expressed antibodies per broad cell type in each class of %s (concordant above / below the antibody's average", fr("ct-heatmap")),
+  sprintf("cell type; protein > RNA; RNA > protein; |Delta z| cut %g). Right: per cell type, one point per antibody with RNA detected (>= %s of", params$dz_cut, percent(params$rna_det_frac)),
+  "cells with a UMI): the median over donors of the cell-level Spearman rho between joint DSB and log-normalised RNA within each donor x",
+  sprintf("cell type; box = quartiles. Points coloured by cell type (project palette). %s.", COHORT))
+(ggplot(d, aes(n, celltype, fill = class)) + geom_col() + scale_fill_manual(values = class_cols) +
+   labs(x = "antibodies", y = NULL, fill = NULL) + theme(legend.position = "top")) +
+  (ggplot(dr, aes(rho, celltype)) + geom_vline(xintercept = 0, colour = "grey60") +
+     geom_boxplot(outlier.shape = NA, colour = "grey40") +
+     geom_jitter(aes(colour = celltype), height = 0.2, size = 0.8, alpha = 0.6, show.legend = FALSE) +
+     scale_colour_manual(values = celltype_cols) +
+     labs(x = "within-cell-type rho (cell level, median over donors)", y = NULL) + theme(axis.text.y = element_blank())) +
+  plot_layout(widths = c(1.2, 1))
+```
+
+```{r ct-table}
+# The full protein x cell-type table, searchable.
+LEG[["ct-table"]] <- c("Concordance per antibody and broad cell type (expressed antibodies).",
+  "Medians over donor units: Delta z and class as in", fr("ct-heatmap"), "; z_protein, z_RNA; rho (cell-level Spearman within donor);",
+  sprintf("mean joint DSB; prot_pos (share of cells above joint DSB %g, reference only); rna_det (share with a UMI); RNA log2 CPM.", params$joint_gate),
+  "File: tables/concordance_per_celltype.csv.")
+datatable(ct_sum %>% filter(!is.na(class)) %>% left_join(ab_map %>% select(protein, gene), by = "protein") %>%
+            transmute(protein, gene, celltype, class, dz = round(dz, 2), z_protein = round(z_p, 2), z_RNA = round(z_r, 2), n_donors,
+                      rho = round(rho, 2), dsb_mean = round(dsb_mean, 2), prot_pos = round(prot_pos, 2),
+                      rna_det = round(rna_det, 2), rna_log2cpm = round(rna_log2cpm, 2)),
+          rownames = FALSE, filter = "top", options = list(pageLength = 15, scrollX = TRUE), caption = dtcap("ct-table"))
+```
+
+# 3. Script 50's named groups
+
+The groups are script 50's genotype-matched marker groups (normal HSC = cluster 3 from
+normal donors; TP53 HSC = clusters 4, 5, 12 from TP53 donors; FLT3 HSC = clusters 1, 0, 8,
+25 from FLT3 donors; FLT3 GMP and KRAS GMP = cluster 2 split by donor genotype). Normal GMP
+uses script 50's rule: cells from normal donors annotated Early or Late GMP, outside normal HSC.
+
+```{r units-groups}
+# Donor x named-group units, built from script 50's exported per-cell table.
+ng <- readRDS(params$named_groups)
+stopifnot(identical(ng$cluster_resolution, 0.8))
+grp_cells <- ng$cells %>% mutate(across(c(category, celltype, group, pb_group), as.character),
+  cmp_group = case_when(!is.na(pb_group) ~ pb_group,
+                        category == "Normal" & celltype %in% c("Early GMP", "Late GMP") & group != "normal HSC" ~ "normal GMP"),
+  run = as.character(run)) %>% filter(cell %in% colnames(dsb))
+GRP_PATH <- file.path(CACHE_DIR, "units_named_groups.rds")
+if (!file.exists(GRP_PATH) || params$rebuild || !identical(attr(readRDS(GRP_PATH), "key"), unit_key)) {
+  ug <- run_units(grp_cells %>% select(cell, donor, run, cmp_group), "cmp_group")
+  attr(ug, "key") <- unit_key
+  saveRDS(ug, GRP_PATH)
+}
+units_grp <- readRDS(GRP_PATH) %>% rename(group = unit) %>% mutate(group = factor(group, levels = GROUP_LEVELS))
+grp_sum <- units_grp %>% group_by(protein, group) %>%
+  summarise(n_donors = n(), rho = median(rho, na.rm = TRUE), dsb_mean = mean(dsb_mean), prot_pos = median(prot_pos),
+            rna_det = median(rna_det), rna_log2cpm = mean(rna_log2cpm), .groups = "drop") %>%
+  mutate(rho = ifelse(is.nan(rho), NA, rho))
+write_csv(grp_sum, file.path(TAB_DIR, "concordance_per_named_group.csv"))
+
+LEG[["grp-units"]] <- c("Donor units per named group.",
+  sprintf("Donors contributing >= %d cells to each group, their runs and median cells per donor. Groups and their cells from script 50", params$min_cells),
+  "(named_group_cells.rds, resolution 0.8, genotype-matched); normal GMP by script 50's annotation rule.")
+units_grp %>% distinct(group, donor, run, n_cells) %>% group_by(group) %>%
+  summarise(donors = n(), runs = paste(sort(unique(run)), collapse = ", "), `median cells / donor` = median(n_cells), .groups = "drop") %>%
+  kable(caption = tabcap("grp-units"))
+```
+
+```{r grp-heatmap, fig.height=20, fig.width=9, fig.cap = figcap("grp-heatmap")}
+# Group heatmap: within-group cell-level coupling (median over donors of
+# the within-donor rho), shown where the RNA is detected in the group; the
+# tile text is the rho. Rows = expressed antibodies with RNA detected in
+# >= 1 group, ordered by lineage class then lineage rho, so section 1's
+# verdict sits beside them.
+gl <- grp_sum %>% filter(protein %in% prot_sum$protein[prot_sum$expressed]) %>%
+  mutate(rho = ifelse(rna_det >= params$rna_det_frac, rho, NA)) %>% group_by(protein) %>% filter(any(!is.na(rho))) %>% ungroup()
+rows <- prot_sum %>% filter(protein %in% gl$protein) %>% arrange(lineage_class, desc(lineage_rho)) %>% pull(protein)
+rho_m <- gl %>% select(protein, group, rho) %>% pivot_wider(names_from = group, values_from = rho) %>% column_to_rownames("protein") %>% as.matrix()
+cols_g <- intersect(GROUP_LEVELS, colnames(rho_m))
+rho_m <- rho_m[rows, cols_g, drop = FALSE]
+lin_lab <- as.character(prot_sum$lineage_class[match(rows, prot_sum$protein)])
+LEG[["grp-heatmap"]] <- c("Within script 50's named groups, protein and RNA co-vary cell to cell only weakly, beside each antibody's across-cell-type verdict.",
+  sprintf("Colour and number = median over donors of the cell-level Spearman rho between joint DSB and log-normalised RNA within each donor x group (>= %d cells),", params$min_cells),
+  sprintf("shown where the RNA is detected (>= %s of cells with a UMI); grey = not detected. Left bar = lineage class from", percent(params$rna_det_frac)), fr("lineage-rank"),
+  ". Donors per group:", tr("grp-units"), ". Groups from script 50 (resolution 0.8, genotype-matched); normal GMP by script 50's annotation rule.")
+draw(Heatmap(rho_m, name = "rho", cluster_rows = FALSE, cluster_columns = FALSE, na_col = "grey92",
+             col = circlize::colorRamp2(c(-0.2, 0, 0.6), c("#2166AC", "white", "#1B7837")),
+             cell_fun = function(j, i, x, y, w, h, fill) if (!is.na(rho_m[i, j])) grid::grid.text(sprintf("%.2f", rho_m[i, j]), x, y, gp = grid::gpar(fontsize = 5.5)),
+             top_annotation = HeatmapAnnotation(group = cols_g, col = list(group = group_cols[cols_g]), show_legend = FALSE, show_annotation_name = FALSE),
+             left_annotation = rowAnnotation(lineage = lin_lab, show_annotation_name = FALSE,
+                                             col = list(lineage = c(concordant = "#1B7837", weak = "#E6AB02", discordant = "#C51B7D",
+                                                                    `not estimable` = "grey60", `not expressed` = "grey90"))),
+             row_labels = with(ab_map, ifelse(protein == gene, protein, sprintf("%s (%s)", protein, gene)))[match(rows, ab_map$protein)],
+             row_names_gp = grid::gpar(fontsize = 6.5), column_names_gp = grid::gpar(fontsize = 10), use_raster = FALSE))
+```
+
+# 4. Do AML vs normal differences agree between protein and RNA?
+
+The four contrasts are those in script 50 section 5: TP53 HSC and FLT3 HSC vs normal HSC,
+FLT3 GMP and KRAS GMP vs normal GMP. The **RNA** side is script 50's pseudobulk limma-voom
+result (donor pseudobulks, FDR < `r params$fdr_cutoff`, |log2FC| ≥ `r params$logfc_cutoff`).
+The **protein** side is descriptive: the difference in mean joint DSB between the groups
+(mean over donors of each donor's mean), a change when it is at least `r params$delta_dsb`
+joint DSB unit. The joint scale is compressed relative to per-run DSB (see "Joint DSB scale"),
+so this threshold is not small. No protein p-values are given. Each group comes from a few donors in a few runs, and
+run and donor are nested, so a run term cannot be fitted reliably here (report 53's usage
+rule). Proteins on report 53's run-spread caveat list are marked †. Multi-gene antibodies
+have no single RNA logFC and are left out.
+
+```{r contrasts}
+# Protein delta per contrast and its join to script 50's RNA DE; class per
+# protein from the two calls.
+CONTRASTS <- c(`TP53 HSC` = "normal HSC", `FLT3 HSC` = "normal HSC", `FLT3 GMP` = "normal GMP", `KRAS GMP` = "normal GMP")
+rna_de <- readRDS(params$rna_de)
+stopifnot(all(names(CONTRASTS) %in% names(rna_de)))
+donor_means <- units_grp %>% group_by(protein, group) %>% summarise(dsb = mean(dsb_mean), n = n(), .groups = "drop")
+single <- ab_map %>% filter(!grepl("\\+", gene))
+cmp <- imap_dfr(CONTRASTS, function(ref, g) {
+  a <- donor_means %>% filter(group == g) %>% select(protein, dsb_aml = dsb, n_aml = n)
+  b <- donor_means %>% filter(group == ref) %>% select(protein, dsb_ref = dsb, n_ref = n)
+  inner_join(a, b, by = "protein") %>% inner_join(single %>% select(protein, gene), by = "protein") %>%
+    left_join(rna_de[[g]] %>% select(gene, logFC, FDR), by = "gene") %>%
+    mutate(contrast = sprintf("%s vs %s", g, ref), delta = dsb_aml - dsb_ref)
+}) %>% mutate(
+  prot_call = case_when(delta >= params$delta_dsb ~ "up", delta <= -params$delta_dsb ~ "down", TRUE ~ "flat"),
+  rna_call  = case_when(is.na(FDR) ~ "not tested", FDR < params$fdr_cutoff & logFC >= params$logfc_cutoff ~ "up",
+                        FDR < params$fdr_cutoff & logFC <= -params$logfc_cutoff ~ "down", TRUE ~ "flat"),
+  agreement = factor(case_when(prot_call != "flat" & prot_call == rna_call ~ "same direction",
+                               prot_call != "flat" & rna_call %in% c("up", "down") ~ "opposite",
+                               prot_call != "flat" ~ "protein only",
+                               rna_call %in% c("up", "down") ~ "RNA only",
+                               TRUE ~ "neither"),
+                     levels = c("same direction", "opposite", "protein only", "RNA only", "neither")),
+  label = paste0(protein, ifelse(protein %in% RUN_CAVEAT, "†", "")),
+  contrast = factor(contrast, levels = sprintf("%s vs %s", names(CONTRASTS), CONTRASTS)))
+write_csv(cmp, file.path(TAB_DIR, "contrast_protein_vs_rna.csv"))
+agree_cols <- c(`same direction` = "#1B7837", opposite = "#D73027", `protein only` = "#C51B7D", `RNA only` = "#4393C3", neither = "grey80")
+```
+
+```{r contrast-summary}
+# Per contrast: agreement counts and the Spearman rho of protein delta vs
+# RNA logFC over all proteins with a tested RNA logFC.
+cs <- cmp %>% group_by(contrast) %>%
+  summarise(proteins = n(), `donors (AML / ref)` = sprintf("%d / %d", n_aml[1], n_ref[1]),
+            rho = cor(delta, logFC, method = "spearman", use = "complete.obs"),
+            `same direction` = sum(agreement == "same direction"), opposite = sum(agreement == "opposite"),
+            `protein only` = sum(agreement == "protein only"), `RNA only` = sum(agreement == "RNA only"), .groups = "drop")
+LEG[["contrast-summary"]] <- c(sprintf("Protein and RNA differences correlate (rho %.2f-%.2f), %d antibody x contrast pairs point in opposite directions, and most protein changes have no significant RNA change.",
+                                       min(cs$rho), max(cs$rho), sum(cs$opposite)),
+  "Per contrast: antibodies with a single gene and both groups measured; donors per side; Spearman rho between protein delta (mean",
+  "joint DSB, AML group minus reference, mean of donor means) and RNA log2FC (script 50 pseudobulk limma-voom); counts per agreement",
+  sprintf("class (protein change |delta| >= %g; RNA change FDR < %g and |log2FC| >= %g).", params$delta_dsb, params$fdr_cutoff, params$logfc_cutoff))
+kable(cs %>% mutate(rho = round(rho, 2)), caption = tabcap("contrast-summary"))
+```
+
+```{r contrast-scatter, fig.height=10, fig.width=14, fig.cap = figcap("contrast-scatter")}
+# Protein delta vs RNA logFC, one panel per contrast; every protein that
+# changes on either layer is labelled.
+d <- cmp %>% filter(!is.na(logFC))
+LEG[["contrast-scatter"]] <- c("Where the AML vs normal protein and RNA differences disagree.",
+  "One point = one antibody; x = RNA log2FC (script 50 pseudobulk, AML group vs reference), y = protein delta (mean joint DSB);",
+  sprintf("colour = agreement class (thresholds: dashed lines, |delta| %g; RNA FDR < %g and |log2FC| %g). Labelled: every antibody", params$delta_dsb, params$fdr_cutoff, params$logfc_cutoff),
+  "that changes on either layer; † = run-spread caveat (report 53): its delta can include run gain. Donors per group:", tr("grp-units"), ".")
+ggplot(d, aes(logFC, delta, colour = agreement)) +
+  geom_hline(yintercept = c(-1, 1) * params$delta_dsb, linetype = 2, colour = "grey70") +
+  geom_vline(xintercept = c(-1, 1) * params$logfc_cutoff, linetype = 2, colour = "grey70") +
+  geom_point(size = 1.8, alpha = 0.85) +
+  geom_text_repel(data = d %>% filter(agreement != "neither"), aes(label = label), size = 2.8, max.overlaps = 30,
+                  min.segment.length = 0, seed = 1, show.legend = FALSE) +
+  facet_wrap(~ contrast, ncol = 2) + scale_colour_manual(values = agree_cols) +
+  labs(x = "RNA log2FC (pseudobulk, script 50)", y = "Protein delta (mean joint DSB)", colour = NULL) +
+  theme(legend.position = "top")
+```
+
+```{r contrast-table}
+# Every antibody that changes on at least one layer, per contrast.
+LEG[["contrast-table"]] <- c("Antibodies that change on at least one layer, per contrast.",
+  "Mean joint DSB per side, delta, RNA log2FC and FDR (script 50), calls and agreement as in", fr("contrast-scatter"), "; † = run-spread caveat.",
+  "File (all antibodies): tables/contrast_protein_vs_rna.csv.")
+datatable(cmp %>% filter(agreement != "neither") %>% arrange(contrast, agreement, desc(abs(delta))) %>%
+            transmute(contrast, protein = label, gene, agreement, dsb_aml = round(dsb_aml, 2), dsb_ref = round(dsb_ref, 2),
+                      delta = round(delta, 2), logFC = round(logFC, 2), FDR = signif(FDR, 2)),
+          rownames = FALSE, filter = "top", options = list(pageLength = 15, scrollX = TRUE), caption = dtcap("contrast-table"))
+```
+
+# Summary in numbers
+
+```{r summary-numbers}
+# The numbers the Conclusions are written from, in one place.
+cls_tot <- ct_sum %>% filter(!is.na(class)) %>% count(class) %>% mutate(share = percent(n / sum(n), 1))
+cat(sprintf("Mapped antibodies: %d of %d\n", nrow(ab_map), nrow(ab_status)))
+cat("Lineage classes:", paste(sprintf("%s %d", names(lin_n), lin_n), collapse = "; "), "\n")
+cat(sprintf("Protein peak = RNA peak cell type: %d of %d expressed antibodies\n",
+            sum(prot_sum$peaks_agree & prot_sum$expressed, na.rm = TRUE), sum(prot_sum$expressed)))
+cat("Per-cell-type classes (expressed antibodies):", paste(sprintf("%s %d (%s)", cls_tot$class, cls_tot$n, cls_tot$share), collapse = "; "), "\n")
+cat("Concordant:", paste(prot_sum %>% filter(lineage_class == "concordant") %>% arrange(desc(lineage_rho)) %>% pull(protein), collapse = ", "), "\n")
+cat("Discordant:", paste(prot_sum %>% filter(lineage_class == "discordant") %>% arrange(lineage_rho) %>% pull(protein), collapse = ", "), "\n")
+cat("Most 'protein > RNA' cell types:", paste(ct_sum %>% filter(class == "protein > RNA") %>% count(protein, sort = TRUE) %>% head(15) %>%
+                                              transmute(x = sprintf("%s (%d)", protein, n)) %>% pull(x), collapse = ", "), "\n")
+cat("Most 'RNA > protein' cell types:", paste(ct_sum %>% filter(class == "RNA > protein") %>% count(protein, sort = TRUE) %>% head(15) %>%
+                                              transmute(x = sprintf("%s (%d)", protein, n)) %>% pull(x), collapse = ", "), "\n")
+cat("Cell types by share discordant:", paste(ct_sum %>% filter(!is.na(class)) %>% group_by(celltype) %>%
+                                             summarise(p = mean(class %in% c("protein > RNA", "RNA > protein"))) %>% arrange(desc(p)) %>%
+                                             transmute(x = sprintf("%s %s", celltype, percent(p, 1))) %>% pull(x), collapse = ", "), "\n")
+cat("Same direction per contrast:", paste(sprintf("%s %d/%d", cs$contrast, cs$`same direction`, cs$`same direction` + cs$`protein only` + cs$`RNA only` + cs$opposite), collapse = "; "), "\n")
+cat("Protein only per contrast:", paste(cmp %>% filter(agreement == "protein only") %>% group_by(contrast) %>%
+                                        summarise(x = paste(label, collapse = ", ")) %>% transmute(y = sprintf("[%s] %s", contrast, x)) %>% pull(y), collapse = " "), "\n")
+cat("Contrast rho:", paste(sprintf("%s %.2f", cs$contrast, cs$rho), collapse = "; "), "\n")
+cat("Opposite direction:", paste(cmp %>% filter(agreement == "opposite") %>% transmute(x = sprintf("%s (%s)", label, contrast)) %>% pull(x), collapse = ", "), "\n")
+```
+
+# Session info
+
+```{r session}
+# Package versions used for this render.
+sessionInfo()
+```

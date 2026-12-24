@@ -1,0 +1,837 @@
+---
+title: "COMPOSITE vs scDblFinder doublet calling"
+subtitle: "`r paste(params$run_id, params$sample, sep = ' / ')`"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  run_id: "260528_VH01624_464_222K7VKNX"
+  sample: "LK2-GEX"
+  sample_short: "LK2"
+  results_dir: "../results_nf"
+  composite_dir: "../results/composite_doublets"
+  adt_mode: "raw"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 9, dpi = 130)
+
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(tidyr)
+  library(ggplot2)
+  library(readr)
+  library(stringr)
+  library(purrr)
+  library(scales)
+  library(knitr)
+  library(Matrix)
+})
+
+HAS_GGALLUVIAL <- requireNamespace("ggalluvial", quietly = TRUE)
+
+RUN_ID   <- params$run_id
+SAMPLE   <- params$sample
+RUN_DIR  <- file.path(params$results_dir, RUN_ID)
+COMP_DIR <- file.path(params$composite_dir, RUN_ID, SAMPLE)
+MODE_DIR <- file.path(COMP_DIR, params$adt_mode)
+
+# ---------------------------------------------------------------
+# Helpers - same defensive-read convention as 21.run_qc_report.Rmd:
+# a missing file returns NULL rather than erroring, so this renders
+# even when only part of the pipeline has been run.
+# ---------------------------------------------------------------
+safe_read_csv <- function(path, ...) {
+  if (!file.exists(path)) return(NULL)
+  suppressWarnings(read_csv(path, show_col_types = FALSE, ...))
+}
+
+count_lines <- function(path) {
+  if (!file.exists(path)) return(NA_integer_)
+  length(readLines(path))
+}
+
+# Tables written by R keep the barcode in an unnamed rowname column.
+name_barcode_col <- function(df) {
+  if (is.null(df)) return(NULL)
+  if (!"barcode" %in% names(df) && names(df)[1] %in% c("", "...1", "X1")) {
+    names(df)[1] <- "barcode"
+  }
+  df
+}
+
+# Palette and lineage mapping lifted from 21.run_qc_report.Rmd so cell types
+# are coloured identically across the two reports.
+celltype_cols <- c(
+  "HSC MPP" = "#1B9E77", "LMPP" = "#66C2A5", "MEP" = "#B2DF8A", "GMP" = "#33A02C",
+  "Early GMP" = "#A6D854", "Late GMP" = "#006D2C", "Cycling Progenitor" = "#00441B",
+  "EoBasoMast Precursor" = "#8DD3C7", "Megakaryocyte Precursor" = "#4DAF4A",
+  "Monocyte" = "#E31A1C", "Pro-Monocyte" = "#FB6A4A", "cDC" = "#FD8D3C", "pDC" = "#FCBBA1",
+  "Naive T" = "#2171B5", "CD4 Memory T" = "#6BAED6", "CD8 Memory T" = "#08519C", "NK" = "#54278F",
+  "Early Lymphoid" = "#9E9AC8", "B" = "#3182BD", "Pre-B" = "#9ECAE1", "Pro-B" = "#C6DBEF",
+  "Plasma Cell" = "#756BB1", "Early Erythroid" = "#F768A1", "Late Erythroid" = "#C51B8A"
+)
+
+assign_lineage <- function(celltype) {
+  case_when(
+    celltype %in% c("HSC MPP", "LMPP", "MEP", "GMP", "Early GMP", "Late GMP",
+                    "Cycling Progenitor", "EoBasoMast Precursor",
+                    "Megakaryocyte Precursor") ~ "Stem / progenitor",
+    celltype %in% c("Monocyte", "Pro-Monocyte", "cDC", "pDC") ~ "Myeloid / DC",
+    celltype %in% c("Naive T", "CD4 Memory T", "CD8 Memory T", "NK",
+                    "Early Lymphoid", "B", "Pre-B", "Pro-B", "Plasma Cell") ~ "Lymphoid",
+    celltype %in% c("Early Erythroid", "Late Erythroid") ~ "Erythroid",
+    TRUE ~ "Other"
+  )
+}
+
+extend_palette <- function(base_cols, all_levels) {
+  missing <- setdiff(all_levels, names(base_cols))
+  if (length(missing) > 0) {
+    base_cols <- c(base_cols, setNames(scales::hue_pal()(length(missing)), missing))
+  }
+  base_cols
+}
+
+# The four ways the two callers can agree or disagree. This is the spine of
+# the whole report - every composition plot below is faceted on it.
+CONCORDANCE_LEVELS <- c("Both singlet", "scDblFinder only",
+                        "COMPOSITE only", "Both doublet")
+concordance_cols <- c(
+  "Both singlet"     = "#B0B0B0",
+  "scDblFinder only" = "#dd8452",
+  "COMPOSITE only"   = "#4c72b0",
+  "Both doublet"     = "#8B1A1A"
+)
+
+# Stacked-proportion composition plot, faceted by concordance category.
+plot_composition <- function(df, type_col, title, subtitle = NULL, cols = NULL) {
+  d <- df %>%
+    filter(!is.na(.data[[type_col]]), !is.na(concordance)) %>%
+    count(concordance, type = .data[[type_col]], name = "n")
+  if (nrow(d) == 0) {
+    cat("\n_No cells with this annotation._\n\n"); return(invisible(NULL))
+  }
+  pal <- extend_palette(cols %||% celltype_cols, unique(d$type))
+  n_lab <- d %>% group_by(concordance) %>%
+    summarise(n = sum(n), .groups = "drop") %>%
+    mutate(lab = paste0(concordance, "\n(n = ", comma(n), ")"))
+  d <- left_join(d, n_lab %>% select(concordance, lab), by = "concordance") %>%
+    mutate(lab = factor(lab, levels = n_lab$lab[order(match(n_lab$concordance,
+                                                            CONCORDANCE_LEVELS))]))
+  ggplot(d, aes(x = lab, y = n, fill = type)) +
+    geom_col(position = "fill") +
+    scale_y_continuous(labels = percent) +
+    scale_fill_manual(values = pal) +
+    labs(title = title, subtitle = subtitle, x = "", y = "Proportion of cells",
+         fill = "") +
+    theme_minimal(base_size = 11) +
+    theme(axis.text.x = element_text(angle = 20, hjust = 1),
+          legend.key.size = unit(0.4, "cm"))
+}
+
+`%||%` <- function(a, b) if (is.null(a)) b else a
+```
+
+```{r load-composite}
+comp_file <- file.path(MODE_DIR, "tables", "00_composite_calls_with_metadata.csv")
+calls <- safe_read_csv(comp_file)
+
+COMPOSITE_AVAILABLE <- !is.null(calls) && nrow(calls) > 0
+```
+
+```{r no-data, eval = !COMPOSITE_AVAILABLE, results = "asis"}
+cat(sprintf("
+> **No COMPOSITE output found.**
+>
+> Expected: `%s`
+>
+> Run `28.composite_doublets_CITE.py` (via `28.composite_doublets_CITE.sh`)
+> for run `%s` / sample `%s` with `--adt-mode %s` first, then re-render this
+> report. Everything below depends on that table.
+", comp_file, RUN_ID, SAMPLE, params$adt_mode))
+```
+
+```{r stop-if-missing, eval = !COMPOSITE_AVAILABLE}
+knitr::knit_exit()
+```
+
+```{r prepare}
+calls <- name_barcode_col(calls)
+
+# Fine cell type lives only in 08_annotate, which runs downstream of demux, so
+# it covers a strict subset of the cells scored here. Broad type comes along
+# with the scDblFinder metadata and covers everything.
+annot <- name_barcode_col(safe_read_csv(
+  file.path(RUN_DIR, "08_annotate", SAMPLE, "tables",
+            "cell_metadata_demux_ADT_BoneMarrowMap.csv")))
+
+if (!is.null(annot) && "predicted_CellType" %in% names(annot)) {
+  calls <- left_join(
+    calls,
+    annot %>% select(barcode, predicted_CellType,
+                     any_of(c("predicted_CellType_prob", "mapping_error_score"))),
+    by = "barcode"
+  )
+}
+
+# Anything optional gets materialised as all-NA rather than left absent, so a
+# partial run degrades into empty panels instead of an error partway through.
+for (col in c("hto_class", "vireo_class", "predicted_CellType_Broad",
+              "predicted_CellType", "percent.mt", "scDblFinder.score",
+              "sample_name")) {
+  if (!col %in% names(calls)) calls[[col]] <- NA
+}
+
+stopifnot("scDblFinder.class missing - was 28 run with --cell-set scdblfinder?" =
+            "scDblFinder.class" %in% names(calls))
+
+sdf_class  <- tolower(as.character(calls$scDblFinder.class))
+comp_class <- ifelse(calls$composite_class == 1, "doublet", "singlet")
+
+calls <- calls %>%
+  mutate(
+    scDblFinder_call = factor(sdf_class, levels = c("singlet", "doublet")),
+    COMPOSITE_call   = factor(comp_class, levels = c("singlet", "doublet")),
+    COMPOSITE_ADT_call = factor(ifelse(composite_adt_class == 1, "doublet", "singlet"),
+                                levels = c("singlet", "doublet")),
+    COMPOSITE_RNA_call = factor(ifelse(composite_rna_class == 1, "doublet", "singlet"),
+                                levels = c("singlet", "doublet")),
+    concordance = factor(case_when(
+      scDblFinder_call == "singlet" & COMPOSITE_call == "singlet" ~ "Both singlet",
+      scDblFinder_call == "doublet" & COMPOSITE_call == "singlet" ~ "scDblFinder only",
+      scDblFinder_call == "singlet" & COMPOSITE_call == "doublet" ~ "COMPOSITE only",
+      scDblFinder_call == "doublet" & COMPOSITE_call == "doublet" ~ "Both doublet"
+    ), levels = CONCORDANCE_LEVELS),
+    lineage = assign_lineage(predicted_CellType_Broad),
+    HTO_call = factor(tolower(as.character(hto_class)),
+                      levels = c("singlet", "doublet", "negative"))
+  )
+
+n_total <- nrow(calls)
+n_fine  <- sum(!is.na(calls$predicted_CellType))
+n_hto   <- sum(!is.na(calls$HTO_call))
+run_params_file <- file.path(MODE_DIR, "tables", "99_run_parameters.json")
+```
+
+# What this compares
+
+`r sprintf("**%s cells**, scored by both callers on identical input.", comma(n_total))`
+COMPOSITE (`sccomposite` v1.0.0, ADT + RNA jointly) and scDblFinder both ran on
+the CellRanger raw counts subset to the CellBender barcode list, so this is a
+like-for-like comparison rather than one caller sitting downstream of the other.
+
+ADT mode: **`r params$adt_mode`** — raw ADT UMI counts, which is the only thing
+COMPOSITE's model accepts (it has no ambient component, and its goodness-of-fit
+step calls `np.bincount()`, which rejects the negative values DSB produces).
+
+Two coverage limits to keep in mind when reading the composition sections:
+
+- **Broad** cell type (`predicted_CellType_Broad`) is available for all
+  `r comma(n_total)` cells.
+- **Fine** cell type (`predicted_CellType`) comes from `08_annotate`, which
+  runs downstream of demultiplexing, so it covers only
+  `r sprintf("%s cells (%s)", comma(n_fine), percent(n_fine / n_total, 0.1))`.
+  Fine-composition panels are that subset only, and are biased toward cells
+  the pipeline already decided to keep.
+- HTO truth exists for `r sprintf("%s cells (%s)", comma(n_hto), percent(n_hto / n_total, 0.1))`
+  for the same reason — `PROCESS_CELLSNP_HTO` runs on scDblFinder's *filtered*
+  object, so cells scDblFinder called doublets were never hashed.
+
+# Cell counts across the pipeline
+
+The funnel from `21.run_qc_report.Rmd`, with the two doublet callers shown as
+parallel branches off the same CellBender barcode set rather than in series.
+
+```{r funnel}
+cr_dir  <- file.path(RUN_DIR, "01_cellranger", SAMPLE, SAMPLE, "outs")
+metrics <- safe_read_csv(file.path(cr_dir, "metrics_summary.csv"))
+n_cellranger <- if (!is.null(metrics)) {
+  as.integer(gsub(",", "", metrics[["Estimated Number of Cells"]][1]))
+} else NA_integer_
+
+n_emptydrops <- count_lines(file.path(RUN_DIR, "02_emptydrops", SAMPLE,
+                                      "barcodes", "emptydrops_barcodes.txt"))
+n_cellbender <- count_lines(file.path(RUN_DIR, "02_cellbender", SAMPLE,
+                                      "barcodes", "cellbender_barcodes.txt"))
+
+funnel <- tibble(
+  step = factor(c("CellRanger", "EmptyDrops", "CellBender",
+                  "Doublet-caller input", "scDblFinder singlets",
+                  "COMPOSITE singlets", "Singlet by both"),
+                levels = c("CellRanger", "EmptyDrops", "CellBender",
+                           "Doublet-caller input", "scDblFinder singlets",
+                           "COMPOSITE singlets", "Singlet by both")),
+  n_cells = c(
+    n_cellranger, n_emptydrops, n_cellbender,
+    n_total,
+    sum(calls$scDblFinder_call == "singlet", na.rm = TRUE),
+    sum(calls$COMPOSITE_call == "singlet", na.rm = TRUE),
+    sum(calls$concordance == "Both singlet", na.rm = TRUE)
+  )
+)
+
+kable(funnel %>% mutate(n_cells = comma(n_cells)),
+      col.names = c("Step", "Cells"))
+```
+
+```{r funnel-plot, fig.height=4.5}
+ggplot(funnel, aes(x = step, y = n_cells, group = 1)) +
+  geom_line(linewidth = 0.9, colour = "grey40") +
+  geom_point(size = 3, colour = "#4c72b0") +
+  geom_text(aes(label = comma(n_cells)), vjust = -0.9, size = 3) +
+  scale_y_log10(labels = comma, expand = expansion(mult = c(0.05, 0.15))) +
+  theme_minimal(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 35, hjust = 1)) +
+  labs(title = "Cell count funnel, with both doublet callers on the same input",
+       x = "", y = "Cells (log scale)")
+```
+
+# Doublet calls
+
+```{r rates}
+rate_tbl <- tibble(
+  Method = c("scDblFinder", "COMPOSITE (joint)", "COMPOSITE (ADT only)",
+             "COMPOSITE (RNA only)"),
+  Doublets = c(
+    sum(calls$scDblFinder_call   == "doublet", na.rm = TRUE),
+    sum(calls$COMPOSITE_call     == "doublet", na.rm = TRUE),
+    sum(calls$COMPOSITE_ADT_call == "doublet", na.rm = TRUE),
+    sum(calls$COMPOSITE_RNA_call == "doublet", na.rm = TRUE)
+  )
+) %>% mutate(Rate = percent(Doublets / n_total, 0.1),
+             Doublets = comma(Doublets))
+
+kable(rate_tbl)
+```
+
+```{r crosstab}
+ct <- calls %>%
+  count(scDblFinder_call, COMPOSITE_call, name = "n") %>%
+  mutate(pct = percent(n / sum(n), 0.1), cell = paste0(comma(n), " (", pct, ")")) %>%
+  select(-n, -pct) %>%
+  pivot_wider(names_from = COMPOSITE_call, values_from = cell, values_fill = "0")
+
+kable(ct, caption = "scDblFinder (rows) vs COMPOSITE joint call (columns)")
+```
+
+## Alluvial: scDblFinder to COMPOSITE
+
+```{r alluvial-2, fig.height=5.5}
+allu <- calls %>%
+  filter(!is.na(scDblFinder_call), !is.na(COMPOSITE_call)) %>%
+  count(scDblFinder_call, COMPOSITE_call, concordance, name = "n")
+
+if (HAS_GGALLUVIAL) {
+  ggplot(allu, aes(y = n, axis1 = scDblFinder_call, axis2 = COMPOSITE_call)) +
+    ggalluvial::geom_alluvium(aes(fill = concordance), width = 0.28, alpha = 0.85) +
+    ggalluvial::geom_stratum(width = 0.28, fill = "grey95", colour = "grey40") +
+    geom_text(stat = ggalluvial::StatStratum, aes(label = after_stat(stratum)), size = 3.4) +
+    scale_x_discrete(limits = c("scDblFinder", "COMPOSITE"), expand = c(0.12, 0.05)) +
+    scale_y_continuous(labels = comma) +
+    scale_fill_manual(values = concordance_cols, drop = FALSE) +
+    theme_minimal(base_size = 11) +
+    labs(title = "Where the two callers agree and disagree",
+         subtitle = sprintf("%s cells scored by both on identical input", comma(n_total)),
+         y = "Cells", x = "", fill = "")
+} else {
+  cat("\n_`ggalluvial` is not installed - showing a stacked bar instead._\n\n")
+  ggplot(allu, aes(x = scDblFinder_call, y = n, fill = concordance)) +
+    geom_col() +
+    scale_fill_manual(values = concordance_cols, drop = FALSE) +
+    scale_y_continuous(labels = comma) +
+    theme_minimal(base_size = 11) +
+    labs(x = "scDblFinder call", y = "Cells", fill = "")
+}
+```
+
+```{r alluvial-modalities, fig.height=5.5}
+allu3 <- calls %>%
+  filter(!is.na(COMPOSITE_RNA_call), !is.na(COMPOSITE_ADT_call)) %>%
+  count(scDblFinder_call, COMPOSITE_RNA_call, COMPOSITE_ADT_call,
+        concordance, name = "n")
+
+if (HAS_GGALLUVIAL) {
+  ggplot(allu3, aes(y = n, axis1 = scDblFinder_call, axis2 = COMPOSITE_RNA_call,
+                    axis3 = COMPOSITE_ADT_call)) +
+    ggalluvial::geom_alluvium(aes(fill = concordance), width = 0.26, alpha = 0.85) +
+    ggalluvial::geom_stratum(width = 0.26, fill = "grey95", colour = "grey40") +
+    geom_text(stat = ggalluvial::StatStratum, aes(label = after_stat(stratum)), size = 3.2) +
+    scale_x_discrete(limits = c("scDblFinder", "COMPOSITE RNA", "COMPOSITE ADT"),
+                     expand = c(0.12, 0.05)) +
+    scale_y_continuous(labels = comma) +
+    scale_fill_manual(values = concordance_cols, drop = FALSE) +
+    theme_minimal(base_size = 11) +
+    labs(title = "Which modality drives the COMPOSITE call",
+         subtitle = "scDblFinder is RNA-only, so the ADT axis is the genuinely new information",
+         y = "Cells", x = "", fill = "")
+}
+```
+
+```{r alluvial-hto, fig.height=5.5}
+allu_hto <- calls %>%
+  filter(!is.na(HTO_call), HTO_call != "negative") %>%
+  droplevels() %>%
+  count(scDblFinder_call, COMPOSITE_call, HTO_call, concordance, name = "n")
+
+if (HAS_GGALLUVIAL && nrow(allu_hto) > 0) {
+  ggplot(allu_hto, aes(y = n, axis1 = scDblFinder_call, axis2 = COMPOSITE_call,
+                       axis3 = HTO_call)) +
+    ggalluvial::geom_alluvium(aes(fill = concordance), width = 0.26, alpha = 0.85) +
+    ggalluvial::geom_stratum(width = 0.26, fill = "grey95", colour = "grey40") +
+    geom_text(stat = ggalluvial::StatStratum, aes(label = after_stat(stratum)), size = 3.2) +
+    scale_x_discrete(limits = c("scDblFinder", "COMPOSITE", "HTO"),
+                     expand = c(0.12, 0.05)) +
+    scale_y_continuous(labels = comma) +
+    scale_fill_manual(values = concordance_cols, drop = FALSE) +
+    theme_minimal(base_size = 11) +
+    labs(title = "Both callers against the hashing ground truth",
+         subtitle = paste("HTO 'Negative' cells excluded;",
+                          "hashing only covers cells scDblFinder kept, so the",
+                          "'scDblFinder only' band is largely absent here"),
+         y = "Cells", x = "", fill = "")
+}
+```
+
+```{r benchmark-table}
+bench <- safe_read_csv(file.path(MODE_DIR, "tables", "02_benchmark_vs_reference.csv"))
+if (!is.null(bench)) {
+  kable(
+    bench %>%
+      filter(truth == "HTO") %>%
+      select(prediction, n_evaluated, truth_doublets, pred_doublets,
+             TP, FP, FN, precision, recall, f1) %>%
+      mutate(across(c(precision, recall, f1), ~ round(.x, 3))),
+    caption = paste("Agreement with HTO hashing calls. With 4 hashtags HTODemux",
+                    "is blind to same-hash doublets, so its doublet count is a",
+                    "floor - treat recall as optimistic and precision as",
+                    "pessimistic.")
+  )
+}
+```
+
+# Cellular composition by category
+
+Each panel is one of the four agreement categories. If a caller is flagging
+real multiplets, its doublet-only category should be enriched for the
+implausible mixtures — lymphoid/myeloid or erythroid/lymphoid doublets show up
+as a category whose composition looks like a blend rather than like any single
+population.
+
+## Lineage
+
+```{r comp-lineage, fig.height=4.5}
+lineage_cols <- c("Stem / progenitor" = "#1B9E77", "Myeloid / DC" = "#E31A1C",
+                  "Lymphoid" = "#2171B5", "Erythroid" = "#F768A1",
+                  "Other" = "grey70")
+plot_composition(calls %>% filter(!is.na(predicted_CellType_Broad)),
+                 "lineage", "Lineage composition by agreement category",
+                 cols = lineage_cols)
+```
+
+## Broad cell type
+
+```{r comp-broad, fig.height=5.5}
+plot_composition(calls, "predicted_CellType_Broad",
+                 "Broad cell-type composition by agreement category",
+                 subtitle = sprintf("All %s scored cells", comma(n_total)))
+```
+
+```{r comp-broad-counts}
+calls %>%
+  filter(!is.na(predicted_CellType_Broad), !is.na(concordance)) %>%
+  count(predicted_CellType_Broad, concordance) %>%
+  pivot_wider(names_from = concordance, values_from = n, values_fill = 0) %>%
+  mutate(Total = rowSums(across(where(is.numeric)))) %>%
+  arrange(desc(Total)) %>%
+  kable(caption = "Cells per broad type and agreement category")
+```
+
+## Fine cell type
+
+```{r comp-fine, fig.height=6.5, eval = n_fine > 0}
+plot_composition(calls %>% filter(!is.na(predicted_CellType)),
+                 "predicted_CellType",
+                 "Fine cell-type composition by agreement category",
+                 subtitle = sprintf(
+                   "Only the %s cells with 08_annotate labels (%s of those scored) - biased toward cells the pipeline kept",
+                   comma(n_fine), percent(n_fine / n_total, 0.1)))
+```
+
+```{r comp-fine-missing, eval = n_fine == 0, results = "asis"}
+cat("\n_No `predicted_CellType` column found in `08_annotate` for this sample._\n\n")
+```
+
+# Are the removed cells really doublets?
+
+The question that matters before COMPOSITE goes into the workflow: when it
+flags a cell that scDblFinder kept, is that a genuine multiplet, or is it a
+real cell type being deleted? Four independent lines of evidence follow. None
+is conclusive alone — a real transitional population can also sit between two
+clusters — but they fail in different ways, so agreement across them is
+informative.
+
+The discriminating logic: **a doublet carries roughly twice the material of a
+singlet and shows marker combinations that cannot coexist in one cell. A rare
+or transitional cell type shows neither.** Library size and impossible
+co-expression are therefore the two checks that actually separate the two
+explanations.
+
+## 1. Orthogonal experimental evidence
+
+HTO hashing and vireo genotyping detect doublets by physical mechanisms
+entirely unrelated to COMPOSITE's expression model — two hashtags, or two
+genotypes, in one droplet. If COMPOSITE-only calls are enriched for these
+relative to cells both callers passed, they are real multiplets that
+scDblFinder missed.
+
+```{r orthogonal-enrichment}
+enrich_one <- function(truth_col, label) {
+  d <- calls %>%
+    filter(!is.na(concordance), !is.na(.data[[truth_col]]),
+           tolower(.data[[truth_col]]) %in% c("singlet", "doublet")) %>%
+    mutate(is_dbl = tolower(.data[[truth_col]]) == "doublet")
+  if (nrow(d) == 0) return(NULL)
+
+  base <- d %>% filter(concordance == "Both singlet")
+  map_dfr(CONCORDANCE_LEVELS, function(lv) {
+    sub <- d %>% filter(concordance == lv)
+    if (nrow(sub) == 0) return(NULL)
+    res <- tibble(
+      Truth = label, Category = lv, n = nrow(sub),
+      n_doublet = sum(sub$is_dbl),
+      pct = percent(mean(sub$is_dbl), 0.1)
+    )
+    if (lv != "Both singlet" && nrow(base) > 0) {
+      # conf.int = FALSE: the CI is the slow part on tables this large
+      ft <- fisher.test(matrix(c(sum(sub$is_dbl), sum(!sub$is_dbl),
+                                 sum(base$is_dbl), sum(!base$is_dbl)), nrow = 2),
+                        conf.int = FALSE)
+      res$odds_ratio <- round(unname(ft$estimate), 2)
+      res$p <- format.pval(ft$p.value, digits = 3, eps = 1e-300)
+    } else {
+      res$odds_ratio <- NA_real_; res$p <- "(baseline)"
+    }
+    res
+  })
+}
+
+enrich <- bind_rows(enrich_one("hto_class", "HTO hashing"),
+                    enrich_one("vireo_class", "vireo genotype"))
+if (!is.null(enrich) && nrow(enrich) > 0) {
+  kable(enrich, caption = paste(
+    "Doublet rate by orthogonal truth, per agreement category. Odds ratio is",
+    "vs the 'Both singlet' baseline; OR > 1 means that category is enriched",
+    "for independently-confirmed doublets. 'Negative'/'unassigned' cells are",
+    "excluded."))
+}
+```
+
+`r if (n_hto < n_total) sprintf("**Coverage caveat:** HTO truth exists for only %s of %s cells, and the missing ones are precisely those scDblFinder called doublets (PROCESS_CELLSNP_HTO runs on its filtered object). The 'scDblFinder only' and 'Both doublet' rows are therefore built on whatever fraction retains truth, and are not directly comparable to the others. Re-running HTODemux on the full cell set would close this.", comma(n_hto), comma(n_total))`
+
+Note also that with 4 hashtags, hashing cannot see doublets of two cells
+carrying the same tag — roughly a quarter of them — and genotype demux cannot
+see doublets of two cells from the same donor at all. Both truths therefore
+*under*-count. A COMPOSITE-only call that is HTO-singlet is not thereby
+refuted; it may be exactly the within-donor doublet these methods are blind to.
+That asymmetry is the main argument for running COMPOSITE at all.
+
+## 2. Protein marker combinations that cannot coexist
+
+The direct physical argument. A single cell cannot be both a T cell and a
+monocyte. Below, ADT counts are CLR-normalised per cell and a marker is called
+positive above `median + 2 x MAD`, the same primary convention
+`nextflow/bin/cite_qc.R` uses for its marker-positivity plots.
+
+```{r adt-load}
+adt_dir <- file.path(RUN_DIR, "04_cite_seq_count", SAMPLE,
+                     paste0("adt_counts_", params$sample_short, "_raw"), "umi_count")
+
+read_citeseq_counts <- function(dir) {
+  mtx <- file.path(dir, "matrix.mtx.gz")
+  if (!file.exists(mtx)) return(NULL)
+  m <- Matrix::readMM(mtx)
+  feats <- readLines(gzfile(file.path(dir, "features.tsv.gz")))
+  bcs   <- readLines(gzfile(file.path(dir, "barcodes.tsv.gz")))
+  rownames(m) <- sub("-[ACGT]+$", "", feats)
+  colnames(m) <- ifelse(grepl("-1$", bcs), bcs, paste0(bcs, "-1"))
+  m
+}
+
+adt_raw <- tryCatch(read_citeseq_counts(adt_dir), error = function(e) NULL)
+
+# Pairs anchored on the most lineage-restricted markers available in this
+# panel. CD3/TCR_ab are the safest anchors: AML blasts commonly show aberrant
+# CD7 and CD56, and CD19 in some subtypes, but essentially never CD3.
+EXCL_PAIRS <- list(
+  c("CD3", "CD14"), c("CD3", "CD33"), c("CD3", "CD19"), c("CD3", "CD235ab"),
+  c("TCR_ab", "CD14"), c("TCR_ab", "CD33"), c("TCR_ab", "CD19"),
+  c("CD19", "CD14"), c("CD20", "CD14"), c("CD19", "CD33"),
+  c("CD235ab", "CD19"), c("CD235ab", "CD33")
+)
+if (!is.null(adt_raw)) {
+  EXCL_PAIRS <- Filter(function(p) all(p %in% rownames(adt_raw)), EXCL_PAIRS)
+}
+
+ADT_OK <- !is.null(adt_raw) &&
+  length(intersect(colnames(adt_raw), calls$barcode)) > 0 &&
+  length(EXCL_PAIRS) > 0
+```
+
+```{r adt-coexpression, eval = ADT_OK, fig.height = 4.5}
+shared <- intersect(calls$barcode, colnames(adt_raw))
+adt <- as.matrix(adt_raw[, shared, drop = FALSE])
+adt <- adt[!rownames(adt) %in% "unmapped", , drop = FALSE]
+
+# Seurat's CLR, margin = 2 (across markers within each cell)
+clr <- apply(adt, 2, function(x) log1p(x / exp(sum(log1p(x[x > 0])) / length(x))))
+cutoffs <- apply(clr, 1, function(x) median(x, na.rm = TRUE) + 2 * mad(x, na.rm = TRUE))
+pos <- clr > cutoffs
+
+excl_pairs <- EXCL_PAIRS
+dp <- vapply(excl_pairs, function(p) pos[p[1], ] & pos[p[2], ],
+             logical(ncol(pos)))
+colnames(dp) <- vapply(excl_pairs, paste, character(1), collapse = " + ")
+
+coexp <- tibble(barcode = shared,
+                n_impossible = rowSums(dp),
+                any_impossible = rowSums(dp) > 0) %>%
+  left_join(calls %>% select(barcode, concordance), by = "barcode") %>%
+  filter(!is.na(concordance))
+
+summ <- coexp %>% group_by(concordance) %>%
+  summarise(n = n(), pct_any = mean(any_impossible),
+            mean_pairs = mean(n_impossible), .groups = "drop")
+
+ggplot(summ, aes(x = concordance, y = pct_any, fill = concordance)) +
+  geom_col() +
+  geom_text(aes(label = percent(pct_any, 0.1)), vjust = -0.4, size = 3.4) +
+  scale_y_continuous(labels = percent, expand = expansion(mult = c(0, 0.15))) +
+  scale_fill_manual(values = concordance_cols, drop = FALSE) +
+  theme_minimal(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 20, hjust = 1), legend.position = "none") +
+  labs(title = "Cells positive for at least one mutually exclusive marker pair",
+       subtitle = sprintf("%d lineage-incompatible pairs tested; CLR > median + 2 MAD",
+                          length(excl_pairs)),
+       x = "", y = "Cells with an impossible combination")
+```
+
+```{r adt-coexpression-table, eval = ADT_OK}
+summ %>%
+  mutate(n = comma(n), pct_any = percent(pct_any, 0.1),
+         mean_pairs = round(mean_pairs, 3)) %>%
+  kable(col.names = c("Category", "Cells", "Any impossible pair",
+                      "Mean pairs per cell"),
+        caption = "A doublet-only category should sit well above 'Both singlet' here.")
+```
+
+```{r adt-coexpression-bypair, eval = ADT_OK, fig.height = 5}
+bypair <- as_tibble(dp) %>%
+  mutate(barcode = shared) %>%
+  pivot_longer(-barcode, names_to = "pair", values_to = "dp") %>%
+  left_join(calls %>% select(barcode, concordance), by = "barcode") %>%
+  filter(!is.na(concordance)) %>%
+  group_by(pair, concordance) %>%
+  summarise(pct = mean(dp), .groups = "drop")
+
+ggplot(bypair, aes(x = pair, y = pct, fill = concordance)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.75) +
+  scale_y_continuous(labels = percent) +
+  scale_fill_manual(values = concordance_cols, drop = FALSE) +
+  coord_flip() +
+  theme_minimal(base_size = 11) +
+  labs(title = "Double-positive rate per incompatible marker pair",
+       x = "", y = "Cells double-positive", fill = "")
+```
+
+```{r adt-missing, eval = !ADT_OK, results = "asis"}
+cat(sprintf("\n_ADT counts not found at `%s`, or no barcode overlap - skipping the co-expression evidence._\n\n", adt_dir))
+```
+
+**Caveat specific to this cohort.** These are AML marrows, and blasts show
+lineage infidelity — aberrant CD7, CD56 and sometimes CD19 on myeloid blasts
+is well described. That is why the pairs above are anchored on CD3 and TCR_ab,
+which are not part of that pattern. A cell double-positive for CD3 and CD33 is
+far more likely a doublet than an aberrant blast; a cell double-positive for
+CD19 and CD33 is more ambiguous, so read the per-pair panel rather than the
+pooled number.
+
+## 3. Annotation quality
+
+If a removed cell were a coherent real cell type, BoneMarrowMap should map it
+confidently. Doublets sit between reference populations and map poorly.
+
+```{r annotation-confidence}
+annot_cols <- intersect(c("predicted_CellType_prob", "mapping_error_score"),
+                        names(calls))
+if (length(annot_cols) > 0 && any(!is.na(calls[[annot_cols[1]]]))) {
+  calls %>%
+    filter(!is.na(concordance)) %>%
+    group_by(concordance) %>%
+    summarise(n_annotated = sum(!is.na(.data[[annot_cols[1]]])),
+              across(all_of(annot_cols), ~ round(median(.x, na.rm = TRUE), 3)),
+              .groups = "drop") %>%
+    kable(caption = paste("Median BoneMarrowMap mapping confidence per category.",
+                          "Lower prediction probability and higher mapping error",
+                          "are both consistent with a doublet. Annotated subset only."))
+} else {
+  cat("\n_No BoneMarrowMap confidence columns available for these cells._\n\n")
+}
+```
+
+## 4. What would actually be lost
+
+The failure mode worth guarding against is deleting a real population. If
+COMPOSITE's unique calls were a genuine cell type, removing them would gut one
+annotation category rather than shaving a similar fraction off many.
+
+```{r what-is-lost, fig.height = 5}
+loss <- calls %>%
+  filter(!is.na(predicted_CellType_Broad)) %>%
+  group_by(predicted_CellType_Broad) %>%
+  summarise(n = n(),
+            lost = sum(COMPOSITE_call == "doublet", na.rm = TRUE),
+            .groups = "drop") %>%
+  mutate(pct_lost = lost / n) %>%
+  arrange(desc(pct_lost))
+
+overall <- sum(loss$lost) / sum(loss$n)
+
+ggplot(loss, aes(x = reorder(predicted_CellType_Broad, pct_lost), y = pct_lost)) +
+  geom_col(fill = "#4c72b0") +
+  geom_hline(yintercept = overall, linetype = "dashed", colour = "#DC143C") +
+  coord_flip() +
+  scale_y_continuous(labels = percent) +
+  theme_minimal(base_size = 11) +
+  labs(title = "Fraction of each cell type COMPOSITE would remove",
+       subtitle = sprintf("Dashed line = overall rate (%s). A single spike is a warning sign; broad shaving is expected.",
+                          percent(overall, 0.1)),
+       x = "", y = "Removed by COMPOSITE")
+```
+
+```{r what-is-lost-table}
+loss %>%
+  mutate(n = comma(n), lost = comma(lost), pct_lost = percent(pct_lost, 0.1)) %>%
+  kable(col.names = c("Broad cell type", "Cells", "Removed", "% removed"))
+```
+
+# QC metrics by category
+
+Doublets should carry more RNA and more detected genes than singlets. A
+doublet-only category that looks identical to "Both singlet" on these is a
+sign the caller is picking up something other than multiplets.
+
+```{r qc-by-category, fig.height=4.2}
+qc_long <- calls %>%
+  filter(!is.na(concordance)) %>%
+  select(concordance, nCount_RNA, nFeature_RNA, any_of("percent.mt")) %>%
+  pivot_longer(-concordance, names_to = "metric", values_to = "value") %>%
+  filter(!is.na(value))
+
+ggplot(qc_long, aes(x = concordance, y = value, fill = concordance)) +
+  geom_violin(scale = "width", alpha = 0.85, linewidth = 0.3) +
+  geom_boxplot(width = 0.14, outlier.shape = NA, fill = "white", linewidth = 0.3) +
+  facet_wrap(~ metric, scales = "free_y") +
+  scale_fill_manual(values = concordance_cols, drop = FALSE) +
+  scale_y_continuous(labels = comma) +
+  theme_minimal(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 20, hjust = 1), legend.position = "none") +
+  labs(title = "RNA QC metrics by agreement category", x = "", y = "")
+```
+
+```{r qc-summary}
+calls %>%
+  filter(!is.na(concordance)) %>%
+  group_by(concordance) %>%
+  summarise(
+    n = n(),
+    median_nCount = median(nCount_RNA, na.rm = TRUE),
+    median_nFeature = median(nFeature_RNA, na.rm = TRUE),
+    median_scDblFinder_score = round(median(scDblFinder.score, na.rm = TRUE), 3),
+    median_COMPOSITE_prob = round(median(composite_prob, na.rm = TRUE), 3),
+    .groups = "drop"
+  ) %>%
+  mutate(across(c(n, median_nCount, median_nFeature), comma)) %>%
+  kable(caption = "Per-category summary. The two score columns should separate in opposite directions.")
+```
+
+# COMPOSITE confidence
+
+COMPOSITE reports a per-cell *consistency*: the fraction of modelled features
+that individually agree with the final call. Its own documentation treats
+consistency <= 0.5 as a cell whose call is driven by outlier features.
+
+```{r consistency, fig.height=4}
+cons <- calls %>%
+  select(concordance, ADT = composite_adt_consistency,
+         RNA = composite_rna_consistency) %>%
+  pivot_longer(-concordance, names_to = "modality", values_to = "consistency") %>%
+  filter(!is.na(consistency))
+
+ggplot(cons, aes(x = consistency, fill = concordance)) +
+  geom_histogram(bins = 50, position = "identity", alpha = 0.7) +
+  geom_vline(xintercept = 0.5, linetype = "dashed", colour = "#DC143C") +
+  facet_wrap(~ modality) +
+  scale_fill_manual(values = concordance_cols, drop = FALSE) +
+  scale_y_continuous(labels = comma) +
+  theme_minimal(base_size = 11) +
+  labs(title = "Per-cell consistency by modality",
+       subtitle = "Dashed line = 0.5, below which COMPOSITE flags the call as outlier-driven",
+       x = "Consistency", y = "Cells", fill = "")
+```
+
+```{r low-consistency}
+calls %>%
+  filter(!is.na(concordance)) %>%
+  group_by(concordance) %>%
+  summarise(
+    n = n(),
+    `ADT consistency <= 0.5` = percent(mean(composite_adt_consistency <= 0.5,
+                                            na.rm = TRUE), 0.1),
+    `RNA consistency <= 0.5` = percent(mean(composite_rna_consistency <= 0.5,
+                                            na.rm = TRUE), 0.1),
+    .groups = "drop"
+  ) %>%
+  mutate(n = comma(n)) %>%
+  kable(caption = "Share of low-confidence calls per category")
+```
+
+# ADT modes available
+
+```{r adt-modes}
+modes <- list.dirs(COMP_DIR, recursive = FALSE, full.names = FALSE)
+mode_rows <- map_dfr(modes, function(m) {
+  r <- safe_read_csv(file.path(COMP_DIR, m, "tables", "01_doublet_rate_by_method.csv"))
+  if (is.null(r)) return(NULL)
+  r %>% filter(method == "COMPOSITE_joint") %>%
+    transmute(ADT_mode = m, n_cells = n_cells_called, n_doublets,
+              doublet_rate = percent(doublet_rate, 0.1))
+})
+
+if (nrow(mode_rows) > 1) {
+  kable(mode_rows, caption = "COMPOSITE joint doublet rate across ADT preprocessing modes")
+} else {
+  cat(sprintf("\nOnly `%s` has been run. To compare against background-subtracted ADT:\n\n",
+              params$adt_mode))
+  cat("```bash\nsbatch --export=ALL,ADT_MODE=ambient_subtracted 28.composite_doublets_CITE.sh\n```\n")
+}
+```
+
+```{r run-params, results="asis"}
+if (file.exists(run_params_file)) {
+  cat("\n# Run parameters\n\n```json\n")
+  cat(readLines(run_params_file), sep = "\n")
+  cat("\n```\n")
+}
+```
+
+---
+
+```{r session}
+sessionInfo()
+```

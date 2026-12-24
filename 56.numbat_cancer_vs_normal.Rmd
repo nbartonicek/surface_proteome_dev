@@ -1,0 +1,1069 @@
+---
+title: "Cancer vs normal cells within AML marrows (numbat)"
+subtitle: "LK1-LK6: which AML samples separate tumour from normal cells, and what differs between them (RNA and joint-DSB CITE)"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  results_nf: "../results_nf"
+  dsb_cache: "../results/DSB_normalisation/cache"
+  # Script 44's stem/progenitor object (all 19 donors, raw + log-normalised
+  # RNA). Read only; the AML-only object is rebuilt from it into out_dir.
+  sp_cache: "../results/stem_progenitor_umap/cache"
+  # Joint DSB matrix (one DSB call over all six runs) from script 43, the
+  # CITE values used throughout this report (as in report 53's joint DSB).
+  joint_dsb: "../results/joint_dsb/joint_dsb_matrix.rds"
+  onco_dir: "../results/oncoprint"
+  out_dir: "../results/numbat_cancer_vs_normal"
+  # Never usable here: B-ALL donor, removed donor (55 mapped cells), cell line.
+  exclude_donors: !r c("HBDN498-TP53", "AWEI486", "MOLM13")
+  # Section 1 selection rule (one AML sample = one donor). A sample is usable
+  # when numbat found a clear CNV signal AND there are enough cells on both
+  # sides to compare within the donor:
+  #   min_segments      - CNV segments numbat kept (pipeline signal table)
+  #   max_pct_ambiguous - % of numbat-scored cells (p_cnv not NA) with
+  #                       0.05 <= p_cnv <= 0.95, i.e. neither tumour nor
+  #                       normal. Cells numbat did not score (p_cnv NA) are
+  #                       not counted: they are not evidence of a poor split.
+  #   min_tumor_cells   - cells called tumour (any cell type)
+  #   min_tumor_prog / min_normal_prog - tumour / normal progenitors
+  #                       (prog_types); Section 4 compares progenitors within a
+  #                       sample, so a sample needs both sides, no matter how
+  #                       few cells (decided 2026-10-19)
+  min_segments: 2
+  max_pct_ambiguous: 25
+  min_tumor_cells: 100
+  # Progenitor cell types; NULL = every broad type of the "Stem / progenitor"
+  # lineage in the shared palette file (HSC MPP, LMPP, GMPs, MEP, ...).
+  prog_types: NULL
+  min_tumor_prog: 1
+  min_normal_prog: 1
+  # Visual-review overrides of the rule above, after looking at the CNV
+  # profiles (Section 1.7): named vector, donor = reason. Empty = rule only.
+  override_usable: !r character(0)
+  override_not_usable: !r character(0)
+  # FALSE renders Section 1 only (fast), to review the sample selection
+  # before the UMAP is rebuilt.
+  run_part2: TRUE
+  rebuild: FALSE
+  # UMAP / clustering, same settings as script 44 (2000 HVGs, 50 PCs, Harmony
+  # on run, 30 dims, resolution 0.8).
+  n_hvg: 2000
+  n_pcs: 50
+  n_dims: 30
+  cluster_resolution: 0.8
+  # Named cluster groups as in script 50: NULL = use the draft labels made in
+  # Section 3; otherwise a list like list("TP53 HSC" = c("4", "5")).
+  named_groups: NULL
+  # A cluster is labelled normal / tumour in the draft when at least this %
+  # of its called cells are on that side; otherwise "mixed".
+  draft_purity: 70
+  # Markers (FindAllMarkers) and dot plot
+  marker_logfc: 0.25
+  marker_min_pct: 0.1
+  n_top_markers: 6
+  # Paired pseudobulk DE (tumour vs normal progenitors within sample): a
+  # sample x side pseudobulk needs this many cells (1 = every sample with any
+  # normal progenitor), and the test needs this many samples with both sides (2 = the
+  # minimum that leaves a residual degree of freedom in ~ donor + compartment).
+  pb_min_cells: 1
+  min_paired_donors: 2
+  fdr_cutoff: 0.05
+  logfc_cutoff: 1
+  # Protein DE on joint DSB medians: minimum tumour - normal difference (DSB
+  # units) to call a protein different, on top of the FDR cut-off.
+  dsb_diff_cutoff: 0.5
+  # Biotin staining failed in these runs: their biotin values are set to NA.
+  biotin_failed_runs: !r c("LK1", "LK2")
+  cite_markers: !r c("CD34", "CD123", "c-Kit", "CD33")
+  dsb_cap: 2
+  dsb_floor: 0
+---
+
+<!--
+# ------------------------------------------------------------------
+# 56.numbat_cancer_vs_normal.Rmd
+#
+# Section 1 reads the nextflow outputs directly (results_nf): per-cell numbat
+# calls (10_numbat_annotation), the per-sample numbat / copykat summary
+# tables, and numbat's own bulk CNV profiles (09c_numbat_run/*/numbat_final).
+# Sections 2-4 subset script 44's stem/progenitor object to the usable AML
+# donors and rebuild Harmony + UMAP for them (cached in out_dir/cache).
+# Render locally with pandoc from Quarto, e.g.
+#   Sys.setenv(RSTUDIO_PANDOC = "/Applications/quarto/bin/tools/aarch64")
+#   rmarkdown::render("56.numbat_cancer_vs_normal.Rmd")
+# Set run_part2: FALSE for a fast Section-1-only render.
+# ------------------------------------------------------------------
+-->
+
+```{r setup, include=FALSE}
+# Same conventions as scripts 44 and 50: every figure is embedded as a PNG
+# and written as a PDF in the shared figure folder (prefix "56_").
+PDF_DIR <- "../results/figures/pdfs"
+dir.create(PDF_DIR, recursive = TRUE, showWarnings = FALSE)
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 7, dev = c("png", "pdf"), dpi = 150,
+                      fig.path = file.path(PDF_DIR, "56_"))
+
+# Packages: readr/data.table-free reading of the nextflow tables, Seurat +
+# harmony for the UMAP, edgeR/limma for pseudobulk DE, ComplexHeatmap and DT
+# for heatmaps and searchable tables.
+suppressPackageStartupMessages({
+  library(Seurat); library(SeuratObject); library(harmony); library(Matrix)
+  library(dplyr); library(tidyr); library(tibble); library(stringr); library(purrr); library(readr)
+  library(ggplot2); library(scales); library(readxl); library(patchwork); library(ggrepel)
+  library(ComplexHeatmap); library(DT); library(edgeR); library(limma)
+})
+set.seed(1234)
+theme_set(theme_bw(base_size = 12))
+
+# This report's own output folders.
+OUT_DIR <- params$out_dir; CACHE_DIR <- file.path(OUT_DIR, "cache"); TAB_DIR <- file.path(OUT_DIR, "tables")
+for (d in c(OUT_DIR, CACHE_DIR, TAB_DIR)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+# Shared bespoke cell type palette (Stromal = grey25), celltype_order and
+# lineage_of(); sourced so every script uses one copy.
+source("lab_archives/7.Benchmarking-cell_type_annotation/00.celltype_palette.R")
+# Progenitor types used for the selection rule and the Section 4 comparison.
+PROG_TYPES <- if (is.null(params$prog_types)) names(celltype_cols)[lineage_of(names(celltype_cols)) == "Stem / progenitor"] else params$prog_types
+
+# Colours. Run and genotype colours as in scripts 40/50 so figures stay
+# comparable; compartment colours follow the Cancer/Normal colours of 50.
+run_cols  <- setNames(RColorBrewer::brewer.pal(6, "Dark2"), paste0("LK", 1:6))
+geno_cols <- c(Normal = "#2171B5", TP53 = "#B2182B", FLT3 = "#E08214", `KRAS/NRAS` = "#7B3294", Other = "grey50")
+comp_cols <- c(tumor = "#E31A1C", normal = "#2171B5", unassigned = "grey75")
+# numbat CNV states (allele phase suffix _up/_down dropped): amplification
+# red, deletion blue, copy-neutral LOH green, balanced amp/del lighter.
+state_cols <- c(neu = "grey80", amp = "#D7301F", del = "#2166AC", loh = "#1B7837", bamp = "#FC9272", bdel = "#92C5DE")
+state_base <- function(x) str_remove(str_remove(x, "_(up|down)$"), "_[0-9]+$")
+
+# Draws points in random order so no group is systematically painted on top.
+shuffle_rows <- function(d) d[sample.int(nrow(d)), , drop = FALSE]
+
+# Gene filters copied from script 50: bare Ensembl IDs and ribosomal protein
+# genes/pseudogenes (not a plain ^RP[SL] prefix, which would also remove the
+# RPS6K kinases), plus the unannotated-gene regex of scripts 40/45/47.
+DROP_GENES  <- "^ENSG|^RP[SL][0-9]+[AXYL]{0,2}[0-9]*(P[0-9]+)?$|^RP[SL]P[0-2]$|^RPSA[0-9]*$"
+UNANNOTATED <- "^(ENSG|AC[0-9]+[.]|AL[0-9]+[.]|AP[0-9]+[.]|LINC[0-9]|RP[0-9]+-|MIR[0-9]|SNOR[AD]|Z[0-9]{5}[.]|[A-Z]+[0-9]+[.][0-9]+$)"
+
+# Numbered legends (html_document does not number captions): figcap() and
+# tabcap() count figures and tables separately, in order of appearance.
+# Each legend = one-sentence finding, then the method.
+fig_n <- 0; tab_n <- 0
+figcap <- function(finding, method) { fig_n <<- fig_n + 1; sprintf("**Figure %d.** %s %s", fig_n, finding, method) }
+tabcap <- function(finding, method) { tab_n <<- tab_n + 1; sprintf("**Table %d.** %s %s", tab_n, finding, method) }
+
+# The six runs: run label, nextflow folder, GEX library name.
+manifest <- tribble(
+  ~run,  ~folder,                        ~gex,
+  "LK1", "260522_VH01624_461_222JLJVNX", "LK1-GEX",
+  "LK2", "260528_VH01624_464_222K7VKNX", "LK2-GEX",
+  "LK3", "260717_VH01624_477_222KG22NX", "LK3-GEX",
+  "LK4", "260820_VH01624_484_222KYVGNX", "LK4-GEX",
+  "LK5", "260825_VH01624_486_222LJKFNX", "LK5-GEX",
+  "LK6", "260903_VH01624_488_222LJHVNX", "LK6-GEX")
+RUNS <- manifest$run
+```
+
+# Aim
+
+Find out which AML samples have numbat calls that cleanly separate cancer (tumour) cells
+from normal cells in the same marrow, and use only those samples to ask what differs
+between tumour and normal cells:
+
+- Which samples have a clear numbat CNV signal, with enough tumour and normal cells? (The
+  expectation was about 30-40% of samples.)
+- How often do the numbat calls agree with copykat? Only the numbat calls are used for
+  decisions.
+- On a new stem/progenitor UMAP of the usable AML samples only, do the clusters form
+  groups like those in script 50?
+- Which genes and which CITE-seq proteins (joint DSB, as in report 53) differ between tumour
+  and normal cells of the same donor?
+
+# Conclusions
+
+*To be filled in after the figures have been reviewed.*
+
+# 1. Sample summary: numbat calls per sample
+
+The numbat calls come from the nextflow pipeline (`10_numbat_annotation`). A cell is
+**tumour** when numbat's posterior probability of carrying a CNV is `p_cnv > 0.95`. It is
+**normal** when `p_cnv < 0.05` or the cell belongs to numbat's reference clone.
+Everything in between, and every cell numbat did not score (no `p_cnv`), is
+**unassigned**. The selection below counts the two kinds of unassigned cells separately. Healthy donors are shown for reference only. A
+good healthy sample has no CNV segments and no tumour cells.
+
+HBDN557 is a healthy donor. Numbat calls CNVs in it only because its marrow had no T-cell
+reference population to compare against, so numbat fell back to a general reference
+whose cells were very different. That call is ignored here.
+
+```{r load-numbat}
+# Per-cell numbat calls from each run's annotation table: only the columns
+# needed. The first (unnamed) column is the cell barcode; it is prefixed with
+# the run so cell IDs match the "LK1_<barcode>" IDs used everywhere else.
+nb_cells <- map_dfr(seq_len(nrow(manifest)), function(i) {
+  f <- file.path(params$results_nf, manifest$folder[i], "10_numbat_annotation", manifest$gex[i], "tables", "cell_metadata_with_numbat.csv")
+  read_csv(f, col_select = c(1, sample_name, predicted_CellType_Broad, numbat_status, numbat_clone, numbat_p_cnv, numbat_compartment),
+           show_col_types = FALSE) %>%
+    rename(barcode = 1) %>% mutate(run = manifest$run[i], cell = paste0(run, "_", barcode))
+})
+stopifnot(!anyDuplicated(nb_cells$cell))
+
+# copykat calls per cell from report 36's slim caches (the pipeline's
+# copykat_call column, carried into every downstream object). Joined by cell;
+# cells missing there have no copykat call and are left out of the
+# agreement denominator.
+ck <- map_dfr(RUNS, function(r) readRDS(file.path(params$dsb_cache, paste0("slim_", r, ".rds")))$md %>% select(cell, copykat_call))
+nb_cells <- nb_cells %>% left_join(ck, by = "cell") %>% rename(donor = sample_name)
+
+# Per-sample tables the pipeline wrote next to each run: numbat signal
+# strength (segments, LLR), numbat and copykat summaries.
+read_run_tab <- function(suffix) map_dfr(seq_len(nrow(manifest)), function(i)
+  read_csv(file.path(params$results_nf, manifest$folder[i], paste0(manifest$folder[i], "_", suffix, ".csv")), show_col_types = FALSE) %>%
+    mutate(run = manifest$run[i]))
+sig <- read_run_tab("numbat_signal_strength")
+ck_sum <- read_run_tab("copykat_summary")
+
+# Donor annotation from the newest oncoprint table (as scripts 44 and 50):
+# category and the genotype group with priority TP53 > FLT3 > KRAS/NRAS.
+onco_file <- tail(sort(list.files(params$onco_dir, pattern = "^AML_cohort_oncoprint_table_.*\\.xlsx$", full.names = TRUE)), 1)
+onco <- as.data.frame(read_excel(onco_file, sheet = 1))
+flag <- function(x) !is.na(x) & x %in% c("Mutant", "Yes")
+donor_meta <- onco %>% transmute(donor = Donor_ID, run = Run, category = Sample_category,
+                                 genotype_group = case_when(category == "Normal" ~ "Normal", flag(TP53) ~ "TP53", flag(FLT3) ~ "FLT3",
+                                                            flag(KRAS_NRAS) ~ "KRAS/NRAS", TRUE ~ "Other"))
+stopifnot(setequal(unique(nb_cells$donor[!is.na(nb_cells$donor)]), donor_meta$donor))
+```
+
+```{r donor-summary}
+# One row per sample: cell counts per numbat compartment, % ambiguous among
+# cells numbat scored (p_cnv not NA), % of cells not scored at all, the
+# pipeline's segment count and median segment LLR, and agreement with copykat.
+cnt <- nb_cells %>% filter(!is.na(donor)) %>% group_by(donor) %>%
+  summarise(n_cells = n(), n_tumor = sum(numbat_compartment == "tumor"), n_normal = sum(numbat_compartment == "normal"),
+            n_unassigned = sum(numbat_compartment == "unassigned"),
+            n_tumor_prog = sum(numbat_compartment == "tumor" & predicted_CellType_Broad %in% PROG_TYPES),
+            n_normal_prog = sum(numbat_compartment == "normal" & predicted_CellType_Broad %in% PROG_TYPES),
+            n_scored = sum(!is.na(numbat_p_cnv)), n_ambiguous = sum(numbat_compartment == "unassigned" & !is.na(numbat_p_cnv)),
+            numbat_ran = !all(numbat_compartment %in% c("not_available", "segments_only")), .groups = "drop") %>%
+  mutate(pct_tumor = 100 * n_tumor / n_cells, pct_normal = 100 * n_normal / n_cells, pct_unassigned = 100 * n_unassigned / n_cells,
+         pct_not_scored = 100 * (n_cells - n_scored) / n_cells, pct_ambiguous = ifelse(n_scored > 0, 100 * n_ambiguous / n_scored, NA),
+         # A sample whose cells all lack p_cnv (numbat produced no result, e.g.
+         # HBDN601) counts as not run.
+         numbat_ran = numbat_ran & n_scored > 0)
+
+# Agreement with copykat on cells both tools called: numbat tumour ~ copykat
+# aneuploid, numbat normal ~ copykat diploid ("not.defined" and missing
+# copykat calls, and numbat-unassigned cells, are left out).
+agree <- nb_cells %>% filter(numbat_compartment %in% c("tumor", "normal"), copykat_call %in% c("aneuploid", "diploid")) %>%
+  group_by(donor) %>%
+  summarise(n_both_called = n(),
+            pct_agree = 100 * mean((numbat_compartment == "tumor") == (copykat_call == "aneuploid")),
+            pct_tumor_aneuploid = 100 * mean(copykat_call[numbat_compartment == "tumor"] == "aneuploid"),
+            pct_normal_diploid = 100 * mean(copykat_call[numbat_compartment == "normal"] == "diploid"), .groups = "drop") %>%
+  mutate(across(starts_with("pct_"), ~ ifelse(is.nan(.x), NA, .x)))
+
+samp <- donor_meta %>% left_join(cnt, by = "donor") %>%
+  left_join(sig %>% select(donor, n_real_segments, median_seg_LLR, n_ref_cells), by = "donor") %>%
+  left_join(agree, by = "donor") %>%
+  left_join(ck_sum %>% select(donor, ck_pct_aneuploid = pct_aneuploid), by = "donor")
+```
+
+## 1.1 Cell types called cancer and normal within each sample
+
+```{r celltype-by-call}
+# Per sample and numbat side (tumour = "cancer", normal), the cell types
+# behind the call: cells, % stem/progenitor (lineage_of() of the shared
+# palette file), and the three commonest broad cell types with their %.
+# Only samples where numbat ran; unassigned cells left out.
+ct_call <- nb_cells %>% filter(donor %in% samp$donor[samp$numbat_ran], numbat_compartment %in% c("tumor", "normal"), !is.na(predicted_CellType_Broad)) %>%
+  mutate(side = recode(numbat_compartment, tumor = "cancer"), lineage = lineage_of(predicted_CellType_Broad))
+top3 <- function(x) { t <- sort(table(x), decreasing = TRUE)[1:min(3, n_distinct(x))]; paste(sprintf("%s %.0f%%", names(t), 100 * t / length(x)), collapse = ", ") }
+ct_tab <- ct_call %>% group_by(donor, side) %>%
+  summarise(cells = n(), pct_progenitor = 100 * mean(lineage == "Stem / progenitor"), top = top3(predicted_CellType_Broad), .groups = "drop") %>%
+  pivot_wider(names_from = side, values_from = c(cells, pct_progenitor, top)) %>%
+  left_join(samp %>% select(donor, category), by = "donor") %>%
+  mutate(donor = factor(donor, levels = samp$donor)) %>% arrange(category != "Cancer", donor)
+write.csv(ct_tab, file.path(TAB_DIR, "celltypes_by_numbat_call.csv"), row.names = FALSE)
+knitr::kable(ct_tab %>% transmute(sample = donor, category, `cancer cells` = cells_cancer, `% progenitor (cancer)` = round(pct_progenitor_cancer, 1),
+                                  `top cell types (cancer)` = top_cancer, `normal cells` = cells_normal, `% progenitor (normal)` = round(pct_progenitor_normal, 1),
+                                  `top cell types (normal)` = top_normal),
+             caption = tabcap("Numbat's cancer calls are mostly stem/progenitor and myeloid cells, its normal calls mostly lymphocytes.",
+                              paste0("Per sample where numbat ran (AML first, then healthy donors and excluded samples), cells numbat called cancer",
+                                     " (tumour, p_cnv > 0.95) or normal (p_cnv < 0.05 or reference clone); unassigned cells left out. % progenitor =",
+                                     " cells of the 'Stem / progenitor' lineage (", paste(names(celltype_cols)[lineage_of(names(celltype_cols)) == "Stem / progenitor"], collapse = ", "),
+                                     ") as % of that side. Top cell types = three commonest BoneMarrowMap broad types, % of that side. Blank = no cells on",
+                                     " that side. Source: 10_numbat_annotation/*/tables/cell_metadata_with_numbat.csv. Full counts: next table.")))
+```
+
+```{r celltype-by-call-full}
+# Full counts: sample x side x broad cell type, searchable.
+datatable(ct_call %>% count(sample = donor, side, celltype = predicted_CellType_Broad, name = "cells") %>%
+            group_by(sample, side) %>% mutate(`% of side` = round(100 * cells / sum(cells), 1)) %>% ungroup() %>%
+            arrange(factor(sample, levels = samp$donor), side, desc(cells)),
+          rownames = FALSE, filter = "top", options = list(pageLength = 15),
+          caption = tabcap("Every broad cell type in each sample's cancer and normal calls.", "Same cells as the previous table; one row per sample x side x cell type."))
+```
+
+## 1.2 Selection of usable AML samples
+
+An AML sample is **usable** when:
+
+- numbat kept at least `r params$min_segments` CNV segments;
+- no more than `r params$max_pct_ambiguous`% of the cells numbat scored are ambiguous
+  (`p_cnv` between 0.05 and 0.95). Cells numbat did not score are not counted;
+- it has at least `r params$min_tumor_cells` tumour cells;
+- it has both tumour and normal **progenitors** (`r paste(PROG_TYPES, collapse = ", ")`), at least
+  `r params$min_tumor_prog` and `r params$min_normal_prog` respectively, however few.
+
+The progenitor requirement is there because Section 4 compares tumour progenitors with normal progenitors of
+the same sample. Most numbat-normal cells in these marrows are T, B and NK cells (Table 1),
+so many samples with a clear CNV signal have no normal progenitors to compare. The
+rule is then checked against the CNV profiles in Section 1.7, and overridden where the
+profiles disagree with it. Overrides are set in the report parameters, with their
+reasons, and are listed in the table.
+
+```{r select}
+# Rule-based call per sample with the reason(s) it fails, then the visual
+# overrides from params (donor = reason). Healthy donors and the excluded
+# samples are never eligible.
+fails <- function(s) {
+  r <- c(if (!isTRUE(s$numbat_ran)) "numbat not run",
+         if (isTRUE(s$numbat_ran) && (is.na(s$n_real_segments) || s$n_real_segments < params$min_segments)) sprintf("< %d CNV segments", params$min_segments),
+         if (isTRUE(s$numbat_ran) && s$pct_ambiguous > params$max_pct_ambiguous) sprintf("%.0f%% of scored cells ambiguous", s$pct_ambiguous),
+         if (isTRUE(s$numbat_ran) && s$n_tumor < params$min_tumor_cells) sprintf("%d tumour cells", s$n_tumor),
+         if (isTRUE(s$numbat_ran) && s$n_tumor_prog < params$min_tumor_prog) sprintf("%d tumour progenitors", s$n_tumor_prog),
+         if (isTRUE(s$numbat_ran) && s$n_normal_prog < params$min_normal_prog) sprintf("%d normal progenitors", s$n_normal_prog))
+  if (length(r) == 0) "passes rule" else paste(r, collapse = "; ")
+}
+samp <- samp %>%
+  mutate(eligible = category == "Cancer" & !donor %in% params$exclude_donors,
+         rule = map_chr(seq_len(n()), ~ fails(samp[.x, ])),
+         rule_pass = eligible & rule == "passes rule",
+         ov_yes = unname(params$override_usable[donor]), ov_no = unname(params$override_not_usable[donor]),
+         usable = eligible & case_when(!is.na(ov_yes) ~ TRUE, !is.na(ov_no) ~ FALSE, TRUE ~ rule_pass),
+         decision = case_when(category == "Normal" ~ "healthy donor (reference only)",
+                              donor %in% params$exclude_donors ~ "excluded (B-ALL / removed / cell line)",
+                              !is.na(ov_yes) ~ paste("usable - override:", ov_yes),
+                              !is.na(ov_no) ~ paste("not usable - override:", ov_no),
+                              usable ~ "usable", TRUE ~ paste("not usable:", rule)))
+# An override naming a donor that is not an eligible AML sample is a typo.
+stopifnot(all(c(names(params$override_usable), names(params$override_not_usable)) %in% samp$donor[samp$eligible]))
+
+# Sample order everywhere in Section 1: usable AML, other AML, excluded,
+# healthy; within each by run then name.
+samp <- samp %>% mutate(tier = case_when(usable ~ 1, eligible ~ 2, category == "Normal" ~ 4, TRUE ~ 3)) %>% arrange(tier, run, donor)
+donor_order1 <- samp$donor
+USABLE <- samp$donor[samp$usable]
+# Healthy donors are never compared; HBDN557 named explicitly (its numbat
+# calls are a reference artefact, see text).
+stopifnot(!"HBDN557" %in% USABLE)
+saveRDS(samp, file.path(CACHE_DIR, "sample_selection.rds"))
+write.csv(samp %>% select(-tier, -ov_yes, -ov_no), file.path(TAB_DIR, "sample_selection.csv"), row.names = FALSE)
+n_elig <- sum(samp$eligible)
+```
+
+**`r length(USABLE)` of `r n_elig` eligible AML samples (`r round(100 * length(USABLE) / n_elig)`%) are usable:** `r paste(USABLE, collapse = ", ")`.
+
+```{r selection-table}
+# The full sample table: numbat signal, compartments, copykat agreement and
+# the decision.
+knitr::kable(samp %>% transmute(sample = donor, run, category, genotype = genotype_group, cells = n_cells,
+                                `CNV segments` = n_real_segments, `median seg. LLR` = median_seg_LLR,
+                                `% tumour` = round(pct_tumor, 1), `% normal` = round(pct_normal, 1),
+                                `tumour progenitors` = n_tumor_prog, `normal progenitors` = n_normal_prog, `% not scored` = round(pct_not_scored, 1),
+                                `% ambiguous (of scored)` = round(pct_ambiguous, 1),
+                                `% agree copykat` = round(pct_agree, 1), decision),
+             caption = tabcap(sprintf("%d of %d eligible AML samples have a clear numbat CNV signal and both tumour and normal progenitors.", length(USABLE), n_elig),
+                              paste0("One row per sample (all 23 in LK1-LK6). Cells = cells in the pipeline's final object. CNV segments and median",
+                                     " segment log-likelihood ratio = pipeline table *_numbat_signal_strength.csv. Tumour p_cnv > 0.95 (or numbat",
+                                     " tumour clone), normal p_cnv < 0.05 (or reference clone), otherwise unassigned (nextflow",
+                                     " bin/numbat_annotation.R). Not scored = p_cnv NA; ambiguous = 0.05 <= p_cnv <= 0.95, as % of scored cells.",
+                                     " % agree copykat: Table 6. Rule: >= ", params$min_segments, " segments, <= ",
+                                     params$max_pct_ambiguous, "% ambiguous, >= ", params$min_tumor_cells, " tumour cells, >= ", params$min_tumor_prog,
+                                     " tumour and >= ", params$min_normal_prog, " normal progenitors (", paste(PROG_TYPES, collapse = ", "), "); overrides from visual review are named. Excluded: ", paste(params$exclude_donors, collapse = ", "), ".")))
+```
+
+```{r cell-totals}
+# Cell counts behind the selection: per eligible AML sample (with its run),
+# then totals for all eligible and for the usable samples. Progenitors =
+# PROG_TYPES (stem/progenitor lineage).
+tot <- nb_cells %>% filter(donor %in% samp$donor[samp$eligible]) %>% mutate(prog = predicted_CellType_Broad %in% PROG_TYPES) %>%
+  group_by(run, sample = donor) %>%
+  summarise(cells = n(), cancer = sum(numbat_compartment == "tumor"), normal = sum(numbat_compartment == "normal"),
+            unassigned = sum(numbat_compartment == "unassigned"), progenitors = sum(prog),
+            `cancer progenitors` = sum(prog & numbat_compartment == "tumor"), `normal progenitors` = sum(prog & numbat_compartment == "normal"), .groups = "drop") %>%
+  mutate(usable = sample %in% USABLE) %>% arrange(!usable, run, sample)
+sum_row <- function(d, lab) d %>% summarise(across(where(is.numeric), sum)) %>% mutate(run = "", sample = lab, usable = NA)
+tot_out <- bind_rows(tot, sum_row(tot, "TOTAL eligible"), sum_row(tot %>% filter(usable), "TOTAL usable"))
+write.csv(tot_out, file.path(TAB_DIR, "cell_totals_eligible_aml.csv"), row.names = FALSE)
+knitr::kable(tot_out, format.args = list(big.mark = ","),
+             caption = tabcap(sprintf("The usable samples contribute %s cells, of which %s are normal progenitors.",
+                                      comma(sum(tot$cells[tot$usable])), comma(sum(tot$`normal progenitors`[tot$usable]))),
+                              paste0("Eligible AML samples (", sum(samp$eligible), "), usable first. Cells = all cells in the pipeline's numbat",
+                                     " annotation table; cancer / normal / unassigned = numbat call (Table 3 definitions); progenitors = ",
+                                     paste(PROG_TYPES, collapse = ", "), ". Totals at the bottom.")))
+```
+
+## 1.3 Numbat calls on the whole-marrow UMAP
+
+These UMAPs show every cell of the eligible AML samples, not only progenitors. They use
+the joint LK1-LK6 Harmony UMAP from report 32, coloured by numbat call.
+
+```{r joint-umap-load}
+# UMAP coordinates of the joint LK1-LK6 object (report 32; Harmony on run).
+# The 1.3 GB object is read once and only its coordinates are cached here.
+UMAP_CACHE <- file.path(CACHE_DIR, "joint_umap_coords.rds")
+if (!file.exists(UMAP_CACHE)) {
+  jo <- readRDS("../results/joint_umap/cache/joint_LK1-6_harmony.rds")
+  saveRDS(as.data.frame(Embeddings(jo, "umap")) %>% setNames(c("UMAP1", "UMAP2")) %>% rownames_to_column("cell"), UMAP_CACHE)
+  rm(jo); invisible(gc(verbose = FALSE))
+}
+jum <- readRDS(UMAP_CACHE) %>% inner_join(nb_cells %>% select(cell, donor, celltype = predicted_CellType_Broad, compartment = numbat_compartment), by = "cell")
+jum_aml <- jum %>% filter(donor %in% samp$donor[samp$eligible]) %>%
+  mutate(compartment = factor(ifelse(compartment %in% names(comp_cols), compartment, "unassigned"), levels = names(comp_cols)),
+         panel = factor(ifelse(donor %in% USABLE, paste0(donor, " *"), donor),
+                        levels = ifelse(samp$donor[samp$eligible] %in% USABLE, paste0(samp$donor[samp$eligible], " *"), samp$donor[samp$eligible])))
+```
+
+```{r joint-umap-calls, fig.height=12, fig.width=15, fig.cap = figcap("Numbat's cancer calls sit in the myeloid and progenitor part of the map; its normal calls are mostly in the lymphoid part.", paste0("Joint LK1-LK6 RNA UMAP (report 32; Harmony on run), one panel per eligible AML sample (* = usable), ordered as Table 3: that sample's cells coloured by numbat call (cancer = tumour, p_cnv > 0.95; normal = p_cnv < 0.05 or reference clone; unassigned = in between or not scored), over all cells of the joint object in grey. ", comma(nrow(jum_aml)), " cells of the 14 eligible samples. Calls: 10_numbat_annotation/*/tables/cell_metadata_with_numbat.csv."))}
+# Per-sample facets: unassigned drawn first, then normal and cancer on top.
+bg <- jum %>% select(UMAP1, UMAP2) %>% slice_sample(n = min(60000, nrow(jum)))
+ggplot(jum_aml %>% arrange(compartment != "unassigned", compartment == "tumor"), aes(UMAP1, UMAP2)) +
+  geom_point(data = bg, colour = "grey92", size = 0.05) +
+  geom_point(aes(colour = compartment), size = 0.15, stroke = 0) +
+  facet_wrap(~ panel, ncol = 5) + scale_colour_manual(values = comp_cols, labels = c(tumor = "cancer", normal = "normal", unassigned = "unassigned")) +
+  guides(colour = guide_legend(override.aes = list(size = 3))) + theme_void(base_size = 11) + labs(colour = "numbat call")
+```
+
+```{r joint-umap-celltype, fig.height=7, fig.width=10, fig.cap = figcap("Reference: broad cell types on the same UMAP.", "Same cells as the previous figure (eligible AML samples), coloured by BoneMarrowMap broad cell type (bespoke palette, Stromal grey), labelled at each type's median position (types with >= 100 cells).")}
+# Cell type reference map for reading the per-sample panels.
+ct_cols <- check_palette(jum_aml$celltype)
+lab <- jum_aml %>% filter(!is.na(celltype)) %>% group_by(celltype) %>% summarise(UMAP1 = median(UMAP1), UMAP2 = median(UMAP2), n = n(), .groups = "drop") %>% filter(n >= 100)
+ggplot(shuffle_rows(jum_aml %>% filter(!is.na(celltype))), aes(UMAP1, UMAP2, colour = celltype)) + geom_point(size = 0.1, stroke = 0) +
+  geom_text_repel(data = lab, aes(label = celltype), colour = "black", size = 3.2, max.overlaps = Inf) +
+  scale_colour_manual(values = ct_cols) + guides(colour = guide_legend(override.aes = list(size = 3))) + theme_void(base_size = 11) + labs(colour = NULL)
+```
+
+## 1.4 Where the non-lymphoid normal cells sit
+
+Lymphoid normal cells are of little interest here. This section shows only the
+numbat-normal cells that are **progenitors** first, then those that are **myeloid**
+(Monocyte, Pro-Monocyte, cDC, pDC). They are drawn on two maps:
+
+- the **BoneMarrowMap projected map**: each run's cells projected onto the BoneMarrowMap
+  reference by the pipeline (`08_annotate`), so all runs share one space;
+- **script 50's stem/progenitor UMAP** (script 44's object, 19 donors). It holds only
+  stem/progenitor cells, so the myeloid normals cannot be shown there.
+
+Each sample's cancer cells of the same type are drawn faintly underneath, so the normals
+can be judged against them. In the per-patient panels, * marks a usable sample.
+
+```{r normals-load}
+# Projected BoneMarrowMap coordinates per run (pipeline 08_annotate table),
+# with the run prefix so cell IDs match. Script 50's stem/progenitor UMAP
+# from its exported per-cell table.
+proj <- map_dfr(seq_len(nrow(manifest)), function(i)
+  read_csv(file.path(params$results_nf, manifest$folder[i], "08_annotate", manifest$gex[i], "tables", "querydata_projected_labeled.csv"),
+           col_select = c(Cell, UMAP1_projected, UMAP2_projected), show_col_types = FALSE) %>%
+    transmute(cell = paste0(manifest$run[i], "_", Cell), pUMAP1 = UMAP1_projected, pUMAP2 = UMAP2_projected))
+stopifnot(!anyDuplicated(proj$cell))
+sp50 <- read_csv("../results/report_261009/tables/stem_progenitor_umap_cells.csv", show_col_types = FALSE)
+
+# Called cells (cancer / normal) of the eligible AML samples with their
+# lineage; panel label marks usable samples with *.
+ELIG <- samp$donor[samp$eligible]
+panel_lab <- function(d) factor(ifelse(d %in% USABLE, paste0(d, " *"), d), levels = ifelse(ELIG %in% USABLE, paste0(ELIG, " *"), ELIG))
+calls <- nb_cells %>% filter(donor %in% ELIG, numbat_compartment %in% c("tumor", "normal")) %>%
+  mutate(lineage = lineage_of(predicted_CellType_Broad), panel = panel_lab(donor))
+
+# Grey backgrounds: a random 60,000 projected cells of all runs, and every
+# cell of script 50's UMAP.
+bg_proj <- proj %>% slice_sample(n = min(60000, nrow(proj)))
+
+# Per-patient map: background grey, the sample's cancer cells of `lin`
+# faint red, its normal cells of `lin` blue on top; panel title carries
+# the normal-cell count. `xy` picks the map.
+normals_facets <- function(lin, xy, bg) {
+  d <- calls %>% filter(lineage == lin) %>% inner_join(xy, by = "cell")
+  n_norm <- d %>% filter(numbat_compartment == "normal") %>% count(panel, .drop = FALSE)
+  labs_v <- setNames(sprintf("%s (%d normal)", n_norm$panel, n_norm$n), n_norm$panel)
+  ggplot(mapping = aes(x, y)) + geom_point(data = bg, colour = "grey90", size = 0.05) +
+    geom_point(data = d %>% filter(numbat_compartment == "tumor"), colour = "#FCBBA1", size = 0.1, stroke = 0) +
+    geom_point(data = d %>% filter(numbat_compartment == "normal"), colour = "#08519C", size = 1.2) +
+    facet_wrap(~ panel, ncol = 5, drop = FALSE, labeller = as_labeller(labs_v)) + theme_void(base_size = 10)
+}
+xy_proj <- proj %>% transmute(cell, x = pUMAP1, y = pUMAP2)
+xy_50 <- sp50 %>% transmute(cell, x = UMAP1, y = UMAP2)
+```
+
+```{r normals-table}
+# Normal calls per eligible sample by lineage, and how many of the normal
+# progenitors are on each map.
+knitr::kable(calls %>% filter(numbat_compartment == "normal") %>%
+               group_by(sample = donor) %>%
+               summarise(usable = first(donor %in% USABLE), `normal cells` = n(), progenitor = sum(lineage == "Stem / progenitor"),
+                         `myeloid / DC` = sum(lineage == "Myeloid / DC"), lymphoid = sum(lineage == "Lymphoid"),
+                         `erythroid / other` = sum(!lineage %in% c("Stem / progenitor", "Myeloid / DC", "Lymphoid")),
+                         `progenitors on projected map` = sum(lineage == "Stem / progenitor" & cell %in% proj$cell),
+                         `progenitors on script 50 UMAP` = sum(lineage == "Stem / progenitor" & cell %in% sp50$cell), .groups = "drop") %>%
+               right_join(tibble(sample = ELIG), by = "sample") %>% mutate(across(where(is.numeric), ~ replace_na(.x, 0))) %>%
+               slice(match(ELIG, sample)),
+             caption = tabcap("Few numbat-normal cells in the AML samples are progenitors or myeloid; most are lymphoid.",
+                              paste0("Eligible AML samples (Table 3 order). numbat-normal cells (p_cnv < 0.05 or reference clone) by lineage of the",
+                                     " BoneMarrowMap broad cell type (shared palette file: progenitor = ", paste(PROG_TYPES, collapse = ", "),
+                                     "; myeloid / DC = Monocyte, Pro-Monocyte, cDC, pDC). Last two columns: normal progenitors present on the",
+                                     " projected map (08_annotate querydata_projected_labeled.csv) and on script 50's stem/progenitor UMAP",
+                                     " (report_261009/tables/stem_progenitor_umap_cells.csv; cells that passed script 44's cohort filters).")))
+```
+
+### Progenitors
+
+```{r normals-prog-projected, fig.height=12, fig.width=15, fig.cap = figcap("Normal progenitors on the BoneMarrowMap projected map, per patient.", "One panel per eligible AML sample (* = usable; title = normal progenitors). Blue = numbat-normal progenitor cells; faint red = the same sample's cancer progenitor cells; grey = 60,000 randomly drawn projected cells of all six runs. Coordinates: pipeline 08_annotate querydata_projected_labeled.csv (BoneMarrowMap projection). Progenitor types as Table 5.")}
+# Projected map, progenitors, per patient.
+normals_facets("Stem / progenitor", xy_proj, bg_proj %>% transmute(x = pUMAP1, y = pUMAP2))
+```
+
+```{r normals-prog-sp50-joint, fig.height=8, fig.width=11, fig.cap = figcap("Normal progenitors of all AML samples together on script 50's stem/progenitor UMAP, next to healthy-donor progenitors.", "Script 50's UMAP (script 44 object: 19 donors, Harmony on run). Grey = all cells; light blue = cells of the five healthy donors (normal-01, normal-02, HBDN557, HBDN619, HBDN601); coloured points = numbat-normal progenitors of the eligible AML samples, by sample. Source: report_261009/tables/stem_progenitor_umap_cells.csv.")}
+# Script 50 UMAP, all AML normal progenitors together, coloured by sample.
+d <- calls %>% filter(lineage == "Stem / progenitor", numbat_compartment == "normal") %>% inner_join(xy_50, by = "cell")
+ggplot(mapping = aes(x, y)) + geom_point(data = xy_50, colour = "grey88", size = 0.05) +
+  geom_point(data = xy_50 %>% filter(cell %in% sp50$cell[sp50$category == "Normal"]), colour = "#C6DBEF", size = 0.1) +
+  geom_point(data = d, aes(colour = donor), size = 1.6) +
+  guides(colour = guide_legend(override.aes = list(size = 3))) + theme_void(base_size = 11) +
+  labs(colour = sprintf("normal progenitors (%d)", nrow(d)))
+```
+
+```{r normals-prog-sp50-facets, fig.height=12, fig.width=15, fig.cap = figcap("Normal progenitors on script 50's stem/progenitor UMAP, per patient.", "One panel per eligible AML sample (* = usable; title = normal progenitors on this map). Blue = numbat-normal progenitors; faint red = the same sample's cancer progenitors; grey = all cells of script 50's UMAP. Source as the previous figure.")}
+# Script 50 UMAP, progenitors, per patient.
+normals_facets("Stem / progenitor", xy_50, xy_50)
+```
+
+### Myeloid
+
+```{r normals-myeloid-projected, fig.height=12, fig.width=15, fig.cap = figcap("Normal myeloid cells on the BoneMarrowMap projected map, per patient.", "As the projected progenitor figure, for myeloid / DC cells (Monocyte, Pro-Monocyte, cDC, pDC): blue = numbat-normal myeloid cells, faint red = the same sample's cancer myeloid cells. Not shown on script 50's UMAP, which holds stem/progenitor cells only.")}
+# Projected map, myeloid, per patient.
+normals_facets("Myeloid / DC", xy_proj, bg_proj %>% transmute(x = pUMAP1, y = pUMAP2))
+```
+
+## 1.5 Agreement with copykat
+
+```{r copykat-table}
+# Per-sample agreement table; copykat is reported only, never used to decide.
+knitr::kable(samp %>% filter(numbat_ran) %>%
+               transmute(sample = donor, usable, `cells called by both` = n_both_called, `% agree` = round(pct_agree, 1),
+                         `% numbat-tumour that copykat calls aneuploid` = round(pct_tumor_aneuploid, 1),
+                         `% numbat-normal that copykat calls diploid` = round(pct_normal_diploid, 1),
+                         `copykat % aneuploid (all cells)` = ck_pct_aneuploid),
+             caption = tabcap(sprintf("In the usable samples, numbat and copykat agree on a median of %.0f%% of cells.",
+                                      median(samp$pct_agree[samp$usable], na.rm = TRUE)),
+                              paste0("Per sample, cells called by both tools: numbat tumour or normal (unassigned left out) and copykat",
+                                     " aneuploid or diploid ('not.defined' and cells without a copykat call left out). Agreement = numbat tumour",
+                                     " with copykat aneuploid, or numbat normal with copykat diploid. copykat calls: pipeline copykat_call",
+                                     " (report 36 slim caches); last column from *_copykat_summary.csv. Blank = no cells on that side.")))
+```
+
+```{r copykat-plot, fig.height=6, fig.width=11, fig.cap = figcap("Where numbat and copykat disagree, by numbat side.", "Per sample (samples where numbat ran), share of cells called by both tools in each numbat x copykat combination. Same cells and definitions as Table 6. Samples ordered as Table 3; bold labels = usable.")}
+# Stacked bars of the four numbat x copykat combinations per sample.
+nb_cells %>% filter(donor %in% samp$donor[samp$numbat_ran], numbat_compartment %in% c("tumor", "normal"), copykat_call %in% c("aneuploid", "diploid")) %>%
+  count(donor, combo = paste0("numbat ", numbat_compartment, " / copykat ", copykat_call)) %>%
+  group_by(donor) %>% mutate(pct = 100 * n / sum(n)) %>% ungroup() %>%
+  mutate(donor = factor(donor, levels = rev(donor_order1))) %>%
+  ggplot(aes(pct, donor, fill = combo)) + geom_col() +
+  scale_fill_manual(values = c(`numbat tumor / copykat aneuploid` = "#E31A1C", `numbat tumor / copykat diploid` = "#FDAE91",
+                               `numbat normal / copykat diploid` = "#2171B5", `numbat normal / copykat aneuploid` = "#9ECAE1")) +
+  theme(axis.text.y = element_text(face = ifelse(rev(donor_order1[donor_order1 %in% samp$donor[samp$numbat_ran]]) %in% USABLE, "bold", "plain"))) +
+  labs(x = "% of cells called by both tools", y = NULL, fill = NULL)
+```
+
+## 1.6 Per-cell CNV probability
+
+```{r pcnv-hist, fig.height=11, fig.width=13, fig.cap = figcap("Usable samples are bimodal (cells piled at p_cnv 0 and 1); the others have most cells in between or no tumour mode.", "Histogram of numbat's per-cell posterior probability of carrying a CNV (p_cnv), one panel per sample (samples where numbat ran; title marks usable samples with *). Dashed lines: 0.05 and 0.95, the normal and tumour cut-offs. Fill = pipeline compartment. Source: 10_numbat_annotation/*/tables/cell_metadata_with_numbat.csv. y axis free per panel.")}
+# p_cnv histogram per sample, coloured by the resulting compartment.
+nb_cells %>% filter(donor %in% samp$donor[samp$numbat_ran], !is.na(numbat_p_cnv)) %>%
+  mutate(donor = factor(ifelse(donor %in% USABLE, paste0(donor, " *"), donor),
+                        levels = ifelse(donor_order1 %in% USABLE, paste0(donor_order1, " *"), donor_order1)),
+         numbat_compartment = factor(numbat_compartment, levels = names(comp_cols))) %>%
+  ggplot(aes(numbat_p_cnv, fill = numbat_compartment)) + geom_histogram(bins = 40, boundary = 0) +
+  geom_vline(xintercept = c(0.05, 0.95), linetype = "dashed", linewidth = 0.3) +
+  facet_wrap(~ donor, scales = "free_y", ncol = 5) + scale_fill_manual(values = comp_cols) +
+  labs(x = "p_cnv", y = "cells", fill = "compartment")
+```
+
+```{r normal-celltypes, fig.height=7, fig.width=13, fig.cap = figcap("Numbat-normal cells are mostly T, B and NK cells; normal progenitors are few.", "Usable samples only (each has some normal progenitors). Cells per broad cell type (BoneMarrowMap, bespoke palette) in the numbat tumour and normal compartments; unassigned cells left out. Source as the p_cnv histogram figure.")}
+# Cell type make-up of each side in the usable samples: shows which cell
+# types the tumour-vs-normal comparisons below can rest on.
+nb_cells %>% filter(donor %in% USABLE, numbat_compartment %in% c("tumor", "normal"), !is.na(predicted_CellType_Broad)) %>%
+  mutate(celltype = factor(predicted_CellType_Broad, levels = intersect(celltype_order, unique(predicted_CellType_Broad))),
+         donor = factor(donor, levels = USABLE)) %>%
+  ggplot(aes(donor, fill = celltype)) + geom_bar() + facet_wrap(~ numbat_compartment, scales = "free_y") +
+  scale_fill_manual(values = check_palette(nb_cells$predicted_CellType_Broad[nb_cells$donor %in% USABLE])) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) + labs(x = NULL, y = "cells", fill = "cell type")
+```
+
+## 1.7 CNV profiles across chromosomes
+
+The **first figure** is a cohort overview: numbat's consensus CNV segments for every
+sample across the genome. After it come numbat's **per-clone pseudobulk profiles** for each
+sample, drawn from numbat's own output (`bulk_clones_final.tsv.gz`):
+
+- the expression log fold-change against the reference;
+- the phased B-allele frequency.
+
+Together these show the gains, losses and LOH that the calls rest on.
+
+```{r read-cnv}
+# numbat output folder of each sample (run prefix + donor); samples without
+# numbat_final output (numbat not run) are skipped.
+nb_dir <- function(donor) {
+  r <- samp$run[samp$donor == donor]
+  file.path(params$results_nf, manifest$folder[manifest$run == r], "09c_numbat_run", paste0(r, "_", donor), "numbat_final")
+}
+cnv_donors <- donor_order1[file.exists(file.path(vapply(donor_order1, nb_dir, ""), "bulk_clones_final.tsv.gz"))]
+
+# Consensus segments from the last numbat iteration (segs_consensus_<n>.tsv,
+# highest n). Chromosome lengths for the overview = the largest segment end
+# seen per chromosome across all samples.
+segs <- map_dfr(cnv_donors, function(d) {
+  f <- list.files(nb_dir(d), pattern = "^segs_consensus_[0-9]+\\.tsv$", full.names = TRUE)
+  f <- f[which.max(as.integer(str_extract(basename(f), "[0-9]+")))]
+  read_tsv(f, col_select = c(CHROM, seg, cnv_state_post, seg_start, seg_end), show_col_types = FALSE) %>% mutate(donor = d)
+}) %>% mutate(CHROM = factor(CHROM, levels = 1:22), state = state_base(cnv_state_post))
+```
+
+```{r cnv-overview, fig.height=8, fig.width=15, fig.cap = figcap("Usable samples carry several large CNVs; healthy donors (bottom) are almost all neutral, except HBDN557 (reference artefact, see text).", "One row per sample with numbat output, ordered as Table 3 (bold = usable). Rectangles = numbat consensus segments (last iteration, segs_consensus_*.tsv) coloured by posterior CNV state (amp, del, copy-neutral LOH, balanced amp/del); neutral in light grey. x = position on each autosome (Mb), panel widths proportional to chromosome length.")}
+# Genome-wide segment map: one row per sample, one panel per chromosome.
+segs %>% mutate(donor = factor(donor, levels = rev(cnv_donors)), y = as.integer(donor)) %>%
+  ggplot() + geom_rect(aes(xmin = seg_start / 1e6, xmax = seg_end / 1e6, ymin = y - 0.42, ymax = y + 0.42, fill = state)) +
+  facet_grid(~ CHROM, scales = "free_x", space = "free_x") + scale_fill_manual(values = state_cols, na.value = "grey40") +
+  scale_y_continuous(breaks = seq_along(cnv_donors), labels = rev(cnv_donors), expand = c(0.01, 0.01)) +
+  scale_x_continuous(breaks = NULL) +
+  theme(panel.spacing.x = unit(0.5, "mm"), panel.grid = element_blank(),
+        axis.text.y = element_text(face = ifelse(rev(cnv_donors) %in% USABLE, "bold", "plain"))) +
+  labs(x = "chromosome", y = NULL, fill = "CNV state")
+```
+
+```{r cnv-profile-fun}
+# Per-clone pseudobulk profile (numbat's plot_bulks layout, redrawn because
+# the numbat package is not installed locally): for each clone, expression
+# logFC per gene (clipped at +/-2) and phased BAF per SNP, along the genome
+# (numbat's snp_index), coloured by posterior state.
+read_bulk <- function(d) read_tsv(file.path(nb_dir(d), "bulk_clones_final.tsv.gz"),
+                                  col_select = c(CHROM, snp_index, gene, logFC, pBAF, state_post, sample), show_col_types = FALSE) %>%
+  mutate(CHROM = factor(CHROM, levels = 1:22), state = state_base(state_post), clone = paste("clone", sample))
+cnv_plot <- function(b) {
+  long <- bind_rows(
+    b %>% filter(!is.na(logFC), !is.na(gene)) %>% distinct(clone, CHROM, gene, .keep_all = TRUE) %>%
+      transmute(clone, CHROM, x = snp_index, y = pmax(pmin(logFC, 2), -2), state, panel = "expr logFC"),
+    b %>% filter(!is.na(pBAF)) %>% transmute(clone, CHROM, x = snp_index, y = pBAF, state, panel = "pBAF"))
+  ggplot(long, aes(x, y, colour = state)) + geom_point(size = 0.15, alpha = 0.5) +
+    facet_grid(clone + panel ~ CHROM, scales = "free", space = "free_x") +
+    scale_colour_manual(values = state_cols, na.value = "grey40") + scale_x_continuous(breaks = NULL) +
+    guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+    theme(panel.spacing.x = unit(0.3, "mm"), strip.text.y = element_text(angle = 0, size = 8)) +
+    labs(x = "chromosome", y = NULL, colour = "CNV state")
+}
+```
+
+```{r cnv-profiles, results="asis", fig.width=15}
+# One figure per sample, written as child chunks so each gets its own height
+# (2 rows per clone) and its own numbered legend. The chunk fences are built
+# with strrep() because a literal fence here would end this chunk.
+fence <- strrep("`", 3)
+for (i in seq_along(cnv_donors)) {
+  d <- cnv_donors[i]; s <- samp[samp$donor == d, ]
+  bulk_i <- read_bulk(d); n_cl <- n_distinct(bulk_i$clone)
+  cap <- figcap(sprintf("%s (%s, %s): %s CNV segments; %.0f%% tumour, %.0f%% normal, %.0f%% of scored cells ambiguous - %s.",
+                        d, s$run, s$genotype_group, ifelse(is.na(s$n_real_segments), "no", s$n_real_segments),
+                        s$pct_tumor, s$pct_normal, s$pct_ambiguous, s$decision),
+                paste0("numbat per-clone pseudobulk profile (", n_cl, " clone", ifelse(n_cl > 1, "s", ""), "). Per clone: top = expression",
+                       " log fold-change vs the reference per gene (clipped at +/-2), bottom = phased B-allele frequency per SNP.",
+                       " Colour = posterior CNV state. x = numbat SNP index along autosomes. Source: ", nb_dir(d), "/bulk_clones_final.tsv.gz."))
+  child <- c(sprintf("%s{r cnv-%02d, fig.height=%.1f, fig.width=15, dpi=80, fig.cap=cap}", fence, i, 1.2 + 1.5 * n_cl),
+             "print(cnv_plot(bulk_i))", fence)
+  cat(knitr::knit_child(text = child, envir = environment(), quiet = TRUE), "\n\n")
+}
+```
+
+```{r part2-gate, include=FALSE}
+# Sections 2-4 only when run_part2 is TRUE (FALSE = quick review of Section
+# 1): knit_exit() ends the document here, so later chunk options (whose
+# captions use objects built in Section 2) are never evaluated.
+RUN2 <- isTRUE(params$run_part2)
+if (!RUN2) knitr::knit_exit()
+```
+
+# 2. Stem/progenitor UMAP of the usable AML samples
+
+The UMAP uses only the stem/progenitor cells of the `r length(USABLE)` usable AML samples.
+That includes their tumour, normal and unassigned cells. The cells, raw counts and
+normalisation are taken from script 44's stem/progenitor object, and the rest is rebuilt
+for this subset with script 44's settings:
+
+- `r params$n_hvg` highly variable genes;
+- `r params$n_pcs` PCs;
+- Harmony on run;
+- `r params$n_dims` dimensions for the UMAP and the neighbour graph;
+- Louvain clusters at resolution `r params$cluster_resolution`.
+
+```{r build-umap, eval=RUN2}
+# Cells: stem/progenitor cells of script 44's object from usable donors,
+# with per-cell numbat calls and donor annotation attached. The rebuilt
+# object is cached with the donor set and settings it was built from, and
+# rebuilt when any of them change.
+STEM_TYPES <- names(celltype_cols)[lineage_of(names(celltype_cols)) == "Stem / progenitor"]
+OBJ_PATH <- file.path(CACHE_DIR, "aml_usable_stem_progenitor_harmony.rds")
+build_key <- list(donors = sort(USABLE), n_hvg = params$n_hvg, n_pcs = params$n_pcs, n_dims = params$n_dims, res = params$cluster_resolution)
+obj <- if (file.exists(OBJ_PATH) && !params$rebuild) readRDS(OBJ_PATH) else NULL
+if (is.null(obj) || !identical(obj@misc$build_key, build_key)) {
+  sp <- readRDS(file.path(params$sp_cache, "stem_progenitor_harmony.rds"))
+  keep <- nb_cells$cell[nb_cells$donor %in% USABLE & nb_cells$predicted_CellType_Broad %in% STEM_TYPES]
+  obj <- subset(sp, cells = intersect(colnames(sp), keep)); rm(sp); invisible(gc(verbose = FALSE))
+  # Old reductions and clusters belong to the 19-donor object: dropped so
+  # nothing from it is reused by mistake.
+  for (r in Reductions(obj)) obj[[r]] <- NULL
+  obj$run <- sub("_.*", "", colnames(obj))
+  obj <- FindVariableFeatures(obj, nfeatures = params$n_hvg, verbose = FALSE)
+  obj <- ScaleData(obj, features = VariableFeatures(obj), verbose = FALSE)
+  obj <- RunPCA(obj, features = VariableFeatures(obj), npcs = params$n_pcs, verbose = FALSE)
+  obj[["RNA"]]$scale.data <- NULL; invisible(gc(verbose = FALSE))
+  obj <- RunHarmony(obj, group.by.vars = "run", reduction.use = "pca", reduction.save = "harmony", project.dim = FALSE, verbose = FALSE)
+  obj <- RunUMAP(obj, reduction = "harmony", dims = 1:params$n_dims, reduction.name = "umap", verbose = FALSE)
+  obj <- FindNeighbors(obj, reduction = "harmony", dims = 1:params$n_dims, verbose = FALSE)
+  obj <- FindClusters(obj, resolution = params$cluster_resolution, cluster.name = "aml_cluster", verbose = FALSE)
+  obj@misc$build_key <- build_key
+  saveRDS(obj, OBJ_PATH)
+}
+
+# Per-cell plotting table: UMAP, cluster, donor, numbat compartment, cell
+# type and genotype group.
+um <- as.data.frame(Embeddings(obj, "umap")) %>% setNames(c("UMAP1", "UMAP2")) %>% rownames_to_column("cell") %>%
+  mutate(cluster = factor(obj$aml_cluster[cell])) %>%
+  left_join(nb_cells %>% select(cell, donor, run, celltype = predicted_CellType_Broad, compartment = numbat_compartment, p_cnv = numbat_p_cnv), by = "cell") %>%
+  left_join(donor_meta %>% select(donor, genotype_group), by = "donor") %>%
+  mutate(celltype = factor(celltype, levels = intersect(celltype_order, unique(celltype))),
+         compartment = factor(compartment, levels = names(comp_cols)),
+         genotype_group = factor(genotype_group, levels = names(geno_cols)), donor = factor(donor, levels = USABLE))
+stopifnot(!any(is.na(um$donor)), all(um$compartment %in% names(comp_cols)))
+write.csv(um, file.path(TAB_DIR, "aml_umap_cells.csv"), row.names = FALSE)
+cat(sprintf("%s stem/progenitor cells, %d donors, %d clusters\n", comma(nrow(um)), n_distinct(um$donor), n_distinct(um$cluster)))
+```
+
+```{r umap-helpers, eval=RUN2}
+# umap_joint(): all cells coloured by `var` in random order, optional labels
+# at each level's median position (levels with >= 100 cells), as script 50.
+umap_joint <- function(var, cols, title, label = FALSE, size = 0.15) {
+  p <- ggplot(shuffle_rows(um), aes(UMAP1, UMAP2, colour = .data[[var]])) + geom_point(size = size, stroke = 0) +
+    guides(colour = guide_legend(override.aes = list(size = 3))) + theme_void(base_size = 12) + labs(title = title, colour = NULL)
+  if (!is.null(cols)) p <- p + scale_colour_manual(values = cols)
+  if (label) {
+    lab <- um %>% group_by(.data[[var]]) %>% summarise(UMAP1 = median(UMAP1), UMAP2 = median(UMAP2), n = n(), .groups = "drop") %>% filter(n >= 100)
+    p <- p + geom_text_repel(data = lab, aes(label = .data[[var]]), colour = "black", size = 3.5, max.overlaps = Inf)
+  }
+  p
+}
+```
+
+```{r umap-overview, eval=RUN2, fig.height=12, fig.width=15, fig.cap = figcap("Progenitors cluster by donor and genotype; numbat-normal progenitors are too few to see at this scale (Table 5).", paste0("Stem/progenitor UMAP of the usable AML samples (", paste(USABLE, collapse = ", "), "; ", comma(nrow(um)), " cells). Colour: (a) numbat compartment, (b) broad cell type (bespoke palette), (c) donor, (d) genotype group (oncoprint table, priority TP53 > FLT3 > KRAS/NRAS). Harmony on run; settings as script 44."))}
+# Four views of the same embedding.
+(umap_joint("compartment", comp_cols, "a. numbat compartment") + umap_joint("celltype", check_palette(as.character(um$celltype)), "b. cell type", label = TRUE)) /
+  (umap_joint("donor", NULL, "c. donor") + umap_joint("genotype_group", geno_cols, "d. genotype group"))
+```
+
+```{r umap-donor-facet, eval=RUN2, fig.height=9, fig.width=14, fig.cap = figcap("Within each donor almost every progenitor is called tumour.", "One panel per usable donor: that donor's cells coloured by numbat compartment over the whole compartment in grey. Panel title = donor and cells. Same UMAP as Figure above.")}
+# Per-donor facets of the compartment colouring.
+bg <- um %>% select(UMAP1, UMAP2)
+ggplot(um, aes(UMAP1, UMAP2)) + geom_point(data = bg, colour = "grey90", size = 0.1) +
+  geom_point(aes(colour = compartment), size = 0.2, stroke = 0) +
+  facet_wrap(~ donor, labeller = as_labeller(setNames(sprintf("%s (%s)", levels(um$donor), comma(as.vector(table(um$donor)))), levels(um$donor)))) +
+  scale_colour_manual(values = comp_cols) + guides(colour = guide_legend(override.aes = list(size = 3))) + theme_void(base_size = 11) + labs(colour = NULL)
+```
+
+```{r umap-cite, eval=RUN2, fig.height=8, fig.width=12, fig.cap = figcap("CITE-seq controls on the new UMAP.", paste0("Joint DSB values (script 43; one DSB call over all six runs) for ", paste(params$cite_markers, collapse = ", "), ", capped at ", params$dsb_cap, " and floored at ", params$dsb_floor, "; cells drawn in order of value. Cells without ADT data are left out."))}
+# Joint DSB matrix (proteins x cells), restricted to the UMAP cells; biotin
+# set to NA for the runs where its staining failed.
+jd <- readRDS(params$joint_dsb)
+DSB <- jd$dsb_joint[, intersect(colnames(jd$dsb_joint), um$cell), drop = FALSE]
+ISOTYPES <- jd$isotypes; rm(jd); invisible(gc(verbose = FALSE))
+if ("biotin" %in% rownames(DSB)) DSB["biotin", sub("_.*", "", colnames(DSB)) %in% params$biotin_failed_runs] <- NA
+stopifnot(all(params$cite_markers %in% rownames(DSB)))
+map(params$cite_markers, function(p) {
+  d <- um %>% filter(cell %in% colnames(DSB)) %>% mutate(v = pmin(pmax(DSB[p, cell], params$dsb_floor), params$dsb_cap)) %>% arrange(v)
+  ggplot(d, aes(UMAP1, UMAP2, colour = v)) + geom_point(size = 0.15, stroke = 0) +
+    scale_colour_viridis_c(limits = c(params$dsb_floor, params$dsb_cap)) + theme_void(base_size = 11) + labs(title = p, colour = "DSB")
+}) %>% wrap_plots(ncol = 2)
+```
+
+# 3. Clusters and named groups
+
+As in script 50, clusters are combined into named groups. Each cluster first gets a draft
+label from what it contains:
+
+- **normal** when at least `r params$draft_purity`% of its called cells are numbat-normal;
+- **tumour** when at least that share are tumour, named after the cluster's majority
+  genotype;
+- **mixed** otherwise.
+
+Each label also carries the cluster's main cell type family. Clusters with the same label
+form one group. To set the groups by hand, as script 50 does, use the `named_groups`
+parameter.
+
+```{r umap-clusters, eval=RUN2, fig.height=7, fig.width=9, fig.cap = figcap("Louvain clusters of the AML-only stem/progenitor map.", paste0("Clusters at resolution ", params$cluster_resolution, " on the Harmony embedding (30 dims), labelled at their median position. ", comma(nrow(um)), " cells, usable donors only."))}
+# Cluster map.
+umap_joint("cluster", NULL, sprintf("Clusters (resolution %g)", params$cluster_resolution), label = TRUE)
+```
+
+```{r cluster-composition, eval=RUN2, fig.height=10, fig.width=14, fig.cap = figcap("Every cluster is at least 80% tumour; clusters follow donor and genotype, and none is a normal cluster.", "Composition of each cluster (% of its cells) by numbat compartment, genotype group, donor and broad cell type. Same cells as the cluster map.")}
+# What each cluster is made of.
+comp_bar <- function(var, cols, title) {
+  p <- um %>% count(cluster, .data[[var]]) %>% group_by(cluster) %>% mutate(pct = 100 * n / sum(n)) %>% ungroup() %>%
+    ggplot(aes(cluster, pct, fill = .data[[var]])) + geom_col(width = 0.85) + labs(x = "cluster", y = "% of cells", fill = NULL, title = title)
+  if (!is.null(cols)) p + scale_fill_manual(values = cols) else p
+}
+(comp_bar("compartment", comp_cols, "numbat compartment") + comp_bar("genotype_group", geno_cols, "Genotype group")) /
+  (comp_bar("donor", NULL, "Donor") + comp_bar("celltype", check_palette(as.character(um$celltype)), "Cell type"))
+```
+
+```{r named-groups, eval=RUN2}
+# Cell type family used in the draft labels and the DE strata: HSC MPP and
+# LMPP -> HSC/MPP; the three GMP labels -> GMP; MEP and megakaryocyte
+# precursors -> MEP/MkP; the rest keep their own name.
+family_of <- function(x) case_when(x %in% c("HSC MPP", "LMPP") ~ "HSC/MPP", x %in% c("GMP", "Early GMP", "Late GMP") ~ "GMP",
+                                   x %in% c("MEP", "Megakaryocyte Precursor") ~ "MEP/MkP", TRUE ~ as.character(x))
+um <- um %>% mutate(family = family_of(celltype))
+
+# Draft label per cluster from its called cells (tumour + normal) and its
+# majority cell type family; tumour clusters are named after the genotype
+# of most of their tumour cells.
+draft <- um %>% group_by(cluster) %>%
+  summarise(cells = n(), pct_tumor_called = 100 * sum(compartment == "tumor") / max(1, sum(compartment %in% c("tumor", "normal"))),
+            top_family = names(which.max(table(family))),
+            top_geno = names(which.max(table(as.character(genotype_group[compartment == "tumor"])))) %||% NA_character_,
+            top_donor = names(which.max(table(as.character(donor)))), pct_top_donor = round(100 * max(table(as.character(donor))) / n()), .groups = "drop") %>%
+  mutate(draft_label = case_when(pct_tumor_called <= 100 - params$draft_purity ~ paste("normal", top_family),
+                                 pct_tumor_called >= params$draft_purity ~ paste(top_geno, top_family),
+                                 TRUE ~ paste("mixed", top_family)))
+
+# Groups: the draft labels, or the hand-made list from params (cluster ->
+# group; unlisted clusters become "other", and a cluster in two groups stops).
+if (is.null(params$named_groups)) {
+  grp_map <- draft %>% transmute(cluster = as.character(cluster), group = draft_label)
+} else {
+  grp_map <- stack(params$named_groups) %>% transmute(cluster = as.character(values), group = as.character(ind))
+  stopifnot(!anyDuplicated(grp_map$cluster))
+}
+um <- um %>% mutate(group = coalesce(grp_map$group[match(as.character(cluster), grp_map$cluster)], "other"))
+grp_levels <- um %>% count(group) %>% arrange(!str_starts(group, "normal"), group) %>% pull(group)
+um$group <- factor(um$group, levels = grp_levels)
+write.csv(draft, file.path(TAB_DIR, "cluster_draft_labels.csv"), row.names = FALSE)
+
+knitr::kable(draft %>% mutate(pct_tumor_called = round(pct_tumor_called, 1)) %>%
+               transmute(cluster, cells, `% tumour (of called)` = pct_tumor_called, `main family` = top_family,
+                         `main tumour genotype` = top_geno, `main donor (% cells)` = sprintf("%s (%d%%)", top_donor, pct_top_donor), `draft label` = draft_label,
+                         group = grp_map$group[match(as.character(cluster), grp_map$cluster)]),
+             caption = tabcap("Draft label and group of every cluster.",
+                              paste0("% tumour = numbat tumour cells / (tumour + normal) cells in the cluster; main family = commonest cell type family",
+                                     " (HSC/MPP = HSC MPP + LMPP; GMP = GMP + Early/Late GMP; MEP/MkP = MEP + megakaryocyte precursor); main",
+                                     " tumour genotype = genotype group of most of its tumour cells; draft rule: >= ", params$draft_purity,
+                                     "% on one side, else mixed. Group = ", ifelse(is.null(params$named_groups), "draft label", "params$named_groups"), ".")))
+```
+
+```{r umap-groups, eval=RUN2, fig.height=7, fig.width=10, fig.cap = figcap("Named groups on the AML-only UMAP.", "Groups from the cluster table above, each labelled at its median position; 'other' (if any) in light grey underneath.")}
+# Group map; group colours from a qualitative palette (normal groups first).
+group_cols <- setNames(colorRampPalette(RColorBrewer::brewer.pal(12, "Paired"))(length(grp_levels)), grp_levels)
+if ("other" %in% grp_levels) group_cols["other"] <- "grey85"
+umap_joint("group", group_cols, "Named groups", label = TRUE)
+```
+
+## 3.1 Markers of the named groups
+
+```{r group-markers, eval=RUN2, fig.height=9, fig.width=16, fig.cap = figcap("Top RNA markers of each named group.", paste0("FindAllMarkers (Wilcoxon via presto; log2FC >= ", params$marker_logfc, ", detected in >= ", params$marker_min_pct * 100, "% of the group) on log-normalised RNA, groups as identities ('other' left out); top ", params$n_top_markers, " significant markers per group by log2FC, each gene shown once. Dot size = % of cells expressing, colour = scaled mean expression. Ribosomal protein genes and bare Ensembl IDs removed."))}
+# One marker test per group against all other groups.
+obj$group <- as.character(um$group[match(colnames(obj), um$cell)])
+sub <- subset(obj, cells = um$cell[um$group != "other"])
+Idents(sub) <- factor(sub$group, levels = setdiff(grp_levels, "other"))
+mk <- FindAllMarkers(sub, only.pos = TRUE, logfc.threshold = params$marker_logfc, min.pct = params$marker_min_pct, verbose = FALSE) %>%
+  filter(!grepl(DROP_GENES, gene), p_val_adj < 0.05)
+write.csv(mk, file.path(TAB_DIR, "group_markers.csv"), row.names = FALSE)
+top_mk <- mk %>% group_by(cluster) %>% slice_max(avg_log2FC, n = params$n_top_markers, with_ties = FALSE) %>% ungroup() %>% distinct(gene, .keep_all = TRUE)
+DotPlot(sub, features = unique(top_mk$gene)) + RotatedAxis() + labs(x = NULL, y = NULL) + theme(axis.text.x = element_text(size = 8))
+```
+
+```{r group-proteins, eval=RUN2, fig.height=9, fig.width=10, fig.cap = figcap("Proteins that vary most between the named groups.", "Mean joint DSB per group (cells with ADT data), z-scored per protein across groups; the 40 proteins with the largest variance of group means. Isotype controls left out; biotin NA for LK1/LK2.")}
+# Group means of joint DSB for the most variable proteins.
+cells_adt <- intersect(um$cell[um$group != "other"], colnames(DSB))
+g <- as.character(um$group[match(cells_adt, um$cell)])
+prot <- setdiff(rownames(DSB), ISOTYPES)
+gm <- sapply(setdiff(grp_levels, "other"), function(x) rowMeans(DSB[prot, cells_adt[g == x], drop = FALSE], na.rm = TRUE))
+gm <- gm[order(-apply(gm, 1, var, na.rm = TRUE)), , drop = FALSE][1:min(40, nrow(gm)), , drop = FALSE]
+z <- t(scale(t(gm)))
+Heatmap(z, name = "z (mean DSB)", cluster_columns = FALSE, row_names_gp = grid::gpar(fontsize = 8),
+        col = circlize::colorRamp2(c(-2, 0, 2), c("#2166AC", "white", "#B2182B")))
+```
+
+# 4. Tumour vs normal progenitors within each sample
+
+Tumour progenitors are compared with **normal progenitors of the same sample**, so each donor is its own
+control. Progenitors here are cells of the stem/progenitor lineage (`r paste(PROG_TYPES, collapse = ", ")`), with
+their numbat call. Every usable sample has at least one normal progenitor, and **all** of them
+are used, however few.
+
+- **RNA:** one pseudobulk per sample and side (summed raw counts), fitted with limma-voom
+  with quality weights and `~ donor + compartment`. Small pseudobulks are down-weighted
+  by the quality weights.
+- **CITE:** the median **joint DSB** per sample and side (script 43; one DSB call over all
+  six runs, as in report 53), fitted with limma `~ donor + compartment`.
+
+Healthy donors are not used, HBDN557 included. Significance cut-offs:
+- **RNA:** FDR < `r params$fdr_cutoff` and |log2FC| ≥ `r params$logfc_cutoff`.
+- **Protein:** FDR < `r params$fdr_cutoff` and a DSB difference of at least
+  `r params$dsb_diff_cutoff`.
+
+**Caveat:** some samples have very few normal progenitors (Table below). Their normal pseudobulks are
+noisy. The donor term keeps each sample's own baseline, but a sample with a handful of
+normal progenitors adds little information.
+
+```{r pb-build}
+# progenitor units: donor x side (tumour / normal), from the progenitors on the UMAP that
+# numbat called. Healthy donors cannot be here (only usable AML samples are
+# on the UMAP); checked explicitly for HBDN557.
+units <- um %>% filter(celltype %in% PROG_TYPES, compartment %in% c("tumor", "normal")) %>%
+  mutate(compartment = factor(as.character(compartment), levels = c("normal", "tumor")), donor = as.character(donor),
+         sample = paste(donor, compartment, sep = "||"))
+stopifnot(!"HBDN557" %in% units$donor, all(units$donor %in% USABLE))
+unit_meta <- units %>% count(donor, compartment, sample, name = "n_cells") %>%
+  group_by(donor) %>% mutate(paired = sum(n_cells >= params$pb_min_cells) == 2) %>% ungroup()
+PAIRED <- unique(unit_meta$donor[unit_meta$paired])
+if (length(PAIRED) < params$min_paired_donors) stop("Only ", length(PAIRED), " samples have both tumour and normal progenitors; need ", params$min_paired_donors)
+
+knitr::kable(unit_meta %>% select(donor, compartment, n_cells) %>% pivot_wider(names_from = compartment, values_from = n_cells, values_fill = 0) %>%
+               mutate(used = donor %in% PAIRED),
+             caption = tabcap(sprintf("%d samples contribute paired tumour and normal progenitors.", length(PAIRED)),
+                              paste0("progenitors (", paste(PROG_TYPES, collapse = ", "), ") of the usable AML samples on the UMAP, by numbat call;",
+                                     " unassigned cells left out. used = both sides >= ", params$pb_min_cells, " cell(s).")))
+
+# Summed raw RNA counts per unit (same gene filters as script 50).
+um_units <- unit_meta %>% filter(donor %in% PAIRED)
+units <- units %>% filter(sample %in% um_units$sample)
+counts <- LayerData(obj, assay = "RNA", layer = "counts")[, units$cell]
+counts <- counts[!grepl(UNANNOTATED, rownames(counts)) & !grepl(DROP_GENES, rownames(counts)), ]
+S <- Matrix::sparse.model.matrix(~ 0 + s, data.frame(s = factor(units$sample)))
+pb <- as.matrix(counts %*% S); colnames(pb) <- sub("^s", "", colnames(pb))
+pb <- pb[, um_units$sample, drop = FALSE]
+rm(counts, S); invisible(gc(verbose = FALSE))
+
+# Median joint DSB per unit (proteins x units; isotypes left out). A unit
+# with no ADT cells gets no column and drops out of the protein fit only.
+prot <- setdiff(rownames(DSB), ISOTYPES)
+units_adt <- units %>% filter(cell %in% colnames(DSB))
+pm <- sapply(split(units_adt$cell, units_adt$sample), function(cc) matrixStats::rowMedians(DSB[prot, cc, drop = FALSE], na.rm = TRUE))
+pm <- matrix(pm, nrow = length(prot), dimnames = list(prot, names(split(units_adt$cell, units_adt$sample))))
+```
+
+```{r de-fit}
+# Paired fits. RNA: filterByExpr + TMM, voomWithQualityWeights,
+# ~ donor + compartment (normal = reference). Protein: limma on the unit
+# medians with the same design, using only donors with both sides in ADT;
+# lmFit accepts the NA medians (biotin in LK1/LK2).
+m <- um_units %>% mutate(donor = factor(donor))
+design <- model.matrix(~ donor + compartment, m)
+y <- DGEList(pb); y <- y[filterByExpr(y, group = m$compartment), , keep.lib.sizes = FALSE]; y <- calcNormFactors(y)
+v <- voomWithQualityWeights(y, design)
+rna_all <- topTable(eBayes(lmFit(v, design), robust = TRUE), coef = "compartmenttumor", number = Inf) %>%
+  rownames_to_column("gene") %>% rename(FDR = adj.P.Val) %>%
+  mutate(sig = FDR < params$fdr_cutoff & abs(logFC) >= params$logfc_cutoff)
+
+mp <- m %>% filter(sample %in% colnames(pm)) %>% group_by(donor) %>% filter(n() == 2) %>% ungroup() %>% mutate(donor = droplevels(donor))
+dp <- model.matrix(~ donor + compartment, mp)
+prot_all <- topTable(eBayes(lmFit(pm[, mp$sample, drop = FALSE], dp)), coef = "compartmenttumor", number = Inf) %>%
+  rownames_to_column("protein") %>% rename(FDR = adj.P.Val, dsb_diff = logFC) %>%
+  mutate(sig = FDR < params$fdr_cutoff & abs(dsb_diff) >= params$dsb_diff_cutoff)
+
+write.csv(rna_all, file.path(TAB_DIR, "DE_RNA_progenitor_tumour_vs_normal.csv"), row.names = FALSE)
+write.csv(prot_all, file.path(TAB_DIR, "DE_CITE_jointDSB_progenitor_tumour_vs_normal.csv"), row.names = FALSE)
+saveRDS(list(rna = rna_all, prot = prot_all, units = um_units), file.path(CACHE_DIR, "DE_progenitor_tumour_vs_normal.rds"))
+
+knitr::kable(tibble(layer = c("RNA", "CITE (joint DSB)"), samples = c(n_distinct(m$donor), n_distinct(mp$donor)),
+                    tested = c(nrow(rna_all), sum(!is.na(prot_all$t))),
+                    `up in tumour` = c(sum(rna_all$sig & rna_all$logFC > 0), sum(prot_all$sig & prot_all$dsb_diff > 0, na.rm = TRUE)),
+                    `down in tumour` = c(sum(rna_all$sig & rna_all$logFC < 0), sum(prot_all$sig & prot_all$dsb_diff < 0, na.rm = TRUE))),
+             caption = tabcap("Genes and proteins that differ between tumour and normal progenitors of the same samples.",
+                              paste0("Paired within sample (~ donor + compartment). RNA: pseudobulk limma-voom with quality weights; significant = FDR < ",
+                                     params$fdr_cutoff, " and |log2FC| >= ", params$logfc_cutoff, ". CITE: limma on median joint DSB per sample x side",
+                                     " (samples with ADT on both sides); significant = FDR < ", params$fdr_cutoff, " and |DSB difference| >= ",
+                                     params$dsb_diff_cutoff, ". Samples: ", paste(PAIRED, collapse = ", "), ".")))
+```
+
+## 4.1 Differentially expressed genes
+
+```{r volcano-rna, fig.height=7, fig.width=9, fig.cap = figcap("Genes higher or lower in tumour progenitors than in normal progenitors of the same samples.", paste0("Log2 fold-change tumour vs normal progenitors against -log10 P; red/blue = significant up/down (FDR < ", params$fdr_cutoff, ", |log2FC| >= ", params$logfc_cutoff, "); the 15 strongest each way (by FDR) labelled. Paired limma-voom over ", length(PAIRED), " samples (", paste(PAIRED, collapse = ", "), ")."))}
+# RNA volcano.
+lab <- rna_all %>% filter(sig) %>% group_by(up = logFC > 0) %>% slice_min(FDR, n = 15, with_ties = FALSE) %>% ungroup()
+ggplot(rna_all, aes(logFC, -log10(P.Value))) +
+  geom_point(aes(colour = ifelse(sig, ifelse(logFC > 0, "up", "down"), "ns")), size = 0.6) +
+  geom_text_repel(data = lab, aes(label = gene), size = 3, max.overlaps = Inf) +
+  scale_colour_manual(values = c(up = "#B2182B", down = "#2166AC", ns = "grey75"), guide = "none") +
+  labs(x = "log2FC (tumour vs normal progenitor)", y = "-log10 P")
+```
+
+```{r heatmap-rna, fig.height=10, fig.width=9, fig.cap = figcap("The top DE genes separate tumour from normal progenitors within each sample.", "Top 25 up and 25 down genes (by FDR among significant genes; lowest-FDR genes if fewer are significant). Columns = sample x side pseudobulks, grouped by sample; values = voom logCPM centred per sample (each sample's mean removed, so only the tumour-normal difference shows), capped at +/-3. Top annotation = side and progenitor count.")}
+# Within-sample centred logCPM of the top genes.
+top_g <- bind_rows(rna_all %>% filter(logFC > 0) %>% arrange(!sig, FDR) %>% slice_head(n = 25),
+                   rna_all %>% filter(logFC < 0) %>% arrange(!sig, FDR) %>% slice_head(n = 25)) %>% pull(gene)
+E <- v$E[top_g, m$sample, drop = FALSE]
+E <- E - t(apply(E, 1, function(x) ave(x, m$donor)))
+ord <- order(m$donor, m$compartment)
+Heatmap(pmax(pmin(E[, ord], 3), -3), name = "centred\nlogCPM", cluster_columns = FALSE, column_split = m$donor[ord],
+        column_labels = as.character(m$compartment[ord]), row_names_gp = grid::gpar(fontsize = 7), column_title_gp = grid::gpar(fontsize = 8),
+        top_annotation = HeatmapAnnotation(side = as.character(m$compartment[ord]), cells = anno_barplot(m$n_cells[ord]),
+                                           col = list(side = comp_cols[c("tumor", "normal")])),
+        col = circlize::colorRamp2(c(-3, 0, 3), c("#2166AC", "white", "#B2182B")))
+```
+
+```{r table-rna}
+# All tested genes in one searchable table, significant first.
+datatable(rna_all %>% arrange(!sig, FDR) %>% transmute(gene, log2FC = round(logFC, 2), AveExpr = round(AveExpr, 2), FDR = signif(FDR, 3), sig),
+          rownames = FALSE, filter = "top", options = list(pageLength = 15),
+          caption = tabcap("Tumour vs normal progenitor results for every tested gene.", "Significance as the RNA volcano. Full table: tables/DE_RNA_progenitor_tumour_vs_normal.csv."))
+```
+
+## 4.2 Differential CITE-seq proteins (joint DSB)
+
+```{r volcano-prot, fig.height=7, fig.width=9, fig.cap = figcap("Surface proteins higher or lower on tumour progenitors than on normal progenitors of the same samples.", paste0("Difference in median joint DSB (tumour - normal progenitors, paired within sample) against -log10 P; red/blue = significant (FDR < ", params$fdr_cutoff, ", |difference| >= ", params$dsb_diff_cutoff, "); the 12 strongest each way labelled. ", n_distinct(mp$donor), " samples with ADT on both sides. Joint DSB from script 43; isotypes left out; biotin NA for LK1/LK2."))}
+# Protein volcano.
+labp <- prot_all %>% filter(sig) %>% group_by(up = dsb_diff > 0) %>% slice_min(FDR, n = 12, with_ties = FALSE) %>% ungroup()
+ggplot(prot_all %>% filter(!is.na(t)), aes(dsb_diff, -log10(P.Value))) +
+  geom_point(aes(colour = ifelse(sig, ifelse(dsb_diff > 0, "up", "down"), "ns")), size = 1.2) +
+  geom_text_repel(data = labp, aes(label = protein), size = 3, max.overlaps = Inf) +
+  scale_colour_manual(values = c(up = "#B2182B", down = "#2166AC", ns = "grey75"), guide = "none") +
+  labs(x = "median joint DSB difference (tumour - normal progenitor)", y = "-log10 P")
+```
+
+```{r paired-prot, fig.height=8, fig.width=15, fig.cap = figcap("Per-sample view of the strongest protein differences.", "Top 12 proteins by FDR (significant first). Each line = one sample: median joint DSB of its normal and tumour progenitors. Same units as the protein test.")}
+# Paired dots for the top proteins.
+top_p <- prot_all %>% filter(!is.na(t)) %>% arrange(!sig, FDR) %>% slice_head(n = 12) %>% pull(protein)
+as.data.frame(t(pm[top_p, mp$sample, drop = FALSE])) %>% rownames_to_column("sample") %>%
+  left_join(mp %>% mutate(donor = as.character(donor)), by = "sample") %>% pivot_longer(all_of(top_p), names_to = "protein", values_to = "dsb") %>%
+  mutate(protein = factor(protein, levels = top_p)) %>%
+  ggplot(aes(compartment, dsb, group = donor)) + geom_line(colour = "grey60") + geom_point(aes(colour = compartment, size = n_cells)) +
+  scale_colour_manual(values = comp_cols, guide = "none") + scale_size_area(max_size = 4, name = "cells") +
+  facet_wrap(~ protein, scales = "free_y", ncol = 6) + labs(x = NULL, y = "median joint DSB")
+```
+
+```{r table-prot}
+# All proteins in one searchable table, significant first.
+datatable(prot_all %>% filter(!is.na(t)) %>% arrange(!sig, FDR) %>% transmute(protein, `DSB diff` = round(dsb_diff, 2), FDR = signif(FDR, 3), sig),
+          rownames = FALSE, filter = "top", options = list(pageLength = 15),
+          caption = tabcap("Tumour vs normal progenitor joint-DSB results for every protein.", "Significance as the protein volcano. Full table: tables/DE_CITE_jointDSB_progenitor_tumour_vs_normal.csv."))
+```
+
+# Session info
+
+```{r session}
+# Package versions for reproducibility.
+sessionInfo()
+```
