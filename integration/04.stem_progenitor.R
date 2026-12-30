@@ -20,15 +20,9 @@ obj <- JoinLayers(merge(objs[[1]], objs[-1])); rm(objs); invisible(gc())
 stopifnot(identical(colnames(obj), md$cell))
 obj$run <- md$run; obj$donor <- md$donor; obj$celltype <- md$celltype
 
-obj <- NormalizeData(obj, verbose = FALSE)
-obj <- FindVariableFeatures(obj, nfeatures = CFG$n_hvg, verbose = FALSE)
-obj <- ScaleData(obj, features = VariableFeatures(obj), verbose = FALSE)
-obj <- RunPCA(obj, npcs = CFG$n_pcs, verbose = FALSE)
-obj[["RNA"]]$scale.data <- NULL; invisible(gc())
-obj <- RunHarmony(obj, group.by.vars = "run", reduction.use = "pca", reduction.save = "harmony", project.dim = FALSE, verbose = FALSE)
-obj <- RunUMAP(obj, reduction = "harmony", dims = 1:CFG$n_dims, reduction.name = "umap", verbose = FALSE)
-obj <- FindNeighbors(obj, reduction = "harmony", dims = 1:CFG$n_dims, verbose = FALSE)
-obj <- FindClusters(obj, resolution = CFG$stem_resolution, cluster.name = "stem_cluster", verbose = FALSE)
+# Map and clusters (recipe in 00.config.R).
+obj <- make_map(obj, "stem_cluster", CFG$stem_resolution)
+write.csv(cluster_quality(obj, "stem_cluster"), file.path(TAB_DIR, "map_cluster_quality_stem.csv"), row.names = FALSE)
 
 # Markers per cluster, one at a time: FindAllMarkers turns errors into
 # warnings and once left an empty table behind. At most 500 cells per side.

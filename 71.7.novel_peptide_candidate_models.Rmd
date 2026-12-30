@@ -1,0 +1,365 @@
+---
+title: "Normal and novel models of the top peptide candidates"
+subtitle: "Which parts of each protein are on the cell surface, and what the peptide can prove"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  lrp2_dir: "../results/lrp2"
+  ref_gtf: "../annotation/refdata-gex-GRCh38-2024-A/genes/genes.gtf.gz"
+  genome: "../annotation/refdata-gex-GRCh38-2024-A/fasta/genome.fa"
+  # NMD rule: stop codon more than this many nt before the last exon-exon junction (as in 51.2)
+  nmd_dist: 50
+---
+
+```{r setup, include=FALSE}
+# Load packages, set the plot style, and define helpers that number the legends
+knitr::opts_chunk$set(warning = FALSE, message = FALSE, fig.width = 10, dpi = 150)
+suppressPackageStartupMessages({
+  library(ggplot2); library(patchwork); library(knitr); library(jsonlite)
+  library(GenomicRanges); library(Rsamtools); library(Biostrings)
+  # data.table is loaded last because the Bioconductor packages mask some of its functions
+  library(data.table)
+})
+fig_n <- 0; tab_n <- 0
+figcap <- function(title, method) { fig_n <<- fig_n + 1; sprintf("**Figure %d.** **%s** %s", fig_n, title, method) }
+tabcap <- function(title, method) { tab_n <<- tab_n + 1; sprintf("**Table %d.** **%s** %s", tab_n, title, method) }
+need <- function(p) { f <- Sys.glob(p); if (length(f) != 1) stop("Expected one file, found ", length(f), ": ", p); f }
+```
+
+```{r candidates}
+# The candidates: novel transcript, its peptide, the normal (Ensembl canonical) transcript of the
+# gene, and one more annotated transcript to draw. For NovelTx1380 the "normal" gene is PFKFB3,
+# which lies on the opposite strand
+cand <- data.table(
+  tx = c("NovelTx36481", "NovelTx7749", "NovelTx1380", "NovelTx7657"),
+  gene = c("BMP8A", "BIRC7", "PFKFB3", "KCNK15"),
+  canonical = c("ENST00000331593", "ENST00000217169", "ENST00000379775", "ENST00000372861"),
+  other = c(NA, "ENST00000342412", "ENST00000379789", NA),
+  peptide = c("QPPPGIVNK", "REVQSESAQEPGAGPGPPG", "SHEASSQVK", "NCSHGQDGTLPSTPK"))
+setkey(cand, tx)
+```
+
+```{r transcripts}
+# Exons of the novel transcripts and exons + coding parts of the annotated ones. Both GTFs are
+# large, so grep keeps only the needed lines while they are being unzipped
+read_gtf <- function(path, ids) {
+  d <- fread(cmd = sprintf("gzip -dc '%s' | grep -E 'transcript_id \"(%s)\"'", path, paste(ids, collapse = "|")),
+             sep = "\t", header = FALSE, quote = "")
+  d[, tx := sub('.*transcript_id "([^"]+)".*', "\\1", V9)]
+  d[V3 %in% c("exon", "CDS"), .(tx, chr = V1, type = V3, start = V4, end = V5, strand = V7)]
+}
+known_ids <- na.omit(c(cand$canonical, cand$other))
+nov <- read_gtf(file.path(params$lrp2_dir, "input/isoforms.lrp2.gtf.gz"), cand$tx)
+ref <- read_gtf(params$ref_gtf, known_ids)
+stopifnot(setequal(nov$tx, cand$tx), setequal(ref$tx, known_ids))
+
+# Sequence helpers: exons in transcript order, spliced sequence, and genome position of every base
+fa <- FaFile(params$genome)
+ord <- function(e) if (e$strand[1] == "+") e[order(start)] else e[order(-start)]
+tx_seq <- function(e) { e <- ord(e); paste(as.character(getSeq(fa, GRanges(e$chr, IRanges(e$start, e$end), strand = e$strand))), collapse = "") }
+tx_pos <- function(e) { e <- ord(e); unlist(Map(function(a, b) if (e$strand[1] == "+") a:b else b:a, e$start, e$end)) }
+translate_nt <- function(s) as.character(Biostrings::translate(DNAString(s), if.fuzzy.codon = "X", no.init.codon = TRUE))
+```
+
+```{r proteins}
+# The predicted proteins, exactly as searched. Each novel protein is found through its transcript ID
+db_dir <- file.path(params$lrp2_dir, "diann_library_free/novel_genes_all_patients")
+rna <- fread(need(file.path(params$lrp2_dir,
+  "novel_genes_HBDN206/S2_TRANSCRIPTOME/M3_FILTER_TRANSCRIPTOME/*.all_hashids_with_cpm.txt")))
+key <- fread(need(file.path(db_dir, "protein_key.tsv")))
+lines <- readLines(need(file.path(db_dir, "database.fasta")))
+h <- startsWith(lines, ">")
+db <- vapply(split(lines[!h], cumsum(h)[!h]), paste, "", collapse = "")
+names(db) <- tstrsplit(lines[h], "|", fixed = TRUE)[[2]]
+cand[, isoform_id := rna$isoform_id[match(tx, rna$original_transcript_id)]]
+cand[, protein := vapply(isoform_id, function(i) {
+  id <- key$protein_id[grepl(paste0(i, "|"), key$original_names, fixed = TRUE)]
+  stopifnot(length(id) == 1); unname(db[id]) }, "")]
+```
+
+```{r compare}
+# Place each novel protein on the genome and compare it with the normal protein, codon by codon
+# (same rule as script 51.2): a codon at the same position and in the same frame is "same as normal"
+analyse <- function(id) {
+  k <- cand[tx == id]; e <- nov[tx == id]; s <- tx_seq(e); g <- tx_pos(e)
+  start <- NA_integer_
+  for (f in 1:3) {
+    a <- translate_nt(substr(s, f, f + 3 * ((nchar(s) - f + 1) %/% 3) - 1))
+    p <- regexpr(k$protein, a, fixed = TRUE)
+    if (p > 0) start <- f + 3 * (p - 1)
+  }
+  stopifnot(!is.na(start))
+  start <- as.integer(start); n <- nchar(k$protein); i <- seq(start, by = 3, length.out = n)
+  cds <- ref[tx == k$canonical & type == "CDS"]; cp <- tx_pos(cds)
+  c1 <- match(g[i], cp); c2 <- match(g[i + 1], cp); c3 <- match(g[i + 2], cp)
+  same <- !is.na(c1) & !is.na(c2) & !is.na(c3) & (c1 - 1) %% 3 == 0 & c2 == c1 + 1 & c3 == c1 + 2 &
+    e$strand[1] == cds$strand[1]
+  len <- ord(e)[, end - start + 1]
+  pep1 <- as.integer(regexpr(k$peptide, k$protein, fixed = TRUE)); pep <- pep1:(pep1 + nchar(k$peptide) - 1)
+  stopifnot(pep1 > 0)
+  pg <- range(g[c(i[pep], i[pep] + 2)]); og <- range(g[start:(start + 3 * n - 1)])
+  # Does the normal transcript carry the same bases, on the same strand?
+  cex <- ref[tx == k$canonical & type == "exon"]
+  in_normal <- cex$strand[1] == e$strand[1] && all(g[i[pep]] %in% tx_pos(cex))
+  list(k = k, n = n, same = same, ref_res = ifelse(same, (c1 + 2) / 3, NA), pep = range(pep), pep_g = pg, orf_g = og,
+       codon_g = data.table(res = seq_len(n), g1 = g[i], g3 = g[i + 2]),
+       nmd = sum(head(len, -1)) - (start + 3 * n + 2) > params$nmd_dist, normal_has_peptide = in_normal,
+       normal_protein = sub("\\*$", "", translate_nt(tx_seq(cds))))
+}
+res <- setNames(lapply(cand$tx, analyse), cand$tx)
+```
+
+```{r uniprot}
+# Surface information from UniProt for the normal proteins. Responses are kept in results, so the
+# report renders offline later. Only gene names are sent, never our sequences
+uni_dir <- file.path(params$lrp2_dir, "candidate_models/uniprot")
+dir.create(uni_dir, recursive = TRUE, showWarnings = FALSE)
+get_uni <- function(gene) {
+  f <- file.path(uni_dir, paste0(gene, ".json"))
+  if (!file.exists(f)) {
+    fields <- "accession,sequence,cc_subcellular_location,ft_signal,ft_propep,ft_topo_dom,ft_transmem,ft_intramem,ft_zn_fing,ft_repeat"
+    tmp <- tempfile()
+    download.file(sprintf("https://rest.uniprot.org/uniprotkb/search?query=gene_exact:%s+AND+organism_id:9606+AND+reviewed:true&fields=%s&format=json", gene, fields), tmp, quiet = TRUE)
+    stopifnot(length(fromJSON(tmp, simplifyVector = FALSE)$results) == 1)
+    file.copy(tmp, f)
+  }
+  r <- fromJSON(f, simplifyVector = FALSE)$results[[1]]
+  list(acc = r$primaryAccession, seq = r$sequence$value,
+       # the empty first table keeps the columns when a protein has none of these features (PFKFB3)
+       feat = rbindlist(c(list(data.table(type = character(), start = integer(), end = integer(), note = character())), lapply(r$features, function(x) data.table(type = x$type, start = x$location$start$value,
+                        end = x$location$end$value, note = if (is.null(x$description)) "" else x$description)))))
+}
+uni <- setNames(lapply(cand$gene, get_uni), cand$gene)
+# UniProt must describe exactly the protein drawn here, otherwise the positions would be wrong
+for (x in res) stopifnot(identical(uni[[x$k$gene]]$seq, x$normal_protein))
+```
+
+```{r location}
+# Location of every residue. Colours follow script 51.2 where the categories are the same
+loc_cols <- c("On the surface (outside)" = "#1B9E77", "Possibly on the surface" = "#99D8C9",
+              "Secreted (released from the cell)" = "#4EB3D3", "Cut off before release" = "#C6DBEF",
+              "In the membrane" = "#7570B3", "Inside the cell" = "#E6AB02",
+              "New sequence, location unknown" = "#D7301F", "Untranslated" = "grey80")
+L <- names(loc_cols)
+normal_loc <- function(gene) {
+  u <- uni[[gene]]; n <- nchar(u$seq); f <- u$feat
+  v <- rep("Inside the cell", n)                          # BIRC7 and PFKFB3: intracellular proteins
+  if (gene == "BMP8A") {                                  # secreted: signal and propeptide are removed
+    v[] <- L[3]; for (j in which(f$type %in% c("Signal", "Propeptide"))) v[f$start[j]:f$end[j]] <- L[4]
+  }
+  if (gene == "KCNK15") {
+    # UniProt marks the inside and membrane parts. The stretches between them are outside,
+    # because the protein starts inside and crosses the membrane at every helix
+    v[] <- L[1]
+    for (j in which(f$type == "Topological domain")) { stopifnot(f$note[j] == "Cytoplasmic"); v[f$start[j]:f$end[j]] <- L[6] }
+    for (j in which(f$type %in% c("Transmembrane", "Intramembrane"))) v[f$start[j]:f$end[j]] <- L[5]
+  }
+  v
+}
+novel_loc <- function(x) {
+  v <- rep(L[7], x$n)
+  v[x$same] <- normal_loc(x$k$gene)[x$ref_res[x$same]]
+  # KCNK15: the new tail follows the part that is outside, and no membrane helix follows it, so it
+  # would stay outside if the protein is inserted normally. BIRC7: no signal or membrane part, so inside
+  if (x$k$gene == "KCNK15") v[!x$same] <- L[2]
+  if (x$k$gene == "BIRC7") v[!x$same] <- L[6]
+  v
+}
+runs <- function(v) { r <- rle(v); e <- cumsum(r$lengths); data.table(start = e - r$lengths + 1, end = e, what = r$values) }
+```
+
+```{r membrane_check}
+# Simple check for a membrane helix in the novel proteins, as in script 51.2: the average
+# Kyte-Doolittle hydropathy over 19 residues reaches 1.6 in a typical membrane helix
+kd <- c(A = 1.8, R = -4.5, N = -3.5, D = -3.5, C = 2.5, Q = -3.5, E = -3.5, G = -0.4, H = -3.2, I = 4.5, L = 3.8, K = -3.9,
+        M = 1.9, F = 2.8, P = -1.6, S = -0.8, T = -0.7, W = -0.9, Y = -1.3, V = 4.2)
+cand[, hydropathy := vapply(protein, function(p) max(stats::filter(kd[strsplit(p, "")[[1]]], rep(1 / 19, 19)), na.rm = TRUE), 0)]
+```
+
+```{r draw}
+# Draw one candidate: transcripts on top, proteins below
+draw <- function(id) {
+  x <- res[[id]]; k <- x$k
+  ids <- na.omit(c(id, k$canonical, k$other))
+  ex <- rbind(nov[tx == id], ref[tx %in% ids & type == "exon"])
+
+  # Exons to scale, introns shortened: each gap between exons is cut to 6% of the total exon length
+  u <- as.data.table(reduce(IRanges(ex$start, ex$end)))[order(start)]
+  gap <- 0.06 * sum(u$width)
+  u[, x0 := cumsum(c(0, head(width + gap, -1)))]
+  to_x <- function(p) { j <- findInterval(p, u$start); u$x0[j] + p - u$start[j] }
+
+  # Coloured pieces: location of each coding stretch, cut at the transcript's own exon ends, so that
+  # an intron kept in the novel transcript still shows as an intron in the normal one
+  pieces <- function(tx_id, g1, g3, loc) {
+    own <- sort(ex[tx == tx_id, start])
+    d <- data.table(lo = pmin(g1, g3), hi = pmax(g1, g3), loc)[, exon := findInterval(lo, own)]
+    d[hi - lo > 2, hi := lo]                                   # codon split by an intron: draw its first base only
+    d[, grp := rleid(loc, exon)][, .(tx = tx_id, start = min(lo), end = max(hi), loc = loc[1]), by = grp]
+  }
+  code <- pieces(id, x$codon_g$g1, x$codon_g$g3, novel_loc(x))
+  for (t in setdiff(ids, id)) {
+    cp <- tx_pos(ref[tx == t & type == "CDS"]); i <- seq(1, length(cp) - 2, 3)
+    cc <- tx_pos(ref[tx == k$canonical & type == "CDS"])
+    loc <- normal_loc(k$gene)[(match(cp[i], cc) + 2) / 3]
+    loc[is.na(loc)] <- "Inside the cell"                       # only BIRC7 and PFKFB3 have a second transcript
+    code <- rbind(code, pieces(t, cp[i], cp[i + 2], loc))
+  }
+  ex[, y := length(ids) + 1 - match(tx, ids)]; code[, y := length(ids) + 1 - match(tx, ids)]
+  span <- ex[, .(a = to_x(min(start)), b = to_x(max(end))), by = .(tx, y)]
+  reads <- function(t) { r <- rna[original_transcript_id == t]; if (nrow(r)) r[, HBDN206_counts + HBDN474_counts + HBDN557_counts] else 0 }
+  lab <- vapply(ids, function(t) sprintf("%s %s\n%s strand, %d reads", if (t == id) "Novel" else if (t == k$canonical) "Normal" else "Known",
+                                         t, if (ex[tx == t, strand[1]] == "+") "+" else "\u2212", as.integer(reads(t))), "")
+  pep_x <- mean(to_x(x$pep_g)); top <- length(ids)
+  p1 <- ggplot() +
+    geom_segment(data = span, aes(x = a, xend = b, y = y, yend = y), colour = "grey55") +
+    geom_rect(data = ex, aes(xmin = to_x(start), xmax = to_x(end), ymin = y - 0.14, ymax = y + 0.14, fill = "Untranslated")) +
+    geom_rect(data = code, aes(xmin = to_x(start), xmax = to_x(end) + 1, ymin = y - 0.29, ymax = y + 0.29, fill = loc)) +
+    # The dashed line runs through all transcripts, to show which of them carry the peptide's bases
+    geom_segment(aes(x = pep_x, xend = pep_x, y = 0.55, yend = top + 0.45), linetype = 2, linewidth = 0.4) +
+    annotate("text", x = pep_x, y = top + 0.62, label = "peptide", size = 3.6, hjust = if (pep_x > 0.85 * max(span$b)) 1 else 0.5) +
+    scale_y_continuous(breaks = rev(seq_along(ids)), labels = lab, limits = c(0.5, top + 0.75)) +
+    labs(title = "Transcripts", x = sprintf("%s:%s-%s (exons to scale, introns shortened)", ex$chr[1],
+         format(min(ex$start), big.mark = ","), format(max(ex$end), big.mark = ",")), y = NULL) +
+    # positions along a shortened axis have no meaning, so no numbers are shown
+    scale_x_continuous(breaks = NULL)
+
+  # Proteins: location bar for each, plus a strip showing which novel residues match the normal protein
+  nl <- runs(normal_loc(k$gene))[, y := 1]; vl <- runs(novel_loc(x))[, y := 2.2]
+  org <- runs(ifelse(x$same, "same", "new"))[, y := 2.2]
+  nmax <- max(nchar(x$normal_protein), x$n)
+  dom <- uni[[k$gene]]$feat[type %in% c("Repeat", "Zinc finger")]
+  if (nrow(dom)) dom[, name := fifelse(type == "Repeat", "BIR domain", "RING domain")]
+  p2 <- ggplot() +
+    geom_rect(data = rbind(nl, vl), aes(xmin = start - 0.5, xmax = end + 0.5, ymin = y - 0.22, ymax = y + 0.22, fill = what)) +
+    geom_segment(data = org, aes(x = start - 0.3, xend = end + 0.3, y = y - 0.33, yend = y - 0.33, colour = what), linewidth = 2) +
+    annotate("segment", x = x$pep[1] - 0.5, xend = x$pep[2] + 0.5, y = 2.52, yend = 2.52, linewidth = 1.2) +
+    annotate("text", x = mean(x$pep), y = 2.72, label = k$peptide, size = 3.6, hjust = if (mean(x$pep) > 0.8 * nmax) 1 else 0.5) +
+    scale_colour_manual(values = c(same = "#08306B", new = "#D7301F"), breaks = c("same", "new"),
+                        labels = c("Same as normal", "New sequence"), name = "Strip under the novel protein") +
+    scale_y_continuous(breaks = c(2.2, 1), labels = c(sprintf("Novel, predicted\n%d amino acids", x$n),
+                       sprintf("Normal %s\n%d amino acids", k$gene, nchar(x$normal_protein))), limits = c(0.4, 2.85)) +
+    labs(title = "Proteins", x = "Amino acid", y = NULL)
+  if (nrow(dom)) p2 <- p2 +
+    geom_segment(data = dom, aes(x = start, xend = end, y = 0.7, yend = 0.7), linewidth = 0.8, colour = "grey30") +
+    geom_text(data = dom, aes(x = (start + end) / 2, y = 0.53, label = name), size = 3.4, colour = "grey30")
+
+  # One colour key, taken from the top panel, showing only the categories this candidate uses
+  used <- L[L %in% c(code$loc, nl$what, vl$what, "Untranslated")]
+  p1 <- p1 + guides(fill = guide_legend(nrow = 2, order = 1))
+  p2 <- p2 + guides(fill = "none", colour = guide_legend(order = 2))
+  (p1 / p2 + plot_layout(heights = c(length(ids) + 0.4, 2.6), guides = "collect")) &
+    scale_fill_manual(values = loc_cols, breaks = used, limits = used, name = "Where it is") &
+    theme_minimal(base_size = 12) &
+    theme(panel.grid = element_blank(), axis.ticks = element_blank(), legend.position = "bottom", legend.box = "vertical",
+          legend.margin = margin(0, 0, 0, 0), axis.text.y = element_text(hjust = 1), plot.title = element_text(size = 12, face = "bold"))
+}
+legend_text <- function(id, extra) {
+  x <- res[[id]]
+  paste0("Top: transcripts, thick = translated, thin grey = untranslated; reads = long reads summed over HBDN206, HBDN474 and HBDN557. Dashed line: ",
+         "position of the peptide. Bottom: normal protein (UniProt ", uni[[x$k$gene]]$acc, ") and the protein LRP2 predicts from the novel transcript. ",
+         extra, " Sources: GENCODE v44, LRP2 predicted proteins, UniProt, DIA-NN three-patient search (report 71.6).")
+}
+```
+
+# Aim
+
+Show, for the top novel-peptide candidates, how the novel transcript and protein differ from the normal ones,
+which parts are on the cell surface, and whether the peptide really identifies the novel isoform. The first three
+were prioritised for their links to AML. `KCNK15` is added because it is the only one of the 12 candidates whose
+normal protein sits in the cell membrane.
+
+# Conclusions
+
+- **None of the four is a confirmed new surface target.**
+- **`KCNK15` is the only one with a possible new surface part.** If it is made and inserted normally, its last
+  `r sum(!res$NovelTx7657$same)` amino acids would be new and could sit outside the cell. The evidence is one peptide in one file and
+  `r rna[original_transcript_id == "NovelTx7657", HBDN557_counts]` reads, although both are from the same patient (HBDN557).
+- **`BMP8A`: the peptide does not identify the novel isoform.** It lies after the normal stop codon, in an exon that the normal
+  transcript also has, and the predicted protein shares no sequence with BMP8A. The normal protein is secreted.
+- **`BIRC7`: not a surface protein.** The novel protein keeps the BIR domain but loses the RING domain. The transcript is
+  probably broken down before much protein is made, and it has only `r rna[original_transcript_id == "NovelTx7749", HBDN206_counts]` reads.
+- **`PFKFB3` antisense: not a form of PFKFB3.** It is read from the opposite strand, its protein is unrelated, and nothing suggests
+  that it reaches the surface.
+
+```{r tab_summary}
+# One row per candidate; the yes/no columns come from the comparison above
+s <- cand[c("NovelTx7657", "NovelTx36481", "NovelTx7749", "NovelTx1380")]
+s[, `:=`(same = vapply(tx, function(t) sum(res[[t]]$same), 0L), n = nchar(protein),
+         nmd = vapply(tx, function(t) res[[t]]$nmd, NA), shared = vapply(tx, function(t) res[[t]]$normal_has_peptide, NA))]
+s[, r := vapply(tx, function(t) rna[original_transcript_id == t, sprintf("%d / %d / %d", HBDN206_counts, HBDN474_counts, HBDN557_counts)], "")]
+kable(s[, .(Candidate = fifelse(gene == "PFKFB3", "PFKFB3 antisense", gene), Transcript = tx,
+            `Normal protein` = c("cell membrane", "secreted", "inside the cell", "inside the cell"),
+            `Shared with normal` = sprintf("%d of %d", same, n),
+            `New surface part?` = c("possible", "no evidence", "no", "no evidence"),
+            `Peptide also in normal transcript?` = fifelse(shared, "yes", "no"),
+            `Likely broken down (NMD)?` = fifelse(nmd, "yes", "no"), `Reads 206 / 474 / 557` = r)],
+      caption = tabcap("Only KCNK15 could add a new part on the cell surface.",
+        paste0("Shared with normal = amino acids of the novel protein read from the same position and frame as the normal protein. NMD = stop codon more than ",
+               params$nmd_dist, " bases before the last exon junction. Reads = long reads of the novel transcript in HBDN206 / HBDN474 / HBDN557. ",
+               "Surface information: UniProt. Predictions only; no surface experiment.")))
+```
+
+# KCNK15
+
+```{r fig_kcnk15, fig.height=6.2, fig.cap=figcap("The novel KCNK15 protein stops early and ends in a new tail that could be outside the cell.", legend_text("NovelTx7657", "UniProt marks the inside and membrane parts; the parts between them are taken as outside, because the protein starts inside and crosses the membrane at each helix. The new tail is marked as possibly outside because no membrane helix follows it."))}
+draw("NovelTx7657")
+```
+
+- The novel transcript swaps the normal second exon for a new one, so the protein keeps the first
+  `r max(res$NovelTx7657$ref_res, na.rm = TRUE)` of `r nchar(uni$KCNK15$seq)` amino acids.
+- It keeps the first membrane helix and the outside loop, but loses the rest of the potassium channel. It would probably
+  not work as a channel, and such shortened membrane proteins are often broken down.
+- The peptide lies entirely in the new tail, so it does identify this novel exon.
+
+# BMP8A
+
+```{r fig_bmp8a, fig.height=5.8, fig.cap=figcap("The BMP8A peptide lies after the normal stop codon, in an exon that both transcripts share.", legend_text("NovelTx36481", "Normal BMP8A is released from the cell after its first 263 amino acids are cut off."))}
+draw("NovelTx36481")
+```
+
+- The normal BMP8A transcript contains the same bases and has reads in all three patients
+  (`r rna[original_transcript_id == "ENST00000331593", sprintf("%d in HBDN206, %d in HBDN474, %d in HBDN557", HBDN206_counts, HBDN474_counts, HBDN557_counts)]`).
+  This fits the peptide being found in all three patients better than the novel transcript does, which has reads in HBDN557 only.
+- If the peptide is real, it points to translation after the normal stop codon, not to a new BMP8A isoform or to altered BMP signalling.
+- The predicted protein starts with a fairly water-repelling stretch, but it stays just below the level of a typical membrane helix
+  (`r sprintf("%.2f", cand["NovelTx36481", hydropathy])`, against 1.6).
+
+# BIRC7
+
+```{r fig_birc7, fig.height=6.8, fig.cap=figcap("The novel BIRC7 protein loses the RING domain, and none of it is on the surface.", legend_text("NovelTx7749", "BIR and RING domains from UniProt. ENST00000342412 is the known shorter form (livin beta)."))}
+draw("NovelTx7749")
+```
+
+- The novel transcript keeps an intron. This adds `r sum(!res$NovelTx7749$same)` new amino acids and then a stop codon.
+- The peptide spans that change, so it does identify the retained intron. The first `r sum(res$NovelTx7749$same[res$NovelTx7749$pep[1]:res$NovelTx7749$pep[2]])` of its
+  `r nchar(cand["NovelTx7749", peptide])` amino acids are normal BIRC7.
+- RNA and peptide are from different patients: the reads are in HBDN206 and the peptide was found in HBDN474.
+
+# PFKFB3 antisense
+
+```{r fig_pfkfb3, fig.height=6.8, fig.cap=figcap("The antisense transcript lies opposite the end of PFKFB3 and does not encode any of it.", legend_text("NovelTx1380", "The novel transcript is read from right to left, PFKFB3 from left to right."))}
+draw("NovelTx1380")
+```
+
+- The AML literature on PFKFB3 is about the normal enzyme and does not carry over to this transcript.
+- The predicted protein has no membrane helix (`r sprintf("%.2f", cand["NovelTx1380", hydropathy])`, against 1.6 for a typical one).
+- RNA and peptide are from different patients: the reads are in HBDN206 and the peptide was found in HBDN557.
+
+# Limits
+
+- All locations are predicted from the normal protein or from sequence. Nothing here was tested on cells.
+- The peptides themselves are weak: 12 matched only novel proteins, and about 7 would be expected by chance (report 71.6).
+- LRP2 picks one protein per transcript. If it picked the wrong one, the novel protein drawn here is wrong too.
+
+# Session
+
+```{r session}
+# Record package versions
+sessionInfo()
+```

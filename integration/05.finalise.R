@@ -5,7 +5,7 @@
 #
 # integrated_<TAG>.rds holds:
 #   RNA              counts and log-normalised data
-#   CITE_DSB_joint   protein, joint DSB with true empty droplets (main)
+#   CITE_DSB_joint   protein, joint DSB, background = droplets not called a cell (main)
 #   CITE_DSB_run     protein, the pipeline's per-run DSB (for reference)
 #   umap / harmony   map of all cells
 #   metadata         donor, run, genotype, cell type, CNV calls, stem_cluster
@@ -37,7 +37,7 @@ obj$stem_cluster <- unname(as.character(stem$stem_cluster)[m]); obj$stem_umap_1 
 stopifnot(sum(!is.na(obj$stem_cluster)) == ncol(stem))
 
 obj@misc$integration <- list(tag = TAG, signature = SIGNATURE, settings = CFG, donors = donors, made = format(Sys.time()),
-  protein = "CITE_DSB_joint = one DSB over all runs, background from true empty droplets, no clipping. DSB 3 is not a valid cut-off on this scale.",
+  protein = "CITE_DSB_joint = one DSB over all runs, background from droplets not called a cell, no clipping. DSB 3 is not a valid cut-off on this scale.",
   dsb_background = lapply(dsb, `[[`, "background"), isotypes = dsb$empty$isotypes)
 save_rds(obj, file.path(OUT_DIR, paste0("integrated_", TAG, ".rds")))
 
@@ -64,7 +64,7 @@ ct_mean <- sapply(split(cells$cell[cells$has_protein], cells$celltype[cells$has_
 # Marker-to-cell-type pairs are those of report 44.
 map44 <- read.csv(file.path(PROJ, "results", "joint_dsb_qc", "tables", "marker_specificity_auroc.csv")) %>% distinct(marker, population)
 auroc <- function(v, pos) { n1 <- sum(pos); n0 <- sum(!pos); (sum(rank(v)[pos]) - n1 * (n1 + 1) / 2) / (n1 * n0) }
-vers <- list(`Joint, true empty droplets` = dsb$empty$dsb, `Joint, report 53 background` = dsb$report53$dsb, `Per run (pipeline)` = dsb_run)
+vers <- list(`Joint, uncalled droplets` = dsb$empty$dsb, `Joint, report 53 background` = dsb$report53$dsb, `Per run (pipeline)` = dsb_run)
 ctv  <- setNames(cells$celltype, cells$cell); rnv <- setNames(cells$run, cells$cell)
 marker_check <- imap_dfr(vers, function(mat, nm) pmap_dfr(map44, function(marker, population) {
   if (!marker %in% rownames(mat)) return(NULL)

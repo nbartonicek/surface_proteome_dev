@@ -2,15 +2,14 @@
 # ---------------------------------------------------------------------------
 # submit_integration.sh - submit the whole integration to Slurm.
 #
-#   01 extract (one job per run) --> 02 RNA map        --\
-#                                --> 03 joint DSB (x2) ----> 05 one object --> 06 HTML report
-#                                --> 04 stem map       --/
+#   01 extract (one job per run) --> 02 RNA map, 03 joint DSB (x2), 04 stem map
+#   --> 05 one object --> 06 copy number --> 07 biotin --> 08 HTML report
 #
 # Submitting from the login node is fine; all work runs on compute nodes.
 #
 #   bash submit_integration.sh                          all runs marked "yes"
 #   INTEGRATION_RUNS=LK1,LK2,LK10 bash submit_integration.sh    only these runs
-#   START_AT=05 bash submit_integration.sh              repeat from a step (01, 02, 05 or 06;
+#   START_AT=05 bash submit_integration.sh              repeat from a step (01, 02, 05, 06 or 08;
 #                                                       02 also repeats 03 and 04)
 # ---------------------------------------------------------------------------
 set -euo pipefail
@@ -21,7 +20,7 @@ HERE=${PROJ}/scripts/integration
 LOGS=${PROJ}/logs/integration
 PARTITION=rhel_long
 START_AT=${START_AT:-01}
-case ${START_AT} in 01|02|05|06) ;; *) echo "START_AT must be 01, 02, 05 or 06" >&2; exit 1 ;; esac
+case ${START_AT} in 01|02|05|06|08) ;; *) echo "START_AT must be 01, 02, 05, 06 or 08" >&2; exit 1 ;; esac
 mkdir -p "${LOGS}"
 cd "${HERE}"
 
@@ -56,7 +55,7 @@ JOB
 }
 
 export INTEGRATION_RUNS=${INTEGRATION_RUNS:-}
-W1=""; W2=""; W5=""
+W1=""; W2=""; W5=""; W6=""; W7=""
 
 # 01: independent runs side by side.
 if [[ ${START_AT} == 01 ]]; then
@@ -69,10 +68,14 @@ if [[ ${START_AT} == 01 || ${START_AT} == 02 ]]; then
   W2=${W2}:$(submit 03_dsb_report53 64G 12:00:00 2 "${W1}" "Rscript 03.joint_dsb.R report53")
   W2=${W2}:$(submit 04_stem 128G 12:00:00 8 "${W1}" "Rscript 04.stem_progenitor.R")
 fi
-if [[ ${START_AT} != 06 ]]; then W5=$(submit 05_finalise 128G 06:00:00 2 "${W2}" "Rscript 05.finalise.R"); fi
-W6=$(submit 06_report 48G 04:00:00 2 "${W5}" "Rscript render_report.R")
+if [[ ${START_AT} == 01 || ${START_AT} == 02 || ${START_AT} == 05 ]]; then W5=$(submit 05_finalise 128G 06:00:00 2 "${W2}" "Rscript 05.finalise.R"); fi
+if [[ ${START_AT} != 08 ]]; then
+  W6=$(submit 06_copy_number 96G 06:00:00 2 "${W5}" "Rscript 06.copy_number.R")
+  W7=$(submit 07_biotin 96G 06:00:00 2 "${W6}" "Rscript 07.biotin.R")
+fi
+W8=$(submit 08_report 48G 04:00:00 2 "${W7}" "Rscript render_report.R")
 
 echo "Runs:   ${RUNS}"
-echo "Jobs:   ${W1:+${W1}:}${W2:+${W2}:}${W5:+${W5}:}${W6}"
+echo "Jobs:   ${W1:+${W1}:}${W2:+${W2}:}${W5:+${W5}:}${W6:+${W6}:}${W7:+${W7}:}${W8}"
 echo "Logs:   ${LOGS}"
 echo "Report: ${HERE}/integration_report_<runs>.html"

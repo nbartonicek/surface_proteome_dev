@@ -5,6 +5,6 @@
 # ---------------------------------------------------------------------------
 source("00.config.R")
 out <- Sys.getenv("INTEGRATION_HTML_DIR", getwd())
-f <- rmarkdown::render("06.integration_report.Rmd", output_file = paste0("integration_report_", TAG, ".html"), output_dir = out,
+f <- rmarkdown::render("08.integration_report.Rmd", output_file = paste0("integration_report_", TAG, ".html"), output_dir = out,
                        envir = new.env(parent = globalenv()), quiet = TRUE)
 message("Report: ", f)

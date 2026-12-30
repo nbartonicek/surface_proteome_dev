@@ -24,17 +24,10 @@ obj <- AddMetaData(obj, md %>% select(-cell, -nCount_RNA, -nFeature_RNA) %>%
                      mutate(genotype_group = as.character(genotype_group)) %>% `rownames<-`(md$cell))
 stopifnot(!anyNA(obj$category), setequal(unique(obj$donor), DONORS))
 
-# Embedding. scale.data is dropped after PCA: it is the largest object in
-# memory and nothing later needs it (hence project.dim = FALSE).
-obj <- NormalizeData(obj, verbose = FALSE)
-obj <- FindVariableFeatures(obj, nfeatures = CFG$n_hvg, verbose = FALSE)
-obj <- ScaleData(obj, features = VariableFeatures(obj), verbose = FALSE)
-obj <- RunPCA(obj, npcs = CFG$n_pcs, verbose = FALSE)
-obj[["RNA"]]$scale.data <- NULL; invisible(gc())
-if (length(RUNS) > 1) {
-  obj <- RunHarmony(obj, group.by.vars = "run", reduction.use = "pca", reduction.save = "harmony", project.dim = FALSE, verbose = FALSE)
-} else stop("Integration needs at least two runs")
-obj <- RunUMAP(obj, reduction = "harmony", dims = 1:CFG$n_dims, reduction.name = "umap", verbose = FALSE)
+# Map and clusters (recipe in 00.config.R).
+if (length(RUNS) < 2) stop("Integration needs at least two runs")
+obj <- make_map(obj, "map_cluster", CFG$map_resolution)
+write.csv(cluster_quality(obj, "map_cluster"), file.path(TAB_DIR, "map_cluster_quality_all.csv"), row.names = FALSE)
 obj@misc$integration <- list(signature = SIGNATURE, made = format(Sys.time()))
 message(ncol(obj), " cells, ", length(DONORS), " donors, ", length(RUNS), " runs")
 save_rds(obj, file.path(CACHE_DIR, "rna_all_cells.rds"))

@@ -66,7 +66,7 @@ place. Runs: `r paste(RUNS, collapse = ", ")`.
 - **Protein background.** The joint protein normalisation adopted in report 53 took its
   background from every droplet that was not a kept cell. With that rule,
   `r with(R$dsb_background$report53, sprintf("%.0f%%", 100 * sum(background_real_cells) / sum(background)))` of the background droplets here
-  are real cells. This report uses true empty droplets instead and compares both versions in the *Proteins* tab.
+  are real cells. This report uses only droplets that were not called a cell instead and compares both versions in the *Proteins* tab.
 - **Normal stem cells.** `r local({ s <- cells %>% filter(category == "Normal", celltype == "HSC MPP") %>% count(donor, sort = TRUE); sprintf("%s supplies %.0f%% of the %s normal HSC/MPP cells", s$donor[1], 100 * s$n[1] / sum(s$n), comma(sum(s$n))) })`,
   so AML against normal stem cells leans on that donor.
 - **Runs without normals:** `r local({ x <- setdiff(RUNS, as.character(donors$run[donors$category == "Normal"])); if (length(x)) paste(x, collapse = ", ") else "none" })`.
@@ -152,7 +152,7 @@ umap <- function(d, colour, cols, title, x = "umap_1", y = "umap_2", size = 1.6,
   if (labels) p <- p + geom_label_repel(data = d %>% group_by(.data[[colour]]) %>% summarise(across(all_of(c(x, y)), median)), aes(label = .data[[colour]]), size = 3, colour = "black", alpha = 0.8, max.overlaps = Inf, show.legend = FALSE)
   p
 }
-map_txt <- paste0(" Method: ", comma(CFG$n_hvg), " variable genes, PCA, Harmony on run, UMAP on ", CFG$n_dims, " dimensions.")
+map_txt <- paste0(" Method: ", comma(CFG$n_hvg), " variable genes, PCA, Harmony on ", paste(CFG$harmony_vars, collapse = " and "), ", UMAP on ", CFG$n_dims, " dimensions. Harmony is used for the map and clusters only; tests between AML and normal use counts.")
 donor_cols <- setNames(hue_pal()(length(DONORS)), DONORS)
 ```
 
@@ -187,6 +187,24 @@ mx %>% group_by(celltype) %>% filter(n() >= 100) %>% ungroup() %>%
 fig("Run mixing by cell type. 1 = a cell's 30 nearest neighbours all come from one run; the maximum is ", length(RUNS), ". Overall median: ",
     sprintf("%.1f before and %.1f after Harmony", median(R$mixing$before), median(R$mixing$after)), ". ", comma(nrow(R$mixing)),
     " random cells; cell types with at least 50 of them. Each donor is in one run only, so AML blasts, which differ between patients, are expected to mix less than T cells.")
+```
+
+### How tight are the clusters?
+
+```{r map-quality, fig.height=6.5, fig.width=14, results="asis"}
+# Per-cluster scores of both maps, and how the settings were chosen.
+ql <- bind_rows(all = read.csv(file.path(TAB_DIR, "map_cluster_quality_all.csv")), stem = read.csv(file.path(TAB_DIR, "map_cluster_quality_stem.csv")), .id = "map") %>% mutate(map = c(all = "All cells", stem = "Stem/progenitor cells")[map])
+ql %>% pivot_longer(c(silhouette, purity)) %>% mutate(name = factor(name, c("silhouette", "purity"), c("silhouette (-1 to 1)", "neighbours in same cluster (0 to 1)"))) %>%
+  ggplot(aes(value, factor(cluster, rev(sort(unique(cluster)))), fill = pct_largest_donor)) + geom_col() + facet_grid(map ~ name, scales = "free", space = "free_y") + scale_fill_viridis_c(limits = c(0, 100), direction = -1) + labs(x = NULL, y = "cluster", fill = "% from the\nlargest donor")
+fig("How well each cluster holds together, measured in the Harmony space, not on the UMAP. Silhouette: how much closer cells are to their own cluster than to the next (above 0 = closer to their own). Neighbours: share of the nearest cells in the same cluster. A dark bar = mostly one patient. Blood development is continuous, so stem/progenitor clusters score lower than separate lineages.")
+```
+
+```{r map-scores, results="asis"}
+ms <- file.path(TAB_DIR, paste0("map_scores_", c("all", "stem"), ".csv"))
+if (all(file.exists(ms))) {
+  tab("Map settings compared, on an equal number of cells per donor. Consensus genes = variable in most runs, nuisance genes removed. Stability = agreement of clusters after dropping 20% of cells (1 = identical). Same cell type = share of the 30 nearest neighbours with the same type. Donors mixed = effective number of donors among them. This report uses consensus genes, run+donor, lambda ", CFG$harmony_lambda, ", ", CFG$n_dims, " dimensions, resolution ", CFG$map_resolution, " (all cells) and ", CFG$stem_resolution, " (stem/progenitor).")
+  map_dfr(1:2, function(i) read.csv(ms[i]) %>% mutate(Map = c("All cells", "Stem/progenitor")[i], .before = 1)) %>% transmute(Map, Genes = genes, `Harmony on` = vars, Lambda = lambda, Dimensions = dims, Resolution = resolution, Clusters = clusters, Silhouette = round(silhouette, 2), Stability = round(stability, 2), `Same cell type` = round(type_purity, 2), `Donors mixed` = round(donors, 1), `Clusters >90% one donor` = one_donor) %>% show_dt(12)
+} else cat("Scores for other settings were not calculated for this set of runs (tune_maps.R).\n")
 ```
 
 ## Cell types
@@ -334,12 +352,12 @@ v_cols <- c("#1B9E77", "#D95F02", "grey60")
 ggplot(by_marker, aes(reorder(marker, auroc), auroc, colour = version)) + geom_point(size = 2.5, position = position_dodge(0.5)) + coord_flip() + scale_colour_manual(values = v_cols) + geom_hline(yintercept = 0.5, linetype = 3) + labs(x = NULL, y = "AUROC (median over runs)", colour = NULL) +
 ggplot(by_marker, aes(reorder(marker, auroc), signal, colour = version)) + geom_point(size = 2.5, position = position_dodge(0.5)) + coord_flip() + scale_colour_manual(values = v_cols) + labs(x = NULL, y = "signal: positive minus other cells\n(DSB units, median over runs)", colour = NULL) +
 ggplot(by_marker, aes(reorder(marker, auroc), pmin(abs(`background spread`), 3), colour = version)) + geom_point(size = 2.5, position = position_dodge(0.5)) + coord_flip() + scale_colour_manual(values = v_cols) + labs(x = NULL, y = "spread of the background between runs / signal\n(lower is better; capped at 3)", colour = NULL) + plot_layout(guides = "collect")
-fig("Comparison of three protein normalisations on lineage markers. Left: how well a marker separates its own cell types from all other cells within a run (1 = perfectly, 0.5 = not at all). Middle: how far the positive cells sit above the others; the report 53 background gives ", local({ w <- by_marker %>% select(version, marker, signal) %>% pivot_wider(names_from = version, values_from = signal); sprintf("%.0f%%", 100 * median(w[["Joint, report 53 background"]] / w[["Joint, true empty droplets"]])) }), " of the signal obtained with true empty droplets (median marker). Right: how much the marker's background level moves between runs, relative to its signal. Marker and cell-type pairs from report 44; runs with at least 20 cells on each side.")
+fig("Comparison of three protein normalisations on lineage markers. Left: how well a marker separates its own cell types from all other cells within a run (1 = perfectly, 0.5 = not at all). Middle: how far the positive cells sit above the others; the report 53 background gives ", local({ w <- by_marker %>% select(version, marker, signal) %>% pivot_wider(names_from = version, values_from = signal); sprintf("%.0f%%", 100 * median(w[["Joint, report 53 background"]] / w[["Joint, uncalled droplets"]])) }), " of the signal obtained with uncalled droplets (median marker). Right: how much the marker's background level moves between runs, relative to its signal. Marker and cell-type pairs from report 44; runs with at least 20 cells on each side.")
 ```
 
 ```{r dsb-background, results="asis"}
-tab("Background droplets used by the two joint versions. 'Real cells' are droplets EmptyDrops called a cell. True empty droplets are few because the pipeline counts antibodies only in droplets with more than 100 RNA molecules.")
-knitr::kable(R$dsb_background$empty %>% select(Run = run, Cells = cells, `True empty droplets` = background) %>%
+tab("Background droplets used by the two joint versions. 'Real cells' are droplets EmptyDrops called a cell. Uncalled droplets are those EmptyDrops did not call a cell. **In LK1-8 and LK10 they are few and not truly empty:** the pipeline counted antibodies only in droplets that CellBender had called cells, so these are the droplets on which the two methods disagree. LK11 is the first run counted with real background droplets.")
+knitr::kable(R$dsb_background$empty %>% select(Run = run, Cells = cells, `Uncalled droplets` = background) %>%
   left_join(R$dsb_background$report53 %>% transmute(Run = run, `Report 53 background` = background, `of which real cells` = background_real_cells), by = "Run"), format.args = list(big.mark = ","))
 ```
 
@@ -351,7 +369,7 @@ want <- intersect(unique(c(mc$marker, "CD34", "c-Kit", "CD33", "CD123", "CLEC12A
 ct_n <- table(cells$celltype[cells$has_protein]); ct_use <- intersect(levels(cells$celltype), names(ct_n)[ct_n >= 50])
 h <- R$protein_celltype[want, ct_use]; h <- t(scale(t(h)))
 ComplexHeatmap::draw(ComplexHeatmap::Heatmap(h, name = "z-score", cluster_columns = FALSE, col = circlize::colorRamp2(c(-2, 0, 2), c("#2166AC", "white", "#B2182B")), row_names_gp = grid::gpar(fontsize = 9), column_names_rot = 60))
-fig("Mean protein level per cell type, scaled per protein. Joint DSB with true empty droplets; ", comma(sum(cells$has_protein)), " cells with protein data, cell types with at least 50 cells. Lineage markers of report 44 plus common AML surface targets.")
+fig("Mean protein level per cell type, scaled per protein. Joint DSB, background from droplets not called a cell; ", comma(sum(cells$has_protein)), " cells with protein data, cell types with at least 50 cells. Lineage markers of report 44 plus common AML surface targets.")
 ```
 
 ### AML vs normal
@@ -375,7 +393,7 @@ types <- intersect(names(ct_cols), unique(pg$celltype))
 pde <- bind_rows(map_dfr(types, test_ct, proteins = setdiff(prot, "biotin")), map_dfr(types, test_ct, proteins = "biotin", drop_runs = CFG$biotin_failed_runs))
 if (nrow(pde)) pde <- pde %>% group_by(celltype) %>% mutate(FDR = p.adjust(P.Value, "BH")) %>% ungroup()
 if (nrow(pde)) write.csv(pde, file.path(TAB_DIR, "protein_DE_by_celltype.csv"), row.names = FALSE)
-p_txt <- sprintf("Unit = one donor's median in one cell type (at least %d cells). limma with run and AML/normal in the model; FDR within each cell type. Joint DSB with true empty droplets. Biotin: without %s, where the stain failed.", CFG$min_cells_protein, paste(CFG$biotin_failed_runs, collapse = " and "))
+p_txt <- sprintf("Unit = one donor's median in one cell type (at least %d cells). limma with run and AML/normal in the model; FDR within each cell type. Joint DSB, background from droplets not called a cell. Biotin: without %s, where the stain failed.", CFG$min_cells_protein, paste(CFG$biotin_failed_runs, collapse = " and "))
 ```
 
 ```{r protein-summary, results="asis"}
@@ -397,29 +415,158 @@ tab("Every protein in every tested cell type; sort or search to find a target. "
 pde %>% arrange(FDR) %>% transmute(Protein = protein, `Cell type` = celltype, `AML - normal` = round(logFC, 2), FDR = signif(FDR, 2), `AML donors` = AML, Normals = normal) %>% show_dt()
 ```
 
-### Biotin stain per run
+## Biotin (surface sugars)
 
-```{r biotin, fig.height=5, results="asis"}
-# Stain check: a failed stain has no positive tail.
-if (!is.null(R$biotin)) { print(R$biotin %>% inner_join(select(cells, cell, run), by = "cell") %>% ggplot(aes(biotin, run, fill = run)) + geom_violin(scale = "width") + scale_fill_manual(values = run_cols, guide = "none") + labs(x = "biotin (joint DSB)", y = NULL))
-  fig("Biotin level per run, all cells with protein data. The stain failed in LK1 and LK2, which are left out of every biotin test. LK7 and LK8 were reviewed in report 36.1; later runs need the same review before their biotin values are used.") }
+```{r biotin-setup, results="asis"}
+# Everything here comes from step 07. LK1 and LK2 are left out because the
+# stain failed; HBDN533's weak TP53 call is repeated in the legends.
+BT <- readRDS(file.path(CACHE_DIR, "biotin.rds")); check_signature(BT$signature, "Biotin (step 07)")
+bt_runs <- setdiff(RUNS, CFG$biotin_failed_runs); bd <- BT$donor %>% mutate(genotype_group = factor(genotype_group, GENO_ORDER), celltype = factor(celltype, levels(cells$celltype)))
+bt_out <- paste0(" Without ", paste(intersect(RUNS, CFG$biotin_failed_runs), collapse = " and "), ", where the stain failed.")
+bt_unit <- sprintf(" One point = one donor's median in one cell type (at least %d cells).", CFG$min_cells_protein)
+cat(sprintf("Biotin reads out surface sugars. This tab covers %s cells from %d donors (%d AML, %d normal) in %s.%s\n\n", comma(nrow(BT$cells)), n_distinct(bd$donor),
+  n_distinct(bd$donor[bd$category == "AML"]), n_distinct(bd$donor[bd$category == "Normal"]), paste(bt_runs, collapse = ", "), bt_out))
+cat(sprintf("**Two values are shown.** *Biotin* is the normalised signal. *Load-adjusted biotin* also removes how much of every antibody a cell binds: biotin rises by %.1f units for ten times more antibody counts, which says little about sugars.\n\n", BT$slope))
+```
+
+### Did the stain work?
+
+```{r biotin-stain, fig.height=5.5, fig.width=13, results="asis"}
+b1 <- R$biotin %>% inner_join(select(cells, cell, run), by = "cell") %>% ggplot(aes(biotin, factor(run, rev(RUNS)), fill = run)) + geom_violin(scale = "width") + scale_fill_manual(values = run_cols, guide = "none") + labs(x = "biotin (joint DSB)", y = NULL)
+b2 <- BT$stain %>% mutate(run = factor(run, rev(RUNS))) %>% ggplot(aes(vs_isotype, run, fill = run)) + geom_col() + geom_vline(xintercept = 1, linetype = 3) + scale_fill_manual(values = run_cols, guide = "none") + labs(x = "raw biotin / average isotype control, per cell", y = NULL)
+b1 + b2
+fig("Biotin stain per run. Left: normalised biotin of all cells. Right: raw biotin counts in a typical cell against the average isotype control, an antibody that should bind nothing (1 = no signal). LK1 and LK2 failed and are left out of everything below.")
+```
+
+```{r biotin-stain-table, results="asis"}
+tab("The numbers behind the stain check: medians over the cells of a run, before normalisation.")
+knitr::kable(BT$stain %>% transmute(Run = run, Cells = comma(cells), `Raw biotin per cell` = raw_biotin_cells, `Isotype average per cell` = round(mean_isotype_cells, 1), `Biotin / isotype` = round(vs_isotype, 1), `% of all antibody counts` = round(pct_of_antibody_counts, 2), Used = ifelse(used, "yes", "no")))
+```
+
+### Which cells carry it
+
+```{r biotin-map, fig.height=8, fig.width=15, results="asis"}
+# Map coloured by biotin, and donor medians per cell type.
+bm <- cells %>% inner_join(BT$cells, by = "cell"); lim <- quantile(bm$biotin_adj, c(0.01, 0.99)); bm <- bm %>% mutate(v = pmin(pmax(biotin_adj, lim[1]), lim[2])) %>% slice_sample(prop = 1)
+m1 <- ggplot(bm, aes(umap_1, umap_2, colour = v)) + geom_scattermore(pointsize = 2, pixels = c(1200, 1200)) + scale_colour_viridis_c(option = "magma") + labs(x = "UMAP 1", y = "UMAP 2", colour = "Load-adjusted\nbiotin") + theme(panel.grid = element_blank(), aspect.ratio = 1)
+ord <- bd %>% group_by(celltype) %>% summarise(m = median(biotin_adj)) %>% arrange(m) %>% pull(celltype) %>% as.character()
+m2 <- ggplot(bd, aes(biotin_adj, factor(celltype, ord))) + geom_boxplot(outlier.shape = NA, colour = "grey50") + geom_jitter(aes(colour = genotype_group), height = 0.18, width = 0, size = 1.8) + scale_colour_manual(values = geno_cols) + labs(x = "load-adjusted biotin (donor median)", y = NULL, colour = "Genotype")
+m1 + m2
+fig("Where biotin is high. Left: cell map, colour capped at the 1st and 99th percentile. Right: cell types, highest at the top.", bt_unit, bt_out, weak_txt)
+```
+
+### AML vs normal
+
+```{r biotin-groups, fig.height=10, fig.width=14, results="asis"}
+show_ct <- bd %>% group_by(celltype) %>% filter(n_distinct(donor[category == "AML"]) >= 3, n_distinct(donor[category == "Normal"]) >= 2) %>% ungroup()
+ggplot(show_ct, aes(genotype_group, biotin_adj, colour = genotype_group)) + geom_boxplot(outlier.shape = NA, colour = "grey60") + geom_jitter(width = 0.15, height = 0, size = 1.8) + facet_wrap(~ celltype, ncol = 5) + scale_colour_manual(values = geno_cols, guide = "none") + labs(x = NULL, y = "load-adjusted biotin (donor median)") + theme(axis.text.x = element_text(angle = 40, hjust = 1))
+bt_all <- BT$tests %>% filter(contrast == "AML vs normal", value == "biotin_adj"); n_sig <- sum(bt_all$FDR < CFG$fdr, na.rm = TRUE); n_sig_run <- sum(bt_all$FDR_run < CFG$fdr, na.rm = TRUE)
+fig("Biotin in AML and normal donors, for cell types with at least 3 AML and 2 normal donors. AML against normal is significant (FDR < 0.05, linear model on donor medians) in ", n_sig, " of ", nrow(bt_all), " cell types, and in ", n_sig_run, " with run in the model.", bt_unit, bt_out, weak_txt)
+```
+
+```{r biotin-group-table, results="asis"}
+tab("Biotin against normal, per cell type and genotype. Difference in DSB units; 'with run' compares only within runs, which needs AML and normal donors in the same run and is empty where that is impossible. FDR within each comparison.", bt_out, weak_txt)
+BT$tests %>% transmute(`Cell type` = celltype, Comparison = contrast, Value = ifelse(value == "biotin", "biotin", "load-adjusted"), `AML donors` = n_aml, `Normal donors` = n_normal, Difference = round(diff, 2), FDR = signif(FDR, 2), `Difference with run` = round(diff_run, 2), `FDR with run` = signif(FDR_run, 2)) %>% arrange(FDR) %>% show_dt(10)
+```
+
+### What rises and falls with biotin
+
+Within each donor and cell type, cells are ranked by load-adjusted biotin and cut into ten groups. A gene counts
+only if it moves the same way in most AML donors, so one patient cannot create a result.
+
+```{r biotin-genes, fig.height=6.5, fig.width=15, results="asis"}
+gm <- BT$gene_meta %>% mutate(group = factor(group, unique(group)), sig = FDR < CFG$fdr & abs(mean_rho) >= 0.3 & same_direction >= 0.8)
+lab <- gm %>% filter(sig) %>% group_by(group, up = mean_rho > 0) %>% slice_max(abs(t), n = 12, with_ties = FALSE)
+ggplot(gm, aes(mean_rho, -log10(p), colour = case_when(!sig ~ "no", mean_rho > 0 ~ "rises", TRUE ~ "falls"))) + geom_scattermore(pointsize = 2.5, pixels = c(900, 900)) + geom_text_repel(data = lab, aes(label = feature), size = 3, max.overlaps = Inf, show.legend = FALSE) + facet_wrap(~ group, scales = "free_y") +
+  scale_colour_manual(values = c(rises = "#B2182B", falls = "#2166AC", no = "grey75"), breaks = c("rises", "falls")) + labs(x = "mean correlation with biotin over AML donors", y = "-log10 p", colour = "with biotin")
+cnt <- gm %>% group_by(group) %>% summarise(t = sprintf("%s: %d rise, %d fall (%d donors)", first(group), sum(sig & mean_rho > 0), sum(sig & mean_rho < 0), max(donors)))
+fig("Genes that move with biotin inside AML donors. ", paste(cnt$t, collapse = "; "), ". Coloured = FDR < 0.05, mean correlation at least 0.3 and the same direction in at least 80% of donors. Spearman correlation over ten biotin groups per donor, tested across donors (limma). Donors with at least ", BT$settings$min_cells_donor, " cells. Abundant genes are measured best, so they reach significance more easily.", bt_out)
+```
+
+```{r biotin-sets, fig.height=8, fig.width=15, results="asis"}
+ss <- BT$sets %>% mutate(set = ifelse(type == "Hallmark", str_to_sentence(gsub("_", " ", sub("^HALLMARK_", "", set))), set), group = factor(group, unique(gm$group)))
+top <- ss %>% filter(type == "Hallmark") %>% group_by(set) %>% summarise(p = min(p)) %>% slice_min(p, n = 15) %>% pull(set)
+sp <- function(d, title) ggplot(d, aes(group, reorder(set, mean_t), fill = pmax(pmin(mean_t, 3), -3))) + geom_tile() + geom_text(aes(label = ifelse(FDR < 0.05, "*", "")), size = 5) + scale_fill_gradient2(low = "#2166AC", high = "#B2182B", limits = c(-3, 3)) + labs(x = NULL, y = NULL, fill = "mean t", title = title)
+sp(filter(ss, type == "Sugar pathway"), "Genes that build or trim surface sugars") + sp(filter(ss, set %in% top), "Hallmark pathways") + plot_layout(guides = "collect")
+fig("Pathways that move with biotin in AML donors. Left: families of sugar-pathway genes (curated for this report, listed in 07.biotin.R). Right: the 15 Hallmark sets with the lowest p-value. Red = the genes rise with biotin; * = FDR < 0.05 within each panel (camera, genes ranked by their t across donors).", bt_out)
+```
+
+```{r biotin-sugar-table, results="asis"}
+tab("Sugar-pathway genes: correlation with biotin inside AML donors, and in healthy donors for comparison. All genes: tables/biotin_genes_within_donor.csv.", bt_out)
+gm %>% inner_join(BT$sugar, by = c(feature = "gene")) %>% transmute(Gene = feature, Family = family, `Cell group` = as.character(group), Donors = donors, `Mean correlation (AML)` = round(mean_rho, 2), `Same direction` = percent(same_direction, 1), FDR = signif(FDR, 2), `Mean correlation (healthy)` = round(healthy_rho, 2)) %>% arrange(FDR) %>% show_dt(10)
+```
+
+```{r biotin-antibodies, fig.height=8, fig.width=15, results="asis"}
+pm <- BT$protein_meta %>% mutate(group = factor(group, unique(gm$group))); ptop <- pm %>% filter(FDR < CFG$fdr, same_direction >= 0.8) %>% group_by(group, up = mean_rho > 0) %>% slice_max(abs(mean_rho), n = 12, with_ties = FALSE) %>% ungroup()
+if (nrow(ptop)) { print(wrap_plots(lapply(split(ptop, ptop$group, drop = TRUE), function(d) ggplot(d, aes(mean_rho, reorder(feature, mean_rho), fill = mean_rho > 0)) + geom_col() + scale_fill_manual(values = c(`TRUE` = "#B2182B", `FALSE` = "#2166AC"), guide = "none") + labs(x = "mean correlation with biotin", y = NULL, title = d$group[1]))))
+  fig("Surface proteins that go with biotin: up to 12 each way per cell group (FDR < 0.05, same direction in at least 80% of AML donors). Correlation inside each donor after removing antibody load and cell type from both sides, tested across donors. CD41, CD61, CLEC2 and P-selectin are platelet proteins: where they rise together, platelets stuck to the cells may add to the biotin signal. Full list: tables/biotin_antibodies_within_donor.csv.", bt_out) } else cat("No protein passes FDR < 0.05 with the same direction in at least 80% of donors.\n")
+```
+
+### Cancer vs normal cells of the same patient
+
+```{r biotin-pairs, fig.height=5.5, fig.width=12, results="asis"}
+if (nrow(BT$pair)) { bp <- BT$pair %>% mutate(call = factor(call, c("normal", "cancer")), celltype = factor(celltype, levels(cells$celltype)), genotype_group = donors$genotype_group[match(donor, donors$donor)])
+  print(ggplot(bp, aes(call, biotin_adj, group = donor, colour = genotype_group)) + geom_line() + geom_point(size = 2.5) + geom_text_repel(data = filter(bp, call == "cancer"), aes(label = donor), size = 3, direction = "y", nudge_x = 0.25, hjust = 0, show.legend = FALSE) + facet_wrap(~ celltype, nrow = 1) + scale_colour_manual(values = geno_cols) + scale_x_discrete(expand = expansion(add = c(0.4, 1.4))) + labs(x = NULL, y = "load-adjusted biotin (median)", colour = "Genotype"))
+  fig("Biotin on a patient's cancer cells against the same patient's normal cells of the same type. This comparison has no run or donor effect, but few donors have enough normal cells of a type (at least 10). Cancer and normal cells as defined in the Malignant cells tab.", bt_out, weak_txt)
+} else cat("No donor with a working biotin stain has at least 10 normal and 10 cancer cells of the same type.\n")
 ```
 
 ## Malignant cells
 
-```{r cnv, fig.height=9, fig.width=13, results="asis"}
-# Share of each donor's cells called malignant by the two CNV methods.
-cnv <- cells %>% group_by(donor, genotype_group) %>% summarise(CopyKAT = 100 * sum(copykat_call %in% "aneuploid") / sum(copykat_call %in% c("aneuploid", "diploid")), numbat = 100 * sum(numbat_compartment %in% "tumor") / sum(numbat_compartment %in% c("tumor", "normal")),
-  `CopyKAT cells` = sum(copykat_call %in% c("aneuploid", "diploid")), `numbat cells` = sum(numbat_compartment %in% c("tumor", "normal")), .groups = "drop")
-write.csv(cnv, file.path(TAB_DIR, "cnv_calls_per_donor.csv"), row.names = FALSE)
-cnv %>% pivot_longer(c(CopyKAT, numbat)) %>% ggplot(aes(value, factor(donor, rev(DONORS)), fill = genotype_group)) + geom_col() + facet_grid(genotype_group ~ name, scales = "free_y", space = "free_y") + scale_fill_manual(values = geno_cols, guide = "none") + labs(x = "% of called cells labelled malignant", y = NULL) + theme(strip.text.y = element_text(angle = 0))
-rng <- function(m) { v <- na.omit(cnv[[m]][cnv$genotype_group == "Normal"]); if (length(v)) sprintf("%.0f-%.0f%%", min(v), max(v)) else "no calls" }
-fig("Cells called malignant from copy-number changes, per donor. **In healthy donors the same methods label ", rng("CopyKAT"), " (CopyKAT) and ", rng("numbat"), " (numbat) of the cells as malignant**, so these calls cannot be used alone to pick out leukaemic cells. No bar = no call for that donor. Percentages are of cells with a call.")
+```{r cn-setup, results="asis"}
+# Everything here comes from step 06.
+CN <- readRDS(file.path(CACHE_DIR, "copy_number.rds")); check_signature(CN$signature, "Copy number (step 06)")
+cs <- CN$separation; PASS <- cs$donor[cs$pass]; n_arm <- sum(!is.na(cs$altered_arms) & cs$category == "AML")
+cat(sprintf("**%d of %d AML donors are used here: %s.** In the others, cancer and normal cells cannot be told apart reliably by copy number, often because the leukaemia has no large gains or losses.\n\n", length(PASS), sum(cs$category == "AML"), paste(PASS, collapse = ", ")))
+cat("CopyKAT is given T, NK and B cells as normal, so in many donors its two groups are lymphoid cells against everything else. Its calls are therefore checked here against healthy donors' cells **of the same type**.\n\n")
 ```
 
-```{r cnv-table, results="asis"}
-tab("The numbers behind the figure, with how many cells each method could call.")
-cnv %>% mutate(across(c(CopyKAT, numbat), ~ round(.x, 1))) %>% rename(Donor = donor, Genotype = genotype_group, `CopyKAT % malignant` = CopyKAT, `numbat % malignant` = numbat) %>% show_dt(15)
+### Which donors separate
+
+```{r cn-arms, fig.height=9, fig.width=14, results="asis"}
+ar <- CN$arms %>% filter(cells == "all other cells") %>% mutate(donor = factor(donor, rev(DONORS)))
+ggplot(ar, aes(arm, donor, fill = pmax(pmin(effect, 0.8), -0.8))) + geom_tile() + geom_point(data = filter(ar, altered), size = 1.1) + facet_grid(genotype_group ~ ., scales = "free_y", space = "free_y") + scale_fill_gradient2(low = "#2166AC", high = "#B2182B", limits = c(-0.8, 0.8)) + labs(x = "chromosome arm", y = NULL, fill = "shift vs\nhealthy (log2)") + theme(axis.text.x = element_text(angle = 90, vjust = 0.5), panel.grid = element_blank(), strip.text.y = element_text(angle = 0))
+fig("Chromosome arms gained (red) or lost (blue) in each donor. All cells except T, NK and B cells, against healthy cells of the same type; median shift of the genes on an arm. Dot = called altered: shift of at least ", CN$settings$min_effect, " and p < ", CN$settings$max_p, " (Wilcoxon, genes of the arm against all others). Healthy donors, each tested against the other healthy donors, have ", sum(ar$altered & ar$category == "Normal"), " altered arms.", weak_txt)
+```
+
+```{r cn-separation, fig.height=7, fig.width=14, results="asis"}
+pd <- CN$cells %>% filter(copykat %in% c("aneuploid", "diploid")) %>% mutate(CopyKAT = ifelse(copykat == "aneuploid", "malignant", "normal"), lp = pmin(-log10(p), 20), verdict = ifelse(donor %in% PASS, "used", "not used"), donor = factor(donor, c(PASS, setdiff(DONORS, PASS))))
+ggplot(pd, aes(lp, fill = CopyKAT)) + geom_histogram(bins = 50, position = "identity", alpha = 0.6) + geom_vline(xintercept = -log10(CN$settings$cell_p_cancer), linetype = 2) + facet_wrap(~ donor + verdict, scales = "free_y", ncol = 4, labeller = label_wrap_gen(multi_line = FALSE)) + scale_fill_manual(values = c(malignant = "#E31A1C", normal = "#2171B5")) + labs(x = "-log10 p that the cell has a normal genome (capped at 20)", y = "cells")
+fig("Do CopyKAT's malignant and normal cells separate? One panel per donor with an altered arm. The p-value compares a cell with healthy cells of the same type, using that donor's altered arms. Right of the dashed line = cancer. A donor is used if the two CopyKAT groups are at least ", CN$settings$min_auc, " apart (AUROC) and at most 5% of healthy cells score as cancer.", weak_txt)
+```
+
+```{r cn-table, results="asis"}
+tab("Every AML donor and why it is or is not used. AUROC: chance that a CopyKAT-malignant cell scores higher than a CopyKAT-normal one (0.5 = no separation, 1 = perfect). Separation p: Wilcoxon, one-sided. Copy-number calls are from the score, not from CopyKAT.", weak_txt)
+cs %>% filter(category == "AML") %>% transmute(Donor = donor, Genotype = genotype_group, Used = ifelse(pass, "yes", "no"), Reason = reason, `Altered arms` = altered_arms, `CopyKAT % malignant` = round(copykat_pct_malignant, 1), AUROC = round(auc, 3), `Separation p` = ifelse(is.na(p_sep), NA, ifelse(p_sep < 1e-300, "<1e-300", format(signif(p_sep, 2)))), `Cancer cells` = cancer, `Normal cells` = normal, Unclear = unclear) %>% arrange(desc(Used), Donor) %>% show_dt(15)
+```
+
+### Subclones
+
+```{r cn-clones, fig.height=8, fig.width=14, results="asis"}
+multi <- CN$clone_arms %>% distinct(donor) %>% pull(donor); ctl <- CN$clone_control
+ctl_txt <- sprintf("Control: the same search in %d healthy donors finds more than one group in %d.", nrow(ctl), sum(ctl$groups > 1))
+if (length(multi)) {
+  ca <- CN$clone_arms %>% mutate(arm = factor(arm, CN$arm_order), row = sprintf("%s (%s cells)", clone, comma(n)), hit = abs(effect) >= CN$settings$clone_effect & p < CN$settings$clone_p)
+  c1 <- ggplot(ca, aes(arm, row, fill = pmax(pmin(effect, 1), -1))) + geom_tile() + geom_point(data = filter(ca, hit), size = 1.1) + facet_grid(donor ~ ., scales = "free_y", space = "free_y") + scale_fill_gradient2(low = "#2166AC", high = "#B2182B", limits = c(-1, 1)) + labs(x = "chromosome arm", y = NULL, fill = "vs the other\nsubclones (log2)") + theme(axis.text.x = element_text(angle = 90, vjust = 0.5), strip.text.y = element_text(angle = 0), panel.grid = element_blank())
+  c2 <- CN$clones %>% filter(donor %in% multi) %>% count(donor, clone, celltype) %>% mutate(celltype = factor(celltype, levels(cells$celltype))) %>% ggplot(aes(n, clone, fill = celltype)) + geom_col(position = "fill") + facet_grid(donor ~ ., scales = "free_y", space = "free_y") + scale_fill_manual(values = ct_cols) + scale_x_continuous(labels = percent) + labs(x = "share of the subclone", y = NULL, fill = "Cell type") + theme(strip.text.y = element_blank())
+  print(c1 + c2 + plot_layout(widths = c(2, 1)))
+  fig("Subclones among the cancer cells: arms that differ from the donor's other subclones (left, dot = significant) and the cell types in each subclone (right). Cells are grouped on one half of the genes and accepted only if a whole arm differs, in cells of the same type, on the other half. Arms that also vary among a healthy donor's cells cannot define a subclone (", paste(CN$skipped_arms, collapse = ", "), "). ", ctl_txt, weak_txt)
+} else cat("No donor has subclones that pass the check on held-out genes. ", ctl_txt, "\n\n", sep = "")
+one <- setdiff(PASS, multi); if (length(one)) cat("One group only, as far as this test can see: ", paste(one, collapse = ", "), ". Small subclones, or subclones differing by less than a chromosome arm, would be missed.\n\n", sep = "")
+```
+
+### Do a patient's normal cells look like healthy cells?
+
+```{r cn-neighbours, fig.height=6, fig.width=13, results="asis"}
+nb <- CN$neighbours
+if (nrow(nb)) {
+  nb <- nb %>% mutate(celltype = factor(celltype, levels(cells$celltype))); nl <- nb %>% filter(!celltype %in% c("Naive T", "CD4 Memory T", "CD8 Memory T", "NK", "B"))
+  ns <- nl %>% group_by(donor, celltype, query) %>% summarise(n = n(), share = mean(healthy_share), .groups = "drop")
+  ns <- ns %>% group_by(donor, celltype) %>% mutate(row = sprintf("%s (%d normal, %d cancer)", donor, n[query == "normal cells"][1], n[query != "normal cells"][1])) %>% ungroup()
+  print(ggplot(ns, aes(share, row, colour = query)) + geom_vline(xintercept = 0.5, linetype = 3) + geom_line(aes(group = row), colour = "grey70") + geom_point(size = 3) + facet_wrap(~ celltype, scales = "free_y", ncol = 2) + scale_x_continuous(limits = c(0, 1), labels = percent) + scale_colour_manual(values = c(`normal cells` = "#2171B5", `cancer cells (control)` = "#E31A1C")) + labs(x = "healthy-donor cells among the 15 nearest", y = NULL, colour = NULL))
+  w <- ns %>% select(donor, celltype, query, share) %>% pivot_wider(names_from = query, values_from = share)
+  fig("Do a patient's normal cells sit with healthy donors' cells or with the patient's own cancer cells? The reference holds equal numbers of both, of the same cell type, so 50% (dotted) = no preference. Red = the patient's cancer cells left out of the reference, as control. Normal cells are closer to healthy cells than the cancer cells are in ", sum(w$`normal cells` > w$`cancer cells (control)`), " of ", nrow(w), " comparisons. Number of cells tested in brackets; small numbers are uncertain. Neighbours in the Harmony space of the cell map.", weak_txt)
+} else cat("No donor has enough normal and cancer cells of the same type.\n")
 ```
 
 ## Methods
@@ -427,11 +574,13 @@ cnv %>% mutate(across(c(CopyKAT, numbat), ~ round(.x, 1))) %>% rename(Donor = do
 The steps, in `scripts/integration/`:
 
 1. **01 Extract** each run's final pipeline object: RNA counts, protein values, cell annotation, raw antibody counts.
-2. **02 Integrate RNA**: merge, normalise, `r comma(CFG$n_hvg)` variable genes, PCA, Harmony on run, UMAP.
+2. **02 Integrate RNA**: merge, normalise, `r comma(CFG$n_hvg)` variable genes, chosen per run and shared by most runs, without ribosomal, sex, stress and cell-cycle genes; PCA, Harmony on run and donor, UMAP, clusters.
 3. **03 Joint DSB**: one protein normalisation over all runs, without clipping. It is recalculated whenever a run is added, so protein values change slightly between versions of this object.
 4. **04 Stem map**: the same recipe on stem/progenitor cells only, clustered at resolution `r CFG$stem_resolution`.
 5. **05 Finalise**: one object, `r sprintf("<code>results/integration/%s/integrated_%s.rds</code>", TAG, TAG)`.
-6. **06 Report**: this page.
+6. **06 Copy number**: chromosome-arm gains and losses against healthy cells of the same type, donors that separate, subclones, neighbours of normal cells.
+7. **07 Biotin**: stain check, groups, genes, pathways and antibodies that move with surface sugars.
+8. **08 Report**: this page.
 
 Donors and runs are set in `annotation/integration_donors.csv` and `annotation/integration_runs.csv`.
 Tables and PDF figures are in `r sprintf("<code>results/integration/%s/</code>", TAG)`.

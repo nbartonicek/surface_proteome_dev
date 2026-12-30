@@ -1,0 +1,385 @@
+---
+title: "Three-patient search: are our novel isoforms seen as protein?"
+subtitle: "Long-read transcripts (Peter Mac) searched against WEHI mass spectrometry"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  lrp2_dir: "../results/lrp2"
+---
+
+```{r setup, include=FALSE}
+# Load packages, set the plot style, and define helpers that number the legends
+knitr::opts_chunk$set(warning = FALSE, message = FALSE, fig.width = 9, dpi = 150)
+suppressPackageStartupMessages({
+  library(data.table)
+  library(ggplot2)
+  library(knitr)
+})
+fig_n <- 0; tab_n <- 0
+figcap <- function(title, method) { fig_n <<- fig_n + 1; sprintf("**Figure %d.** **%s** %s", fig_n, title, method) }
+tabcap <- function(title, method) { tab_n <<- tab_n + 1; sprintf("**Table %d.** **%s** %s", tab_n, title, method) }
+fmt <- function(x) format(x, big.mark = ",", trim = TRUE)
+bar_blue <- "#257de0"
+patients <- c("HBDN206", "HBDN474", "HBDN557")
+theme_set(theme_minimal(base_size = 13) +
+            theme(panel.grid.major.y = element_blank(), panel.grid.minor = element_blank(),
+                  plot.title.position = "plot"))
+```
+
+```{r load}
+# Read the search results, the database and the RNA levels. Stop at once if a file is missing
+need <- function(p) { f <- Sys.glob(p); if (length(f) != 1) stop("Expected one file, found ", length(f), ": ", p); f }
+all_dir <- file.path(params$lrp2_dir, "diann_library_free/novel_genes_all_patients")
+one_dir <- file.path(params$lrp2_dir, "diann_library_free/novel_genes_HBDN206")
+cols <- c("Run", "Stripped.Sequence", "PEP", "Q.Value", "Global.Q.Value", "Ms1.Profile.Corr")
+rep_all <- fread(need(file.path(all_dir, "report.tsv")), select = cols)[Q.Value <= 0.01]
+rep_one <- fread(need(file.path(one_dir, "report.tsv")), select = cols)[Q.Value <= 0.01]
+frag <- fread(need(file.path(params$lrp2_dir, "novel_genes_HBDN206/S5_PROTEOMICS/M3_FRAGPIPE/HBDN206/peptide.tsv")),
+              select = "Peptide")
+rna <- fread(need(file.path(params$lrp2_dir,
+  "novel_genes_HBDN206/S2_TRANSCRIPTOME/M3_FILTER_TRANSCRIPTOME/*.all_hashids_with_cpm.txt")))
+rna[, mean_cpm := (HBDN206_cpm + HBDN474_cpm + HBDN557_cpm) / 3]
+
+# File name -> short sample name and patient; mass spec cannot tell I from L, so treat both as L
+il <- function(x) gsub("I", "L", x, fixed = TRUE)
+tidy <- function(d) {
+  d[, file := sub(".*P5830_", "", Run)]
+  d[, patient := sub("_[0-9]+$", "", file)]
+  d[, pep := il(Stripped.Sequence)]
+  stopifnot(all(d$patient %in% patients))
+  d
+}
+tidy(rep_all); tidy(rep_one)
+```
+
+```{r database}
+# Read the searched proteins. protein_key.tsv lists every transcript behind each protein
+lines <- readLines(need(file.path(all_dir, "database.fasta")))
+is_h <- startsWith(lines, ">")
+prot <- data.table(protein_id = tstrsplit(lines[is_h], "|", fixed = TRUE)[[2]],
+                   seq = vapply(split(lines[!is_h], cumsum(is_h)[!is_h]), paste, "", collapse = ""))
+key <- fread(need(file.path(all_dir, "protein_key.tsv")))
+stopifnot(setequal(key$protein_id, prot$protein_id))
+src <- key[, .(name = unlist(strsplit(original_names, ";", fixed = TRUE))), by = protein_id]
+src[, c("isoform_id", "gene_id") := tstrsplit(name, "|", fixed = TRUE, keep = 1:2)]
+src[, gene_id := sub("\\..*", "", gene_id)]
+src[, gencode := endsWith(name, "|gencode")]
+src[, enst := startsWith(sub(".*::", "", isoform_id), "ENST")]
+src[, novel_gene := startsWith(isoform_id, "novelGene")]
+
+# One class per protein. A known source always wins, so "novel" means novel transcripts only
+classes <- c("GENCODE protein", "Other protein from a GENCODE transcript", "Novel isoform", "Novel gene")
+cl <- src[, .(class = if (any(gencode)) classes[1] else if (any(enst)) classes[2] else
+                      if (any(novel_gene)) classes[4] else classes[3]), by = protein_id]
+prot[, class := cl$class[match(protein_id, cl$protein_id)]]
+prot[, lseq := il(seq)]
+```
+
+```{r digest}
+# Cut every protein in silico the way the search did: after every K or R, one missed cut,
+# 7-30 amino acids, optional loss of the first methionine
+digest <- function(seqs, ids) {
+  # a space after each K/R and a fixed split avoids R's odd lookbehind splitting
+  pieces <- strsplit(gsub("([KR])", "\\1 ", seqs), " ", fixed = TRUE)
+  d <- data.table(id = rep(ids, lengths(pieces)), p = unlist(pieces))
+  d[, first := !duplicated(id)]
+  d[, nxt := shift(p, type = "lead"), by = id]
+  out <- rbind(d[, .(id, p, first)], d[!is.na(nxt), .(id, p = paste0(p, nxt), first)])
+  out <- rbind(out[, .(id, p)], out[first & startsWith(p, "M"), .(id, p = substring(p, 2))])
+  unique(out[nchar(p) >= 7 & nchar(p) <= 30 & !grepl("X", p, fixed = TRUE)])
+}
+dig <- digest(prot$lseq, prot$protein_id)
+dig[, class := prot$class[match(id, prot$protein_id)]]
+
+# Each peptide belongs to the best-known class that contains it
+dig[, rank := match(class, classes)]
+setorder(dig, p, rank)
+pepclass <- unique(dig[, .(p, class)], by = "p")
+space <- pepclass[, .N, by = class][match(classes, class)]
+```
+
+```{r classify}
+# Give each found peptide its class. Peptides that sit anywhere inside a better-known
+# protein are moved to that class, even when they are not a normal trypsin product there
+strict <- rep_all[Global.Q.Value <= 0.01]
+found <- data.table(p = unique(strict$pep))
+found[, class := pepclass$class[match(p, pepclass$p)]]
+text_of <- function(k) paste(prot[class == k, lseq], collapse = "#")
+gen_text <- text_of(classes[1]); oth_text <- text_of(classes[2])
+inside <- function(p, text) vapply(p, grepl, NA, x = text, fixed = TRUE)
+found[is.na(class) | class != classes[1], class := fifelse(inside(p, gen_text), classes[1], class)]
+found[class %in% classes[3:4], class := fifelse(inside(p, oth_text), classes[2], class)]
+stopifnot(!anyNA(found$class))
+
+# False hits expected if the 1% errors fell evenly over all peptides that could be searched
+summ <- data.table(class = classes, searchable = space$N,
+                   found = found[, .N, by = class][match(classes, class), N])
+summ[is.na(found), found := 0L]
+# The total is taken outside the table, because "found" is also a column name inside it
+n_found <- nrow(found)
+summ[, by_chance := 0.01 * n_found * searchable / sum(searchable)]
+stopifnot(!anyNA(summ))
+```
+
+```{r rates}
+# Yardstick: how often are the peptides of known genes found at each RNA level?
+# Only peptides belonging to a single gene are used
+known <- unique(merge(dig[class == classes[1], .(id, p)], unique(src[gencode == TRUE, .(id = protein_id, gene_id)]),
+                      by = "id", allow.cartesian = TRUE)[, .(gene_id, p)])
+known[, n_genes := .N, by = p]
+known <- known[n_genes == 1]
+gene_rna <- rna[, .(cpm = sum(mean_cpm)), by = .(gene_id = sub("\\..*", "", reference_gene_id))]
+known[, cpm := gene_rna$cpm[match(gene_id, gene_rna$gene_id)]]
+known[, hit := p %in% found$p]
+breaks <- c(0, 0.1, 0.5, 1, 2, 5, 20, 100, Inf)
+labs <- c("up to 0.1", "0.1-0.5", "0.5-1", "1-2", "2-5", "5-20", "20-100", "over 100")
+known[, bin := cut(cpm, breaks, labs)]
+rates <- known[!is.na(bin), .(genes = uniqueN(gene_id), possible = .N, found = sum(hit), rate = mean(hit)), by = bin][order(bin)]
+gene_rate <- known[, .(gene_rate = mean(hit)), by = gene_id]
+
+# Apply those rates to the peptides that only novel proteins have
+# (peptide and protein must be of the same class)
+nov <- merge(dig[class %in% classes[3:4], .(id, p, class)], pepclass, by = c("p", "class"))
+nsrc <- unique(src[protein_id %in% nov$id, .(id = protein_id, isoform_id, gene_id)])
+nsrc[, cpm := rna$mean_cpm[match(isoform_id, rna$isoform_id)]]
+stopifnot(!anyNA(nsrc$cpm))
+nprot <- nsrc[, .(cpm = sum(cpm), gene_id = gene_id[1]), by = id]
+nprot <- merge(nprot, nov[, .(own = .N, class = class[1]), by = id], by = "id")
+nprot[, exp_rna := own * rates$rate[match(cut(cpm, breaks, labs), rates$bin)]]
+# Second estimate for isoforms: the parent gene's own rate, scaled by the isoform's share of the RNA
+nprot[, share := pmin(1, cpm / gene_rna$cpm[match(gene_id, gene_rna$gene_id)])]
+nprot[, exp_gene := own * gene_rate$gene_rate[match(gene_id, gene_rate$gene_id)] * share]
+expct <- nprot[, .(proteins = .N, cpm = median(cpm), exp_rna = sum(exp_rna), exp_gene = sum(exp_gene, na.rm = TRUE)), by = class]
+setkey(expct, class)
+e_iso_hi <- expct["Novel isoform", exp_rna]; e_iso_lo <- expct["Novel isoform", exp_gene]
+e_gene <- expct["Novel gene", exp_rna]
+```
+
+```{r hits}
+# One row per novel-only peptide: where it was found, and where the RNA is
+hits <- strict[pep %in% found[class %in% classes[3:4], p]]
+hits <- hits[, .(Peptide = Stripped.Sequence[which.min(PEP)], files = uniqueN(file),
+                 pats = list(sort(unique(patient))), pep_best = min(PEP),
+                 ms1 = Ms1.Profile.Corr[which.min(PEP)]), by = pep]
+hits[, class := found$class[match(pep, found$p)]]
+hit_src <- unique(merge(dig[p %in% hits$pep & class %in% classes[3:4], .(pep = p, id)],
+                        src[, .(id = protein_id, isoform_id)], by = "id"))
+# Each peptide must come from exactly one transcript, otherwise the table below would mislead
+stopifnot(hit_src[, .N, by = pep][, all(N == 1)])
+hits[, isoform_id := hit_src$isoform_id[match(pep, hit_src$pep)]]
+hits <- cbind(hits, rna[match(hits$isoform_id, rna$isoform_id),
+              .(transcript = original_transcript_id, gene_name, HBDN206_counts, HBDN474_counts, HBDN557_counts)])
+
+# The database holds one predicted protein per transcript, so a peptide can look novel although a known
+# transcript carries the same sequence outside its usual protein. Translate every transcript we
+# searched in its three frames and list all that could give each peptide
+tx <- Biostrings::readDNAStringSet(need(file.path(params$lrp2_dir,
+  "novel_genes_HBDN206/S2_TRANSCRIPTOME/M1_SQANTI_QC/*.transcriptome.fasta")))
+tx_id <- sub(" .*", "", names(tx))
+carriers <- rbindlist(lapply(1:3, function(f) {
+  # cut to whole codons first; shorter transcripts than that cannot be translated
+  ok <- Biostrings::width(tx) >= f + 2
+  w <- 3 * ((Biostrings::width(tx)[ok] - f + 1) %/% 3)
+  aa <- il(as.character(Biostrings::translate(Biostrings::subseq(tx[ok], start = f, width = w), if.fuzzy.codon = "X")))
+  rbindlist(lapply(hits$pep, function(p) data.table(pep = p, transcript = tx_id[ok][grepl(p, aa, fixed = TRUE)])))
+}))
+carriers <- unique(carriers)
+carriers <- cbind(carriers, rna[match(carriers$transcript, rna$original_transcript_id), .(carrier_gene = gene_name, HBDN206_counts, HBDN474_counts, HBDN557_counts)])
+stopifnot(!anyNA(carriers$HBDN206_counts), all(paste(hits$pep, hits$transcript) %in% paste(carriers$pep, carriers$transcript)))
+hits[, known_gene := vapply(pep, function(p) paste(unique(carriers[pep == p & startsWith(transcript, "ENST"), carrier_gene]), collapse = ", "), "")]
+
+# Reads per patient, summed over every transcript that could give the peptide
+long <- melt(carriers[, lapply(.SD, sum), by = pep, .SDcols = paste0(patients, "_counts")], id.vars = "pep",
+             variable.name = "patient", value.name = "reads")
+long[, patient := sub("_counts", "", patient)]
+long[, Peptide := hits$Peptide[match(pep, hits$pep)]]
+long[, seen := mapply(function(q, w) w %in% hits$pats[[match(q, hits$pep)]], pep, patient)]
+hits[, rna_ok := long[, all(reads[seen] > 0), by = pep][match(hits$pep, pep), V1]]
+setorder(hits, -files, pep_best)
+
+# Number expected to agree by chance: a peptide seen in one patient agrees if that patient
+# happens to be one with RNA; seen in several patients, all of them must have RNA
+k <- long[, .(seen = sum(seen), with_rna = sum(reads > 0)), by = pep]
+agree_chance <- k[, sum(choose(with_rna, seen) / choose(3, seen))]
+```
+
+```{r line1}
+# Compare the protein behind MIISINAEK with the matching stretch of the LINE-1 ORF2 protein
+# (UniProt O00370, residues 595-737), position by position
+line1 <- paste0("VIISIDAEKAFDKIQQPFMLKTLNKLGIDGMYLKIIRAIYDKPTANIILNGQKLEAFPLKTGTRQGCPLSPLLFNIVLEVLARAIRQEKEIKG",
+                "IQLGKEEVKLSLFADDMIVYLENPIVSAQNLLKLISNFSKVSGYKINVQK")
+q <- prot[protein_id == hit_src[pep == il("MIISINAEK"), id], seq]
+stopifnot(nchar(q) == nchar(line1))
+l1_same <- sum(strsplit(q, "")[[1]] == strsplit(line1, "")[[1]])
+```
+
+```{r files}
+# Peptides per file and per patient (1% error rate within each file)
+per_file <- rep_all[, .(peptides = uniqueN(pep)), by = .(patient, file)][order(file)]
+per_pat <- rep_all[, .(peptides = uniqueN(pep)), by = patient]
+bad <- per_file[which.min(peptides)]
+rest474 <- per_file[patient == "HBDN474" & file != bad$file, range(peptides)]
+n_iso <- summ[class == "Novel isoform", found]; n_gene <- summ[class == "Novel gene", found]
+ch <- function(k) signif(summ[class == k, by_chance], 2)
+lead <- hits[Peptide == "QPPPGIVNK"]
+stopifnot(nrow(lead) == 1, bad$file == "HBDN474_3")
+```
+
+# Aim
+
+Test whether novel isoforms and novel genes found by long-read RNA sequencing are also seen as
+protein in the same patients. All eight WEHI mass spectrometry files from the three shared patients
+(`r paste(patients, collapse = ", ")`) were searched together against one database: GENCODE v44
+proteins plus the proteins LRP2 predicted from our transcripts. This is for validating isoforms and is
+not an Amgen deliverable.
+
+# Conclusions
+
+- **There is no convincing protein evidence for our novel isoforms or novel genes yet.**
+  `r n_iso + n_gene` peptides match only novel proteins (`r n_iso` from novel isoforms, `r n_gene` from novel genes),
+  where about `r round(ch("Novel isoform") + ch("Novel gene"))` would be expected by chance.
+- **We found far fewer than expected.** Known genes with similar RNA levels suggest about
+  `r round(e_iso_lo)`-`r round(e_iso_hi)` peptides from novel isoforms and about `r signif(e_gene, 2)` from novel genes. Most of these
+  transcripts probably make little detectable protein, or their predicted protein is wrong.
+- **`r sum(hits$known_gene != "")` of the `r nrow(hits)` could also come from a known transcript.** Known transcripts carry the same sequence outside their usual
+  protein (`r paste(hits[known_gene != "", sprintf("%s: *%s*", Peptide, known_gene)], collapse = "; ")`), so these peptides cannot confirm a novel isoform.
+- **RNA gives only weak support.** `r sum(hits$rna_ok)` of the `r nrow(hits)` peptides were found only in patients with RNA that could make them; chance
+  alone would give about `r round(agree_chance)`.
+- **The best-supported peptide, `QPPPGIVNK`, does not point to the novel isoform.** It was found in `r lead$files` files and all three patients, but its
+  sequence lies after the stop codon of the normal *BMP8A* transcript, which has reads in all three patients. If real, it means translation there,
+  not a new isoform (drawn in report 71.7).
+- **File `r bad$file` failed.** It gave `r bad$peptides` peptides; the other HBDN474 files gave `r fmt(rest474[1])`-`r fmt(rest474[2])`.
+- **Not finding a peptide does not show that a transcript is false.**
+
+# How well the search worked
+
+```{r fig_files, fig.height=4.2, fig.cap=figcap("One HBDN474 file failed, and HBDN206 gave fewer peptides than the other patients.", paste0("Bars: different peptides found in each raw file at a 1% error rate within the file. Eight Thermo Astral DIA files from WEHI, three patients. Library-free search with DIA-NN 1.8.2 beta 8, trypsin with one missed cut, 7-30 amino acids. Source: diann_library_free/novel_genes_all_patients/report.tsv."))}
+# One bar per raw file, grouped by patient
+ggplot(per_file, aes(peptides, factor(file, rev(file)))) +
+  geom_col(fill = bar_blue, width = 0.6) +
+  geom_text(aes(label = fmt(peptides)), hjust = -0.15, colour = "grey20") +
+  facet_grid(patient ~ ., scales = "free_y", space = "free_y") +
+  scale_x_continuous(labels = fmt, expand = expansion(c(0, 0.14))) +
+  labs(x = "Peptides found", y = NULL) +
+  theme(strip.text.y = element_blank())
+```
+
+```{r tab_searches}
+# The three searches side by side
+gene_n <- uniqueN(known[hit == TRUE, gene_id])
+kable(data.table(
+  Search = c("HBDN206, FragPipe inside LRP2", "HBDN206, DIA-NN library-free", "All three patients, DIA-NN library-free",
+             "  of which pass 1% across all files (used below)"),
+  `Raw files` = c("2", "2", "8", "8"),
+  Peptides = fmt(c(uniqueN(il(frag$Peptide)), uniqueN(rep_one$pep), uniqueN(rep_all$pep), nrow(found)))),
+  caption = tabcap("Searching all three patients tripled the number of peptides.",
+    paste0("Different peptides, I and L treated as the same. First three rows: 1% error rate as applied by each program. ",
+           "Last row: 1% error rate over all eight files together (DIA-NN Global.Q.Value), which is stricter and is used in the rest of ",
+           "this report. These peptides give ", fmt(gene_n), " genes a peptide that belongs to no other known gene. ",
+           "Source: FragPipe peptide.tsv and the two DIA-NN report.tsv files.")), align = "lrr")
+```
+
+# What matched only novel proteins
+
+```{r tab_classes}
+# Found against expected for each class of protein
+show <- merge(summ, expct[, .(class, proteins)], by = "class", all.x = TRUE, sort = FALSE)[match(classes, class)]
+show[, expected := c("", "", sprintf("%.0f-%.0f", e_iso_lo, e_iso_hi), sprintf("%.0f", e_gene))]
+kable(show[, .(`Best-known source of the peptide` = class, `Peptides that could be found` = fmt(searchable),
+               Found = fmt(found), `False hits expected by chance` = c("", sprintf("%.1f", by_chance[-1])),
+               `Expected if like known genes` = expected)],
+  caption = tabcap("Few peptides match only novel proteins, not far above what chance would give.",
+    paste0("All three patients, 1% error rate over all files. A peptide counts as novel only if it is in no GENCODE v44 protein and in no ",
+           "protein predicted from a GENCODE transcript. ", fmt(expct["Novel isoform", proteins]), " novel isoform proteins and ",
+           fmt(expct["Novel gene", proteins]), " novel gene proteins have such a peptide. By chance = 1% of all peptides found, spread evenly over ",
+           "every peptide that could be found. Expected if like known genes = see the next section. Source: DIA-NN report.tsv, database.fasta.")),
+  align = "lrrrr")
+```
+
+The chance estimate is approximate. DIA-NN's own error probabilities for these `r nrow(hits)` peptides add up to only
+`r sprintf("%.1f", sum(hits$pep_best))` false hits, but they are set mostly by known peptides and are likely to be too
+optimistic for novel ones.
+
+# Is so few surprising?
+
+Many real proteins give no peptide, especially when expression is low. To judge what to expect, I measured how
+often peptides of *known* genes were found at each RNA level, and applied those rates to the novel proteins.
+
+```{r fig_rates, fig.height=4, fig.cap=figcap("Peptides from weakly expressed genes are rarely found, and most novel transcripts are weakly expressed.", paste0("Bars: share of possible peptides from known genes that were found, by the gene's RNA level (long-read CPM summed over its transcripts, mean of the three patients). Only peptides belonging to a single GENCODE v44 gene; n = ", fmt(sum(rates$possible)), " possible peptides from ", fmt(sum(rates$genes)), " genes with RNA. Median RNA level: ", sprintf("%.2f", expct["Novel isoform", cpm]), " CPM for novel isoform proteins, ", sprintf("%.2f", expct["Novel gene", cpm]), " CPM for novel gene proteins. Source: DIA-NN report.tsv, LRP2 step M3 CPM table."))}
+# Detection rate of known genes at each RNA level
+ggplot(rates, aes(rate, factor(bin, rev(labs)))) +
+  geom_col(fill = bar_blue, width = 0.6) +
+  geom_text(aes(label = sprintf("%.1f%%", 100 * rate)), hjust = -0.15, colour = "grey20") +
+  scale_x_continuous(labels = function(x) paste0(100 * x, "%"), expand = expansion(c(0, 0.14))) +
+  labs(x = "Possible peptides that were found", y = "RNA level (CPM)")
+```
+
+This gives about `r round(e_iso_hi)` peptides for novel isoforms and `r signif(e_gene, 2)` for novel genes. A second estimate for isoforms, using
+each parent gene's own detection rate and the isoform's share of its RNA, gives about `r round(e_iso_lo)`. All of these
+assume that novel transcripts are translated as well as known ones and that LRP2 predicted the right protein, so they
+are upper guides, not formal tests. Some known genes with little RNA are found because their protein comes
+from other cells or blood plasma, which also pushes the estimates up.
+
+# The `r nrow(hits)` novel-only peptides
+
+```{r fig_hits, fig.height=5, fig.cap=figcap("RNA that could make each peptide is often, but not always, found in the same patients.", paste0("Each row is a peptide that matches only a novel protein, ordered by the number of files it was found in. Blue tiles: patients with at least one long read from any transcript, novel or known, that carries the peptide's sequence in any of its three reading frames; the number is the read count. Black dots: patients in which the peptide was found at a 1% error rate, both within the file and over all files. Three patients, ", nrow(hits), " peptides. Source: DIA-NN report.tsv, LRP2 step M3 count table."))}
+# Tiles show RNA, dots show the peptide, so agreement is a dot on a blue tile
+long[, Peptide := factor(Peptide, rev(hits$Peptide))]
+long[, rna_state := fifelse(reads > 0, "RNA found", "No RNA found")]
+ggplot(long, aes(patient, Peptide)) +
+  geom_tile(aes(fill = rna_state), colour = "white", linewidth = 1.5) +
+  geom_text(aes(label = reads), nudge_x = 0.3, size = 3.6, colour = "grey20") +
+  geom_point(data = long[seen == TRUE], aes(shape = "Peptide found"), size = 3.2, colour = "black") +
+  scale_fill_manual(values = c("RNA found" = "#a9cdf5", "No RNA found" = "#eeeeee")) +
+  scale_shape_manual(values = 16) +
+  labs(x = NULL, y = NULL, fill = NULL, shape = NULL) +
+  theme(panel.grid = element_blank(), legend.position = "top")
+```
+
+```{r tab_hits}
+# One row per peptide with its transcript and match quality. SQANTI names such as
+# novelGene_ENSG00000280018.4_AS are shortened so that the table fits the page
+hits[, locus := fifelse(is.na(gene_name) | gene_name == "NA", sub("::.*", "", isoform_id), gene_name)]
+hits[, locus := sub("^novelGene_(ENSG[0-9]+)\\.[0-9]+_AS$", "opposite \\1", locus)]
+kable(hits[, .(Peptide, Type = sub("Novel ", "", class), `Gene or locus` = locus,
+               Transcript = transcript, Files = files,
+               `Error prob.` = sprintf("%.3f", pep_best), `MS1` = sprintf("%.2f", ms1),
+               `RNA matches` = fifelse(rna_ok, "yes", "no"), `Also in known` = fifelse(known_gene == "", "no", known_gene))],
+  caption = tabcap(sprintf("%d of the %d peptides were found in more than one file.", hits[, sum(files > 1)], nrow(hits)),
+    paste0("All peptides matching only novel proteins at a 1% error rate over all files, three patients. Type = novel isoform of a known gene, or novel gene. Error prob. = DIA-NN's estimate that ",
+           "the best match is wrong (lower is better). MS1 = correlation between the intact peptide signal and its fragments in that match ",
+           "(1 is best, 0 is none). RNA matches = every patient with the peptide also has at least one read that could make it. Also in known = gene whose known transcripts carry the same sequence outside their usual protein. ",
+           "Opposite = on the opposite strand of the named gene. Patients are shown in Figure 3. Source: DIA-NN report.tsv, LRP2 step M3 table.")),
+  align = "llllrrrll")
+```
+
+- **`QPPPGIVNK`** repeats across patients, so it is the peptide most likely to be real, but it cannot tell the novel isoform from the normal
+  *BMP8A* transcript. To confirm the peptide itself, check the fragment spectra, look for it in WEHI's Spectronaut results, or compare it with a
+  synthetic peptide.
+- **`MIISINAEK`** cannot be tied to our transcript. The predicted protein matches the LINE-1 ORF2 protein (UniProt O00370) at
+  `r l1_same` of `r nchar(q)` positions, and LINE-1 has many copies in the genome.
+- **`LQPSPVFCPK`**, the weak hit from the HBDN206-only search, was seen again only in HBDN206 and
+  `r if (il("LQPSPVFCPK") %in% found$p) "passes" else "does not pass"` the 1% error rate over all files.
+
+# Limits
+
+- **The database is narrow.** LRP2 removes most novel gene transcripts as unlikely to code for protein. Proteins from
+  those transcripts were never searched. WEHI's GenomeProt search is expected to keep many of them.
+- **"Novel only" refers to predicted proteins.** LRP2 predicts one protein per transcript. Known transcripts may carry the same sequence in another
+  frame or after the stop codon, as shown for the peptides above. Other places in the genome were not searched.
+- **RNA absence is weak evidence.** Most of these transcripts have few reads, so a patient without reads may still express them.
+- **Patients are uneven.** HBDN206 contributes `r fmt(per_pat[patient == "HBDN206", peptides])` peptides, against
+  `r fmt(per_pat[patient == "HBDN474", peptides])` for HBDN474 and `r fmt(per_pat[patient == "HBDN557", peptides])` for HBDN557.
+- **WEHI's novel peptides have not been compared yet.** That needs their peptide list and GenomeProt database.
+
+# Session
+
+```{r session}
+# Record package versions
+sessionInfo()
+```

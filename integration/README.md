@@ -27,14 +27,17 @@ A donor sequenced in several runs may have `use = yes` in one run only.
 |---|---|
 | `00.config.R` | settings, donor list, colours, checks; used by every step |
 | `01.extract_run.R` | takes RNA, protein and annotation from one run |
-| `02.integrate_rna.R` | merges all cells; Harmony on run; UMAP |
+| `02.integrate_rna.R` | merges all cells; Harmony on run and donor; UMAP; clusters |
 | `03.joint_dsb.R` | protein normalisation over all runs, with two background versions |
 | `04.stem_progenitor.R` | separate map and clusters of stem/progenitor cells |
 | `05.finalise.R` | the one object, plus small tables for the report |
-| `06.integration_report.Rmd` | the report |
+| `06.copy_number.R` | which donors' cancer and normal cells separate; subclones; where normal cells sit |
+| `07.biotin.R` | biotin (surface sugars): groups, genes, pathways, antibodies |
+| `08.integration_report.Rmd` | the report |
+| `tune_maps.R`, `submit_tuning.sh` | by hand: scores map settings when runs are added |
 | `render_report.R`, `submit_integration.sh` | render the report; submit everything |
 
-To change only the report, edit the `.Rmd` and run `START_AT=06 bash submit_integration.sh`.
+To change only the report, edit the `.Rmd` and run `START_AT=08 bash submit_integration.sh`.
 
 ## Results
 

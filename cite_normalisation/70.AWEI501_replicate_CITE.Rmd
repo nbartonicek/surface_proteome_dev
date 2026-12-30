@@ -10,11 +10,11 @@ output:
     theme: flatly
     self_contained: true
 params:
-  results_nf: "../results_nf"
-  out_dir: "../results/AWEI501_replicate_CITE"
-  annot_dir: "../annotation"
+  results_nf: "../../results_nf"
+  out_dir: "../../results/AWEI501_replicate_CITE"
+  annot_dir: "../../annotation"
   # Anchor coefficients (offset a, gain b per run x protein) fitted in 36.1.
-  anchor_csv: "../results/DSB_normalisation_LK1-8/tables/anchor_coefficients_run_protein.csv"
+  anchor_csv: "../../results/DSB_normalisation_LK1-8/tables/anchor_coefficients_run_protein.csv"
   # The three copies of the same sample. LK5 is the copy kept in the cohort;
   # in LK1 the sample was called HBDN501-KMT2A.
   copies: !r list(c(run = "LK1", donor = "HBDN501-KMT2A", run_folder = "260522_VH01624_461_222JLJVNX"),

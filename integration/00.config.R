@@ -19,7 +19,7 @@
 # Every package used by any step is checked here, so a missing one stops the
 # first job within seconds instead of the last one after hours. dplyr and
 # purrr are attached last because other packages mask their functions.
-NEEDED <- c("Seurat", "SeuratObject", "harmony", "dsb", "Matrix", "data.table", "edgeR", "limma", "RANN",
+NEEDED <- c("Seurat", "SeuratObject", "harmony", "dsb", "Matrix", "data.table", "edgeR", "limma", "RANN", "bluster",
             "scattermore", "ComplexHeatmap", "circlize", "DT", "patchwork", "ggrepel", "RColorBrewer", "scales",
             "rmarkdown", "knitr", "htmltools", "ggplot2", "tibble", "tidyr", "stringr", "purrr", "dplyr")
 absent <- NEEDED[!vapply(NEEDED, requireNamespace, logical(1), quietly = TRUE)]
@@ -28,9 +28,12 @@ suppressPackageStartupMessages({
   library(Matrix); library(ggplot2); library(tibble); library(tidyr); library(stringr); library(purrr); library(dplyr)
 })
 
-# Analysis settings. Embedding values are those of scripts 32.1 and 44.1.
+# Analysis settings. The map settings were chosen with tune_maps.R (scores in
+# tables/map_scores_*.csv): Harmony on run and donor with lambda 5, the
+# strength script 44b recommended, 20 dimensions, resolution 0.4.
 CFG <- list(
-  seed = 1234, n_hvg = 2000, n_pcs = 50, n_dims = 30, stem_resolution = 0.8,
+  seed = 1234, n_hvg = 2000, n_pcs = 50, n_dims = 20, harmony_vars = c("run", "donor"), harmony_theta = 2, harmony_lambda = 5,
+  map_resolution = 0.4, stem_resolution = 0.4,
   min_cells_pseudobulk = 50,          # stem cells a donor needs for RNA testing (script 45)
   min_cells_protein = 20,             # cells per donor x cell type for a protein median (script 36.1)
   fdr = 0.05, logfc = 1,
@@ -90,7 +93,7 @@ DONORS <- donors$donor
 # Fingerprint of runs, donors and settings. Each step stores it and the next
 # step checks it, so results from different donor lists cannot be mixed.
 SIGNATURE <- list(runs = RUNS, donors = sort(paste(donors$run, donors$donor)), max_cells = MAX_CELLS,
-                  embedding = CFG[c("seed", "n_hvg", "n_pcs", "n_dims", "stem_resolution")])
+                  embedding = CFG[c("seed", "n_hvg", "n_pcs", "n_dims", "harmony_vars", "harmony_theta", "harmony_lambda", "map_resolution", "stem_resolution")])
 check_signature <- function(x, what) {
   if (!identical(x, SIGNATURE)) stop(what, " was made with other runs, donors or settings. Re-run that step.")
 }
@@ -123,6 +126,48 @@ load_run <- function(r) {
   if (MAX_CELLS > 0 && length(keep) > MAX_CELLS) { set.seed(CFG$seed); keep <- sort(sample(keep, MAX_CELLS)) }
   x$md <- x$md[keep, ]; x$rna <- x$rna[, keep]; x$dsb_run <- x$dsb_run[, keep]
   x
+}
+
+# The map recipe shared by steps 02 and 04: consensus genes, PCA, Harmony,
+# UMAP, clusters. scale.data is dropped after PCA: it is the largest object in
+# memory and nothing later needs it (hence project.dim = FALSE).
+make_map <- function(obj, cluster_name, resolution) {
+  k <- length(CFG$harmony_vars)
+  obj <- Seurat::NormalizeData(obj, verbose = FALSE)
+  SeuratObject::VariableFeatures(obj) <- consensus_hvg(SeuratObject::LayerData(obj, assay = "RNA", layer = "counts"), obj$run)
+  obj <- Seurat::ScaleData(obj, features = SeuratObject::VariableFeatures(obj), verbose = FALSE)
+  obj <- Seurat::RunPCA(obj, npcs = CFG$n_pcs, verbose = FALSE)
+  obj[["RNA"]]$scale.data <- NULL; invisible(gc())
+  obj <- harmony::RunHarmony(obj, group.by.vars = CFG$harmony_vars, theta = rep(CFG$harmony_theta, k), lambda = rep(CFG$harmony_lambda, k),
+                             reduction.use = "pca", reduction.save = "harmony", project.dim = FALSE, verbose = FALSE)
+  obj <- Seurat::RunUMAP(obj, reduction = "harmony", dims = 1:CFG$n_dims, reduction.name = "umap", verbose = FALSE)
+  obj <- Seurat::FindNeighbors(obj, reduction = "harmony", dims = 1:CFG$n_dims, verbose = FALSE)
+  Seurat::FindClusters(obj, resolution = resolution, cluster.name = cluster_name, verbose = FALSE)
+}
+# How well each cluster holds together, in the Harmony space (UMAP distances
+# mislead): silhouette (-1 to 1) and the share of neighbours in the cluster.
+cluster_quality <- function(obj, cluster_name) {
+  e <- SeuratObject::Embeddings(obj, "harmony")[, 1:CFG$n_dims]; cl <- factor(obj[[cluster_name]][, 1])
+  tibble(cluster = as.character(cl), donor = obj$donor, silhouette = bluster::approxSilhouette(e, cl)$width, purity = bluster::neighborPurity(e, cl)$purity) %>%
+    group_by(cluster) %>% summarise(cells = n(), silhouette = mean(silhouette), purity = mean(purity), largest_donor = names(which.max(table(donor))), pct_largest_donor = 100 * max(table(donor)) / n(), .groups = "drop") %>% arrange(as.integer(cluster))
+}
+
+# Genes that vary for reasons other than cell identity: ribosomal and
+# mitochondrial, antibody and T-cell receptor segments, haemoglobin (leaks
+# between droplets), sex, stress from handling, cell cycle, unnamed loci.
+nuisance_genes <- function(g) unique(c(
+  grep("^MT-|^RP[SL][0-9]|^IG[HKL][VDJCGAM]|^TR[ABGD][VDJ]|^HB[ABDEGMQZ]|^HSP|^DNAJ|^FOS|^JUN|^ENSG|^A[CLFPJ][0-9]{5,}|^LINC", g, value = TRUE),
+  intersect(g, c("XIST", "TSIX", "RPS4Y1", "DDX3Y", "UTY", "KDM5D", "EIF1AY", "USP9Y", "ZFY", "TTTY14", "NLGN4Y", "PRKY", "TXLNGY", "MALAT1", "NEAT1", "MKI67",
+                 unlist(Seurat::cc.genes.updated.2019)))))
+# Variable genes chosen per run and kept if variable in most runs, so one run
+# or one patient cannot supply them. Nuisance genes are left out.
+consensus_hvg <- function(counts, run, n = CFG$n_hvg) {
+  g  <- rownames(counts)
+  rk <- vapply(split(seq_along(run), run), function(i) {
+    f <- Seurat::VariableFeatures(Seurat::FindVariableFeatures(SeuratObject::CreateSeuratObject(counts[, i]), nfeatures = 3000, verbose = FALSE))
+    r <- rep(3001, length(g)); r[match(f, g)] <- seq_along(f); r }, numeric(length(g)))
+  ok <- which(!g %in% nuisance_genes(g))
+  g[ok[order(-rowSums(rk[ok, ] <= 3000), apply(rk[ok, ], 1, median))][seq_len(n)]]
 }
 
 # Shared cell-type palette and lineage grouping (Stromal present and grey).
