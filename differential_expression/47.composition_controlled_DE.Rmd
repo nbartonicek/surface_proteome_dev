@@ -1,0 +1,372 @@
+---
+title: "AML vs normal DE controlled for cell-type composition"
+subtitle: "Stem/progenitor compartment: per-cell-type pseudobulk, joint within-state model, composition-matched subsampling"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  sp_cache: "../../results/stem_progenitor_umap/cache"
+  de_cache: "../../results/cancer_vs_normal_DE/cache"
+  out_dir: "../../results/composition_controlled_DE"
+  # Minimum cells for a donor x cell-type pseudobulk to be used (parts 1-2).
+  # Lower than script 45's per-donor 50, because the normals have very few
+  # cells per cell type; small pseudobulks are down-weighted in part 2.
+  min_cells_ct: 10
+  # A cell type is tested on its own (part 1) only with at least this many
+  # normal and AML donors passing min_cells_ct.
+  min_normals: 2
+  min_aml: 3
+  # Part 3: cell types the subsampling matches on, and the target ratios.
+  # target_ratios NULL = average of the normal donors' own mixes over these
+  # types (each normal donor weighted equally, so HBDN557's ~4,400 HSC MPP
+  # cells do not set the target alone). Give a named vector to override,
+  # e.g. c("HSC MPP" = 0.4, "LMPP" = 0.2, "Early GMP" = 0.2, "MEP" = 0.2).
+  # Late GMP is left out: HBDN557 has 1 Late GMP cell, so matching on it
+  # caps that donor at a handful of cells and removes the main normal donor.
+  match_types: !r c("HSC MPP", "LMPP", "Early GMP", "MEP")
+  target_ratios: NULL
+  min_matched_cells: 50
+  n_iter: 20
+  fdr_cutoff: 0.05
+  logfc_cutoff: 1
+---
+
+```{r setup, include=FALSE}
+# Figures as PNG in the HTML plus a PDF copy with prefix "47_".
+PDF_DIR <- "../../results/figures/pdfs"
+dir.create(PDF_DIR, recursive = TRUE, showWarnings = FALSE)
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 7, dev = c("png", "pdf"), dpi = 150,
+                      fig.path = file.path(PDF_DIR, "47_"))
+
+# Packages: edgeR for parts 1 and 3, limma (voom + duplicateCorrelation)
+# for the joint model in part 2, ComplexHeatmap for the summary heatmap.
+suppressPackageStartupMessages({
+  library(Seurat); library(SeuratObject); library(Matrix); library(edgeR); library(limma)
+  library(dplyr); library(tidyr); library(tibble); library(stringr); library(purrr)
+  library(ggplot2); library(scales); library(DT); library(patchwork); library(ggrepel)
+  library(ComplexHeatmap)
+})
+set.seed(1234)
+theme_set(theme_bw(base_size = 12))
+
+# Output folders.
+OUT_DIR <- params$out_dir; TAB_DIR <- file.path(OUT_DIR, "tables"); CACHE_DIR <- file.path(OUT_DIR, "cache")
+for (d in c(OUT_DIR, TAB_DIR, CACHE_DIR)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+# Shared bespoke cell type palette (Stromal = grey25).
+source("../lab_archives/7.Benchmarking-cell_type_annotation/00.celltype_palette.R")
+cat_cols <- c(Cancer = "#E31A1C", Normal = "#2171B5")
+
+# Same unannotated-gene regex as scripts 40 and 45.
+UNANNOTATED <- "^(ENSG|AC[0-9]+[.]|AL[0-9]+[.]|AP[0-9]+[.]|LINC[0-9]|RP[0-9]+-|MIR[0-9]|SNOR[AD]|Z[0-9]{5}[.]|[A-Z]+[0-9]+[.][0-9]+$)"
+# Significance rule used throughout, identical to script 45.
+is_sig <- function(d, fdr = "FDR", lfc = "logFC") d$gene[d[[fdr]] < params$fdr_cutoff & abs(d[[lfc]]) >= params$logfc_cutoff]
+```
+
+# Aim
+
+Script 45 compares AML with normal on one pseudobulk per donor, summing all of a
+donor's stem/progenitor cells. If AML and normal donors have different cell-type
+mixes, a gene can look "differentially expressed" only because one side has more of
+a cell type that expresses it. This report asks whether script 45's AML vs normal
+differences hold **within** cell types, in three ways:
+
+1. **Per-cell-type pseudobulk:** AML vs normal tested separately inside each cell
+   type.
+2. **Joint within-state model:** all donor x cell-type pseudobulks in one model,
+   `~ cell type + AML/normal`, with donor as a blocking factor. The AML effect is
+   estimated within cell types and pooled across them.
+3. **Composition-matched subsampling:** every donor is subsampled to the same
+   cell-type ratios, then script 45's donor-level test is repeated many times with
+   different random draws.
+
+A gene that stays significant here is unlikely to be a composition effect.
+
+# Conclusions
+
+*To be filled in once the results have been reviewed.*
+
+# Inputs: cells per donor and cell type
+
+```{r inputs}
+# Script 44's stem/progenitor object (raw counts) and per-cell table; the
+# main pooled result from script 45 for comparison.
+obj <- readRDS(file.path(params$sp_cache, "stem_progenitor_harmony.rds"))
+um  <- readRDS(file.path(params$sp_cache, "stem_progenitor_umap_cells.rds")) %>%
+  mutate(donor = as.character(donor), celltype = as.character(celltype))
+donor_order <- readRDS(file.path(params$sp_cache, "cohort_donor_meta.rds"))$donor_order
+de_main <- readRDS(file.path(params$de_cache, "pseudobulk_rna_DE.rds"))[["All AML vs Normal"]]
+main_hits <- is_sig(de_main)
+counts_all <- LayerData(obj, assay = "RNA", layer = "counts")
+counts_all <- counts_all[!grepl(UNANNOTATED, rownames(counts_all)), um$cell]
+rm(obj); invisible(gc(verbose = FALSE))
+
+# Cells per donor x cell type; the table that limits everything below.
+n_ct <- um %>% count(donor, celltype, category, name = "n_cells")
+n_ct %>% select(-category) %>% pivot_wider(names_from = celltype, values_from = n_cells, values_fill = 0) %>%
+  mutate(donor = factor(donor, levels = donor_order)) %>% arrange(donor) %>%
+  knitr::kable(caption = "Stem/progenitor cells per donor and cell type")
+```
+
+```{r pseudobulk-ct}
+# One pseudobulk per donor x cell type: raw counts summed with a sparse
+# indicator matrix (same approach as script 45, one level finer).
+key <- factor(paste(um$donor, um$celltype, sep = "||"))
+pb_ct <- as.matrix(counts_all %*% Matrix::sparse.model.matrix(~ 0 + key))
+colnames(pb_ct) <- sub("^key", "", colnames(pb_ct))
+ct_meta <- tibble(sample = colnames(pb_ct)) %>% separate(sample, c("donor", "celltype"), sep = "\\|\\|", remove = FALSE) %>%
+  left_join(n_ct, by = c("donor", "celltype")) %>%
+  left_join(um %>% distinct(donor, genotype_group, run), by = "donor")
+stopifnot(identical(ct_meta$sample, colnames(pb_ct)), !anyNA(ct_meta$category))
+
+# Donors per cell type passing min_cells_ct, by category: decides which
+# cell types can be tested on their own.
+elig <- ct_meta %>% filter(n_cells >= params$min_cells_ct) %>% group_by(celltype) %>%
+  summarise(normal_donors = sum(category == "Normal"), AML_donors = sum(category == "Cancer"),
+            normals = paste(donor[category == "Normal"], collapse = ", "), .groups = "drop") %>%
+  mutate(tested = normal_donors >= params$min_normals & AML_donors >= params$min_aml) %>%
+  arrange(desc(tested), desc(normal_donors))
+knitr::kable(elig, caption = sprintf("Donors with >= %d cells per cell type; tested = at least %d normal and %d AML donors",
+                                     params$min_cells_ct, params$min_normals, params$min_aml))
+TEST_TYPES <- elig$celltype[elig$tested]
+```
+
+# 1. Per-cell-type pseudobulk
+
+Each tested cell type gets its own edgeR quasi-likelihood test, `~ AML/normal`, with
+one pseudobulk per donor that has at least `r params$min_cells_ct` cells of that type.
+With 2-4 normal donors per cell type, power is low: a gene can be a real
+within-state change and still miss significance here. The **direction and size**
+of the effect, compared with script 45, are as informative as the significance call.
+
+```{r per-ct-de}
+# edgeR QL per cell type, the same settings as script 45 (filterByExpr,
+# TMM, robust QL fit).
+per_ct <- map(set_names(TEST_TYPES), function(ct) {
+  m <- ct_meta %>% filter(celltype == ct, n_cells >= params$min_cells_ct) %>%
+    mutate(category = factor(category, levels = c("Normal", "Cancer")))
+  y <- DGEList(pb_ct[, m$sample, drop = FALSE])
+  y <- y[filterByExpr(y, group = m$category), , keep.lib.sizes = FALSE]; y <- calcNormFactors(y)
+  design <- model.matrix(~ category, m); y <- estimateDisp(y, design)
+  topTags(glmQLFTest(glmQLFit(y, design, robust = TRUE), coef = "categoryCancer"), n = Inf)$table %>%
+    rownames_to_column("gene") %>% mutate(celltype = ct)
+})
+iwalk(per_ct, ~ write.csv(.x, file.path(TAB_DIR, sprintf("per_celltype_DE_%s.csv", str_replace_all(.y, "[^A-Za-z0-9]+", "_"))), row.names = FALSE))
+saveRDS(per_ct, file.path(CACHE_DIR, "per_celltype_DE.rds"))
+
+# Per cell type: significant genes, and how script 45's pooled hits behave
+# inside that cell type (tested, same direction, also significant).
+knitr::kable(imap_dfr(per_ct, function(d, ct) {
+  s <- is_sig(d); mh <- d %>% filter(gene %in% main_hits) %>% left_join(de_main %>% select(gene, logFC_main = logFC), by = "gene")
+  tibble(celltype = ct, normal_donors = elig$normal_donors[elig$celltype == ct], AML_donors = elig$AML_donors[elig$celltype == ct],
+         significant = length(s), up_in_AML = sum(d$logFC[d$gene %in% s] > 0),
+         main_hits_tested = nrow(mh), main_hits_same_direction = sum(sign(mh$logFC) == sign(mh$logFC_main)),
+         main_hits_significant_here = sum(mh$gene %in% s))
+}), caption = sprintf("Per cell type; 'main hits' = the %d genes significant in script 45's pooled contrast", length(main_hits)))
+```
+
+```{r per-ct-logfc, fig.height=7, fig.width=13}
+# Script 45's pooled log2FC against each cell type's own log2FC, for all
+# genes tested in both. Agreement along the diagonal means the pooled
+# difference is also present within that cell type; script 45's hits are
+# highlighted.
+sc_ct <- imap_dfr(per_ct, ~ .x %>% select(gene, logFC_ct = logFC) %>% mutate(celltype = .y)) %>%
+  inner_join(de_main %>% select(gene, logFC_main = logFC), by = "gene") %>% mutate(main_hit = gene %in% main_hits)
+r_lab <- sc_ct %>% group_by(celltype) %>% summarise(r = cor(logFC_main, logFC_ct), r_hits = cor(logFC_main[main_hit], logFC_ct[main_hit]), .groups = "drop") %>%
+  mutate(lab = sprintf("r all = %.2f\nr hits = %.2f", r, r_hits))
+ggplot(sc_ct %>% arrange(main_hit), aes(logFC_main, logFC_ct)) + geom_point(aes(colour = main_hit), size = 0.5, alpha = 0.6) +
+  geom_abline(linetype = 3) + geom_hline(yintercept = 0, colour = "grey60") + geom_vline(xintercept = 0, colour = "grey60") +
+  geom_text(data = r_lab, aes(x = -Inf, y = Inf, label = lab), hjust = -0.1, vjust = 1.2, size = 3.2, inherit.aes = FALSE) +
+  facet_wrap(~ celltype, nrow = 1) + scale_colour_manual(values = c(`TRUE` = "firebrick3", `FALSE` = "grey75"), name = "script 45 hit") +
+  labs(x = "log2FC, script 45 (all cells per donor)", y = "log2FC within cell type", title = "Pooled vs within-cell-type AML effects")
+```
+
+# 2. Joint within-state model
+
+All donor x cell-type pseudobulks with at least `r params$min_cells_ct` cells, from the
+cell types tested in part 1, go into one model:
+
+`expression ~ cell type + AML/normal`, with donor as a blocking factor.
+
+- **cell type** absorbs every expression difference between cell types, so
+  composition cannot create an AML effect;
+- the **AML/normal** coefficient is the AML shift *within* cell types, pooled across
+  them, so each normal donor contributes through every cell type it has cells in;
+- **donor blocking** (`duplicateCorrelation`) accounts for several pseudobulks coming
+  from the same patient, so a donor is not counted as several independent replicates;
+- **sample quality weights** (`voomWithQualityWeights`) down-weight noisy pseudobulks
+  built from few cells.
+
+```{r joint-model}
+# limma-voom with quality weights and donor blocking, run twice so the
+# weights and the within-donor correlation are estimated jointly (the
+# standard two-pass voom + duplicateCorrelation recipe).
+jm <- ct_meta %>% filter(celltype %in% TEST_TYPES, n_cells >= params$min_cells_ct) %>%
+  mutate(category = factor(category, levels = c("Normal", "Cancer")), celltype = factor(celltype))
+design_j <- model.matrix(~ celltype + category, jm)
+y_j <- DGEList(pb_ct[, jm$sample]); y_j <- y_j[filterByExpr(y_j, design = design_j), , keep.lib.sizes = FALSE]; y_j <- calcNormFactors(y_j)
+v <- voomWithQualityWeights(y_j, design_j)
+dc <- duplicateCorrelation(v, design_j, block = jm$donor)
+v <- voomWithQualityWeights(y_j, design_j, block = jm$donor, correlation = dc$consensus)
+dc <- duplicateCorrelation(v, design_j, block = jm$donor)
+fit_j <- eBayes(lmFit(v, design_j, block = jm$donor, correlation = dc$consensus), robust = TRUE)
+de_joint <- topTable(fit_j, coef = "categoryCancer", number = Inf) %>% rownames_to_column("gene") %>% rename(FDR = adj.P.Val)
+write.csv(de_joint, file.path(TAB_DIR, "joint_within_state_DE.csv"), row.names = FALSE)
+saveRDS(de_joint, file.path(CACHE_DIR, "joint_within_state_DE.rds"))
+
+s_j <- is_sig(de_joint)
+cat(sprintf("%d pseudobulks (%d donors, %d cell types); within-donor correlation %.2f\n%d genes tested; significant: %d (%d up in AML); %d of script 45's %d hits significant here, %d of them in the same direction\n",
+            nrow(jm), n_distinct(jm$donor), n_distinct(jm$celltype), dc$consensus, nrow(de_joint), length(s_j),
+            sum(de_joint$logFC[de_joint$gene %in% s_j] > 0), length(intersect(s_j, main_hits)), length(main_hits),
+            sum(sign(de_joint$logFC[match(intersect(s_j, main_hits), de_joint$gene)]) == sign(de_main$logFC[match(intersect(s_j, main_hits), de_main$gene)]))))
+```
+
+```{r joint-plots, fig.height=6, fig.width=14}
+# Left: volcano of the within-state AML effect. Right: within-state log2FC
+# against script 45's pooled log2FC.
+d_j <- de_joint %>% mutate(sig = case_when(gene %in% s_j & logFC > 0 ~ "up in AML", gene %in% s_j ~ "down in AML", TRUE ~ "ns"))
+p_vol <- ggplot(d_j, aes(logFC, -log10(FDR), colour = sig)) + geom_point(size = 0.7, alpha = 0.7) +
+  geom_text_repel(data = d_j %>% filter(sig != "ns") %>% group_by(sig) %>% slice_min(FDR, n = 12, with_ties = FALSE) %>% ungroup(),
+                  aes(label = gene), size = 3, max.overlaps = 60, colour = "black") +
+  scale_colour_manual(values = c(`up in AML` = "firebrick3", `down in AML` = "steelblue4", ns = "grey70")) +
+  geom_vline(xintercept = c(-1, 1) * params$logfc_cutoff, linetype = 3) + geom_hline(yintercept = -log10(params$fdr_cutoff), linetype = 3) +
+  labs(x = "log2FC within cell types (AML / normal)", y = "-log10 FDR", colour = NULL, title = "Joint within-state model")
+cmp_j <- inner_join(de_main %>% select(gene, logFC_main = logFC), de_joint %>% select(gene, logFC_joint = logFC), by = "gene") %>%
+  mutate(sig = case_when(gene %in% main_hits & gene %in% s_j ~ "both", gene %in% main_hits ~ "script 45 only", gene %in% s_j ~ "within-state only", TRUE ~ "neither"))
+p_cmp <- ggplot(cmp_j %>% arrange(sig != "neither"), aes(logFC_main, logFC_joint, colour = sig)) + geom_point(size = 0.6, alpha = 0.7) +
+  geom_abline(linetype = 3) + scale_colour_manual(values = c(both = "firebrick3", `script 45 only` = "steelblue4", `within-state only` = "darkorange", neither = "grey80")) +
+  labs(x = "log2FC, script 45 (all cells per donor)", y = "log2FC, within cell types", colour = NULL, title = "Pooled vs within-state",
+       subtitle = sprintf("Pearson r = %.2f over %s genes", cor(cmp_j$logFC_main, cmp_j$logFC_joint), comma(nrow(cmp_j))))
+p_vol + p_cmp
+```
+
+# 3. Composition-matched subsampling
+
+Every donor is subsampled to the same cell-type ratios over
+`r paste(params$match_types, collapse = ", ")`. Cells of other types are left out. Each
+donor gets the largest sample its scarcest cell type allows, and donors that cannot
+reach `r params$min_matched_cells` matched cells are dropped. Script 45's donor-level
+edgeR test is then run on the matched pseudobulks, repeated `r params$n_iter` times
+with different random draws.
+
+```{r target-ratios}
+# Target ratios: from params, or the mean of the normal donors' own mixes
+# over match_types (each normal donor weighted equally; donors with no cells
+# in these types are skipped).
+mix <- n_ct %>% filter(celltype %in% params$match_types) %>% group_by(donor, category) %>%
+  mutate(p = n_cells / sum(n_cells)) %>% ungroup() %>% select(donor, category, celltype, n_cells, p) %>%
+  complete(nesting(donor, category), celltype = params$match_types, fill = list(n_cells = 0L, p = 0))
+target <- if (is.null(params$target_ratios)) {
+  mix %>% filter(category == "Normal") %>% group_by(celltype) %>% summarise(p = mean(p), .groups = "drop") %>% { setNames(.$p, .$celltype) }
+} else params$target_ratios
+stopifnot(setequal(names(target), params$match_types), abs(sum(target) - 1) < 1e-6)
+knitr::kable(tibble(celltype = names(target), target_pct = round(100 * target, 1)),
+             caption = if (is.null(params$target_ratios)) "Target mix: mean of the normal donors' own mixes" else "Target mix: set in params")
+
+# Each donor's achievable matched size: the largest N with N * p_k cells of
+# every type k available, i.e. min over k of n_k / p_k.
+size_tbl <- mix %>% group_by(donor, category) %>%
+  summarise(matched_cells = floor(min(n_cells / target[celltype])), limiting_type = celltype[which.min(n_cells / target[celltype])], .groups = "drop") %>%
+  mutate(used = matched_cells >= params$min_matched_cells, donor = factor(donor, levels = donor_order)) %>% arrange(donor)
+knitr::kable(size_tbl, caption = sprintf("Matched sample size per donor; used = at least %d matched cells", params$min_matched_cells))
+sub_donors <- as.character(size_tbl$donor[size_tbl$used])
+n_norm_sub <- sum(size_tbl$used & size_tbl$category == "Normal"); n_aml_sub <- sum(size_tbl$used & size_tbl$category == "Cancer")
+RUN_SUBSAMPLE <- n_norm_sub >= params$min_normals && n_aml_sub >= params$min_aml
+if (!RUN_SUBSAMPLE) cat(sprintf("Only %d normal and %d AML donors reach %d matched cells - fewer than the %d/%d required, so part 3 is skipped. Lower min_matched_cells or change match_types/target_ratios.\n",
+                                n_norm_sub, n_aml_sub, params$min_matched_cells, params$min_normals, params$min_aml))
+```
+
+```{r subsample-de, eval=RUN_SUBSAMPLE}
+# n_iter random draws; in each, every used donor contributes round(N * p_k)
+# cells of each type, the cells are summed into one pseudobulk per donor,
+# and the script 45 edgeR QL test (~ category) is run. Cached.
+SUB_PATH <- file.path(CACHE_DIR, "subsample_DE.rds")
+sub_meta <- size_tbl %>% filter(used) %>% mutate(donor = as.character(donor), category = factor(category, levels = c("Normal", "Cancer")))
+cell_pool <- um %>% filter(donor %in% sub_donors, celltype %in% params$match_types) %>% select(cell, donor, celltype)
+if (!file.exists(SUB_PATH)) {
+  sub_res <- map_dfr(seq_len(params$n_iter), function(it) {
+    set.seed(1000 + it)
+    picked <- cell_pool %>% left_join(sub_meta %>% select(donor, matched_cells), by = "donor") %>%
+      group_by(donor, celltype) %>% group_modify(~ slice_sample(.x, n = round(.x$matched_cells[1] * target[.y$celltype]))) %>% ungroup()
+    pb <- as.matrix(counts_all[, picked$cell] %*% Matrix::sparse.model.matrix(~ 0 + d, data.frame(d = factor(picked$donor, levels = sub_meta$donor))))
+    colnames(pb) <- sub_meta$donor
+    y <- DGEList(pb); design <- model.matrix(~ category, sub_meta)
+    y <- y[filterByExpr(y, group = sub_meta$category), , keep.lib.sizes = FALSE]; y <- calcNormFactors(y); y <- estimateDisp(y, design)
+    topTags(glmQLFTest(glmQLFit(y, design, robust = TRUE), coef = "categoryCancer"), n = Inf)$table %>%
+      rownames_to_column("gene") %>% select(gene, logFC, FDR) %>% mutate(iter = it)
+  })
+  saveRDS(sub_res, SUB_PATH)
+}
+sub_res <- readRDS(SUB_PATH)
+
+# Per gene: how often it is significant across draws, and its median
+# log2FC. "Stable" = significant in at least 80% of draws.
+sub_sum <- sub_res %>% group_by(gene) %>%
+  summarise(n_tested = n(), sig_freq = mean(FDR < params$fdr_cutoff & abs(logFC) >= params$logfc_cutoff),
+            median_logFC = median(logFC), .groups = "drop") %>% arrange(desc(sig_freq))
+write.csv(sub_sum, file.path(TAB_DIR, "subsample_DE_summary.csv"), row.names = FALSE)
+s_sub <- sub_sum$gene[sub_sum$sig_freq >= 0.8]
+cat(sprintf("%d normal and %d AML donors, %d draws: %d genes significant in >= 80%% of draws (%d up in AML); %d of script 45's %d hits among them\n",
+            n_norm_sub, n_aml_sub, params$n_iter, length(s_sub), sum(sub_sum$median_logFC[sub_sum$gene %in% s_sub] > 0),
+            length(intersect(s_sub, main_hits)), length(main_hits)))
+```
+
+```{r subsample-plots, eval=RUN_SUBSAMPLE, fig.height=6, fig.width=14}
+# Left: script 45's hits by how often they stay significant after
+# composition matching. Right: matched median log2FC against script 45's.
+p_freq <- sub_sum %>% filter(gene %in% main_hits) %>% left_join(de_main %>% select(gene, logFC_main = logFC), by = "gene") %>%
+  mutate(direction = ifelse(logFC_main > 0, "up in AML (script 45)", "down in AML (script 45)")) %>%
+  ggplot(aes(sig_freq)) + geom_histogram(binwidth = 0.1, boundary = 0, fill = "grey40") + facet_wrap(~ direction) +
+  labs(x = "fraction of draws significant", y = "script 45 hits", title = "Do script 45's hits survive composition matching?")
+cmp_s <- inner_join(de_main %>% select(gene, logFC_main = logFC), sub_sum %>% select(gene, median_logFC), by = "gene") %>%
+  mutate(main_hit = gene %in% main_hits)
+p_cmp_s <- ggplot(cmp_s %>% arrange(main_hit), aes(logFC_main, median_logFC, colour = main_hit)) + geom_point(size = 0.5, alpha = 0.6) +
+  geom_abline(linetype = 3) + scale_colour_manual(values = c(`TRUE` = "firebrick3", `FALSE` = "grey75"), name = "script 45 hit") +
+  labs(x = "log2FC, script 45", y = "median log2FC, composition-matched", title = "Pooled vs composition-matched",
+       subtitle = sprintf("Pearson r = %.2f", cor(cmp_s$logFC_main, cmp_s$median_logFC)))
+p_freq + p_cmp_s
+```
+
+# Summary: script 45's hits under composition control
+
+```{r summary-table}
+# One row per script 45 hit: its pooled effect, the within-state effect
+# (joint model), the per-cell-type effects, and the subsampling stability.
+# 'within-state' = significant in the joint model in the same direction.
+per_ct_wide <- imap_dfr(per_ct, ~ .x %>% filter(gene %in% main_hits) %>% transmute(gene, celltype = .y, logFC = round(logFC, 2))) %>%
+  pivot_wider(names_from = celltype, values_from = logFC, names_prefix = "logFC_")
+summ <- de_main %>% filter(gene %in% main_hits) %>% transmute(gene, logFC_main = round(logFC, 2)) %>%
+  left_join(de_joint %>% transmute(gene, logFC_joint = round(logFC, 2), FDR_joint = signif(FDR, 3)), by = "gene") %>%
+  left_join(per_ct_wide, by = "gene")
+if (RUN_SUBSAMPLE) summ <- summ %>% left_join(sub_sum %>% transmute(gene, subsample_sig_freq = round(sig_freq, 2)), by = "gene")
+summ <- summ %>% mutate(within_state = !is.na(FDR_joint) & FDR_joint < params$fdr_cutoff & abs(logFC_joint) >= params$logfc_cutoff & sign(logFC_joint) == sign(logFC_main)) %>%
+  arrange(desc(within_state), FDR_joint)
+write.csv(summ, file.path(TAB_DIR, "script45_hits_under_composition_control.csv"), row.names = FALSE)
+DT::datatable(summ, rownames = FALSE, options = list(pageLength = 20, scrollX = TRUE),
+              caption = "Script 45 hits: pooled vs within-state (joint), per cell type, and composition-matched stability")
+```
+
+```{r summary-heatmap, fig.height=12, fig.width=9}
+# The same as a heatmap of log2FC: pooled (script 45), within-state (joint),
+# each cell type, and composition-matched median. Grey = not tested.
+hm_cols <- c("logFC_main", "logFC_joint", grep("^logFC_", setdiff(colnames(summ), c("logFC_main", "logFC_joint")), value = TRUE))
+hm <- summ %>% select(gene, all_of(hm_cols))
+if (RUN_SUBSAMPLE) hm <- hm %>% left_join(sub_sum %>% transmute(gene, logFC_matched = median_logFC), by = "gene")
+mat <- hm %>% column_to_rownames("gene") %>% as.matrix()
+colnames(mat) <- colnames(mat) %>% str_remove("^logFC_") %>% recode(main = "script 45 (pooled)", joint = "within-state (joint)", matched = "composition-matched")
+lim <- quantile(abs(mat), 0.95, na.rm = TRUE)
+Heatmap(mat, name = "log2FC\nAML / normal", cluster_columns = FALSE, cluster_rows = TRUE, na_col = "grey90",
+        col = circlize::colorRamp2(c(-lim, 0, lim), c("#2166AC", "white", "#B2182B")), row_names_gp = grid::gpar(fontsize = 6),
+        column_split = c(rep("summary", 2), rep("per cell type", ncol(mat) - 2 - RUN_SUBSAMPLE), rep("matched", RUN_SUBSAMPLE)),
+        row_split = ifelse(summ$within_state, "within-state", "not within-state"),
+        column_title = "Script 45 hits under composition control")
+```
+
+```{r session}
+sessionInfo()
+```

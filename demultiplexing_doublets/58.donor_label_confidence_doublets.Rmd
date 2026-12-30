@@ -1,0 +1,669 @@
+---
+title: "Lineage-discordant HSC-cluster cells: label confidence and per-donor doublet tests"
+subtitle: "AH6248338-FLT3 and HBDN392-MDS, follow-up to report 57"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  # Report 57's outputs: its extract cache (object metadata, RNA for its HVGs
+  # and marker genes, raw counts of the marker genes) and its per-cell groups.
+  extract57: "../../results/cite_hsc_discordant/cache/extract.rds"
+  groups57: "../../results/cite_hsc_discordant/tables/cell_groups.csv"
+  # Script 50's cohort (four-sample exclusion, genotype groups).
+  cohort_md: "../../results/report_261009/cache/cohort_cells_md.rds"
+  # The joint object, read once for the genes report 57 did not extract.
+  joint_cite: "../../results/joint_umap/cache/joint_LK1-6_harmony_CITE_v2.rds"
+  results_nf: "../../results_nf"
+  out_dir: "../../results/donor_label_doublets"
+  # Donors examined in sections 3-5.
+  donors: !r c("AH6248338-FLT3", "HBDN392-MDS")
+  # Genes not in report 57's cache (FLT3 and the pDC / B-lymphoid priming
+  # genes); extracted here.
+  extra_genes: !r c("FLT3", "IRF8", "TCF4", "SPIB", "LILRA4", "IL3RA", "GZMB", "EBF1", "VPREB1", "CEBPA")
+  # Synthetic doublets per donor and partner type.
+  n_synth: 300
+  # A partner pool needs at least this many cells in the donor for synthetic
+  # doublets to be made from it.
+  min_partner: 10
+---
+
+<!--
+# ------------------------------------------------------------------
+# 58.donor_label_confidence_doublets.Rmd
+#
+# Follow-up to report 57. Three questions: (1) is BoneMarrowMap's low label
+# confidence for CLP/MLP/Pre-pDC specific to the discordant cells or to the
+# labels; how does the mapping error compare? (2) are AH6248338-FLT3's
+# HSC-cluster myeloid (3%) and lymphoid (15%) cells doublets, tested within
+# that donor with HSC + monocyte, HSC + T, HSC + B and HSC + NK synthetic
+# doublets; why is lymphoid so much higher than myeloid? (3) why is half of
+# HBDN392-MDS's HSC cluster lymphoid?
+#
+# Reads report 57's caches; the first render also reads the 1.6 GB joint
+# object once (~7 min over the mount) for ten extra genes, then caches them.
+# ------------------------------------------------------------------
+-->
+
+```{r setup, include=FALSE}
+# Chunk defaults: code folded, figures embedded as PNG.
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 6, dev = "png", dpi = 150)
+
+# Packages: Matrix for the sparse RNA, tidyverse for the rest.
+suppressPackageStartupMessages({
+  library(Matrix); library(SeuratObject)
+  library(dplyr); library(tidyr); library(tibble); library(readr); library(purrr); library(stringr)
+  library(ggplot2); library(scales); library(knitr); library(patchwork)
+})
+set.seed(58)
+theme_set(theme_bw(base_size = 12))
+
+OUT_DIR <- params$out_dir; CACHE_DIR <- file.path(OUT_DIR, "cache"); TAB_DIR <- file.path(OUT_DIR, "tables")
+for (d in c(CACHE_DIR, TAB_DIR)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+# Shared bespoke cell-type palette (Stromal grey) and lineage_of().
+source("../lab_archives/7.Benchmarking-cell_type_annotation/00.celltype_palette.R")
+
+# Draws points in random order so no group is systematically painted on top.
+shuffle_rows <- function(d) d[sample.int(nrow(d)), , drop = FALSE]
+```
+
+```{r legends, include=FALSE}
+# Numbered legends in document order; fr()/tr() cross-reference by key and
+# figcap()/tabcap() stop the render if the order drifts.
+LEG <- list()
+FIG_ORDER <- c("conf-box", "dbl-scatter", "dotplot", "composition", "bprot", "adt-box", "adt-umap")
+TAB_ORDER <- c("conf-label", "dbl-metrics", "partners", "corner", "lymph-labels", "hbdn392-hsc", "bprot-n", "c4-comp", "displaced", "run-auroc")
+fr <- function(key) paste("Figure", match(key, FIG_ORDER))
+tr <- function(key) paste("Table", match(key, TAB_ORDER))
+fig_n <- 0; tab_n <- 0
+figcap <- function(key) {
+  fig_n <<- fig_n + 1
+  if (!isTRUE(match(key, FIG_ORDER) == fig_n)) stop("Figure order drifted at ", key)
+  sprintf("**Figure %d.** %s", fig_n, paste(LEG[[key]], collapse = " "))
+}
+tabcap <- function(key) {
+  tab_n <<- tab_n + 1
+  if (!isTRUE(match(key, TAB_ORDER) == tab_n)) stop("Table order drifted at ", key)
+  sprintf("**Table %d.** %s", tab_n, paste(LEG[[key]], collapse = " "))
+}
+EXCL <- paste("script 50 cohort (HBDN498-TP53, AWEI486, MOLM13 and normal-CD34-01 excluded; 19 donors), cells with ADT values;",
+              "groups from report 57 (protein HSC cluster at resolution 0.2 split by RNA lineage)")
+```
+
+**Runs:** LK1-LK6.<br>
+**Data:** report 57's caches and cell groups, script 50's cohort, the joint `_CITE_v2` object
+(ten extra genes), pipeline scDblFinder and demultiplexing tables.<br>
+**Report generated:** `r Sys.Date()` by `58.donor_label_confidence_doublets.Rmd`.
+
+# Aim
+
+Report 57 found RNA-myeloid and RNA-lymphoid cells inside the protein HSC/MPP cluster,
+about half of them from AH6248338-FLT3, and a 50% lymphoid HSC cluster in HBDN392-MDS.
+Here:
+
+1. Is BoneMarrowMap's low label confidence for these cells (CLP, MLP, Pre-pDC) specific to
+   them, or a property of those labels everywhere? How does the mapping error compare?
+2. Are AH6248338-FLT3's HSC-cluster myeloid (3%) and lymphoid (15%) cells doublets, tested
+   within the donor against HSC + monocyte, HSC + T, HSC + B and HSC + NK synthetic doublets?
+   Why is lymphoid so much higher than myeloid?
+3. Why is half of HBDN392-MDS's HSC cluster lymphoid?
+
+# Conclusions
+
+*Draft from the first render (2026-10-21); to be checked.*
+
+- **Label confidence belongs to the label, not the cells.** CLP (median label probability
+  0.67), MLP (0.57) and Pre-pDC (0.73) are low-confidence labels across the whole cohort, and
+  the HSC-cluster cells carrying them score the same. So do the HSC-cluster stem cells' own
+  labels (HSC 0.70, MPP-MyLy 0.57). Their mapping error is in the cohort range (about 11-12,
+  cohort median 10.9, IQR 9.5-12.4; `r tr("conf-label")`). The exception is the
+  HSC-cluster "CD14 Mono" cells, which map worse (median error about 16).
+- **AH6248338-FLT3: too many to be doublets.** A doublet needs a partner, and this donor has
+  very few: monocytes are 1.5% of its cells, and T, B and NK together 1.2%. Heterotypic
+  doublets with them would be a small fraction of a per-cent of its HSC cells, yet 3% are
+  myeloid and 15% lymphoid. They are not larger than their neighbours (median RNA counts
+  0.89x and 0.82x the donor median; an HSC + monocyte doublet of this donor would be about
+  1.7x). Their scDblFinder scores match the donor's stem cells. The co-expression test does
+  not separate well in this donor, because its own "monocytes" are weakly monocytic.
+- **AH6248338-FLT3's "lymphoid" cells are not lymphoid.** The 1,369 CLP/MLP-labelled cells lack
+  the lymphoid-priming genes (DNTT, IGLL1, VPREB1, EBF1) and the mature T/B genes. They have the
+  same FLT3-high, SPINK2-high, CD7+ profile as the donor's HSC-cluster stem cells. They look like
+  the same leukaemic HSC-like cells, which BoneMarrowMap places on the LMPP/MLP/CLP edge of the
+  reference (the donor also has 3,768 LMPP and 2,009 MPP-MyLy calls). That explains why lymphoid
+  (15%) outnumbers myeloid (3%): it reflects where the blasts sit in the reference, not a
+  lymphoid lineage. The myeloid cells add some IL3RA, TCF4, CEBPA and CSF1R, so they are mildly
+  pDC/myeloid-primed versions of the same cells.
+- **HBDN392-MDS: early lymphoid-primed progenitors, not B-committed ones.** Its HSC cluster
+  is small (643 cells) and half of it is CLP/MLP/Pro-B-labelled cells. Unlike AH6248338's,
+  these express DNTT (with some VPREB1 and EBF1) together with CD34 RNA, and their labels are
+  confident (CLP 0.77, Pro-B VDJ 0.93). They do **not** express CD10, CD19, CD24 or CD22,
+  either as surface protein or as RNA (MME, CD19, CD24 RNA in 0-5% of cells; `r fr("bprot")`).
+  So RNA and protein agree: this is the CD10- CD19- stage before B commitment (MLP/CLP-like),
+  and finding them in a protein HSC cluster is expected, not an RNA-protein disconnect.
+  Antibodies weak in this panel (CD34, HLA-DR, CD79b: rarely above DSB 3 even in normal HSC or
+  B cells) cannot be used to argue a disconnect either way.
+- **The mature T, NK, B, plasma, monocyte and erythroid cells piled on one edge of the HSC
+  island are poor-quality droplets.** They form protein cluster 4 at resolution 0.2, about 9,000
+  cells, 8.5% of the cohort, from all six runs and most donors. Against the same cell types
+  in their home clusters, they have about a third of the RNA counts (0.13-0.42x the donor
+  median), about half the ADT counts (0.46-0.77x), and twice the mitochondrial share (4-6% vs
+  2-3%). Their RNA lineage signal and label confidence are also lower. With so little ADT, no
+  lineage protein clears the gate (CD3 2-3% vs 84-89% at home), and they carry no blast-like
+  protein instead. A lineage-negative profile is what HSCs look like in this panel, so they
+  land next to the HSC island. This is not biology, not BoneMarrowMap, and not RNA/ADT barcode
+  mixing: within every run, lineage protein still separates the RNA lineages (AUROC 0.89-1.00
+  for CD3 and CD19), and even inside the patch it stays above chance (0.57-0.80). They passed
+  the pipeline's QC, so the protein HSC island, and report 57's cluster 0 next to it, should be
+  read with cluster 4 in mind. A QC filter on RNA and ADT depth relative to the donor plus
+  mitochondrial share would remove most of them.
+- **Separate flag:** CD235ab does not separate RNA late erythroid cells from other cells in
+  LK5 (AUROC 0.64) or LK6 (0.45), against 0.85-0.96 in LK1-LK4. Either CD235ab staining or the
+  late-erythroid calls are off in those two runs; not followed up here. Doublets are unlikely even though partners
+  are plentiful (27% T cells, 20% monocytes): 0% fall with the HSC + monocyte and 1% with the
+  HSC + T synthetic doublets. Whether these are normal B progenitors or part of the MDS clone
+  needs the clone check (numbat/copykat).
+
+# 1. Data
+
+```{r data}
+# Cohort cells with report 57's groups, the object's BoneMarrowMap columns
+# and the pipeline's doublet / demultiplexing calls (read as in report 57).
+ex <- readRDS(params$extract57)
+g57 <- read_csv(params$groups57, show_col_types = FALSE) %>% select(cell, cite_cluster, group)
+md <- readRDS(params$cohort_md) %>% filter(cell %in% ex$cells) %>%
+  select(-any_of(setdiff(colnames(ex$meta), "cell"))) %>%
+  left_join(ex$meta, by = "cell") %>% left_join(g57, by = "cell")
+run_dirs <- list.dirs(params$results_nf, recursive = FALSE)
+read_run_table <- function(sub, pattern) bind_rows(lapply(run_dirs, function(rd) {
+  f <- list.files(file.path(rd, sub), pattern = pattern, recursive = TRUE, full.names = TRUE)
+  if (length(f) == 0) NULL else read_csv(f[1], show_col_types = FALSE, name_repair = "unique_quiet")
+}))
+dbl <- read_run_table("05_scdblfinder", "cell_metadata_after_RNA_scDblFinder_nonfiltered.csv$") %>%
+  transmute(cell = paste0(sub("-GEX$", "", orig.ident), "_", ...1), scDblFinder.score)
+md <- md %>% left_join(dbl, by = "cell")
+stopifnot(!any(is.na(md$group)), mean(!is.na(md$scDblFinder.score)) > 0.95)
+
+# Subgroups used throughout: the HSC-cluster groups (lymphoid split into
+# progenitor labels vs mature lymphocytes), and the possible doublet
+# partners outside the HSC cluster.
+LYMPH_PROG <- c("Early Lymphoid", "Pro-B", "Pre-B")
+T_TYPES <- c("Naive T", "CD4 Memory T", "CD8 Memory T")
+SUB_LEVELS <- c("HSC-cl stem/prog", "HSC-cl myeloid", "HSC-cl lymphoid progenitor", "HSC-cl mature lymphoid",
+                "Monocyte (outside)", "T (outside)", "B (outside)", "NK (outside)", "Early lymphoid (outside)", "other")
+md <- md %>% mutate(sub = case_when(
+  group == "HSC-cluster stem/prog" ~ SUB_LEVELS[1], group == "HSC-cluster myeloid" ~ SUB_LEVELS[2],
+  group == "HSC-cluster lymphoid" & celltype %in% LYMPH_PROG ~ SUB_LEVELS[3], group == "HSC-cluster lymphoid" ~ SUB_LEVELS[4],
+  celltype %in% c("Monocyte", "Pro-Monocyte") ~ SUB_LEVELS[5], celltype %in% T_TYPES ~ SUB_LEVELS[6],
+  celltype %in% c("B", "Plasma Cell") ~ SUB_LEVELS[7], celltype == "NK" ~ SUB_LEVELS[8],
+  celltype == "Early Lymphoid" ~ SUB_LEVELS[9], TRUE ~ "other"),
+  sub = factor(sub, levels = SUB_LEVELS)) %>%
+  group_by(donor) %>% mutate(nCount_ratio = nCount_RNA / median(nCount_RNA), nFeature_ratio = nFeature_RNA / median(nFeature_RNA)) %>% ungroup()
+
+# Ten genes report 57 did not extract (FLT3, pDC and B-priming genes): read
+# once from the joint object and cached (log-normalised 'data' layer).
+EXTRA <- file.path(CACHE_DIR, "extra_genes.rds")
+if (!file.exists(EXTRA)) {
+  o <- readRDS(params$joint_cite)
+  saveRDS(LayerData(o, assay = "RNA", layer = "data")[intersect(params$extra_genes, rownames(o)), ex$cells, drop = FALSE], EXTRA)
+  rm(o); gc(verbose = FALSE)
+}
+rna <- rbind(ex$rna_data, readRDS(EXTRA)[, colnames(ex$rna_data), drop = FALSE])
+cat(sprintf("%s cells, %d donors; extra genes found: %s\n", comma(nrow(md)), n_distinct(md$donor),
+            paste(intersect(params$extra_genes, rownames(rna)), collapse = ", ")))
+```
+
+# 2. BoneMarrowMap label confidence and mapping error
+
+Every cell in these objects passed the pipeline's mapping-error QC (`mapping_error_QC = Pass`;
+the failed cells were removed before annotation and are not in the pipeline's per-cell
+tables with their scores, so the cut-off itself cannot be read back here). The question is
+whether the discordant cells sit at the poor end of what passed.
+
+```{r conf-label}
+# Per fine label: median label probability and mapping error over the whole
+# cohort, over the HSC-cluster cells carrying that label, and over all cells
+# of each examined donor. Labels shown: those carried by >= 10 HSC-cluster
+# discordant cells, plus the fine labels of most HSC-cluster stem cells.
+disc <- md %>% filter(sub %in% SUB_LEVELS[2:4])
+show_labels <- union(disc %>% count(predicted_CellType) %>% filter(n >= 10) %>% pull(predicted_CellType),
+                     md %>% filter(sub == SUB_LEVELS[1]) %>% count(predicted_CellType, sort = TRUE) %>% slice_head(n = 4) %>% pull(predicted_CellType))
+summ <- function(d, nm) d %>% filter(predicted_CellType %in% show_labels) %>% group_by(predicted_CellType) %>%
+  summarise(n = n(), prob = median(predicted_CellType_prob), err = median(mapping_error_score), .groups = "drop") %>%
+  rename_with(~ paste0(nm, ": ", .x), -predicted_CellType)
+conf_tbl <- reduce(list(summ(md, "cohort"), summ(md %>% filter(startsWith(group, "HSC-cluster")), "HSC cluster"),
+                        summ(md %>% filter(donor == params$donors[1]), params$donors[1]), summ(md %>% filter(donor == params$donors[2]), params$donors[2])),
+                   full_join, by = "predicted_CellType") %>%
+  left_join(md %>% distinct(predicted_CellType, celltype), by = "predicted_CellType") %>% relocate(celltype, .after = predicted_CellType) %>%
+  arrange(lineage_of(as.character(celltype)), desc(`cohort: n`))
+write_csv(conf_tbl, file.path(TAB_DIR, "label_confidence_by_label.csv"))
+LEG$`conf-label` <- c("Low label probability for CLP, MLP and Pre-pDC is a property of those labels across the cohort, not of the HSC-cluster cells.",
+  paste0("Per BoneMarrowMap fine label: n, median label probability (prob) and median mapping error score (err; higher = further",
+         " from the reference) over all cohort cells, over the protein HSC-cluster cells with that label, and over all cells of ",
+         params$donors[1], " and ", params$donors[2], ". Labels: those of >= 10 HSC-cluster discordant cells plus the 4 commonest labels",
+         " of HSC-cluster stem/prog cells. Cohort mapping error, all cells: median ", round(median(md$mapping_error_score), 2),
+         ", IQR ", paste(round(quantile(md$mapping_error_score, c(0.25, 0.75)), 2), collapse = "-"), ". ", EXCL, "."))
+kable(conf_tbl %>% mutate(across(where(is.double), ~ round(.x, 2))), caption = tabcap("conf-label"))
+```
+
+```{r conf-box, fig.width=13, fig.height=7, fig.cap = figcap("conf-box")}
+# Label probability and mapping error by subgroup, for all donors pooled and
+# for each examined donor, against the cohort-wide median (dashed).
+cb <- bind_rows(md %>% mutate(set = "all donors"), md %>% filter(donor %in% params$donors) %>% mutate(set = donor)) %>%
+  filter(sub != "other") %>% mutate(set = factor(set, levels = c("all donors", params$donors))) %>%
+  select(set, sub, `label probability` = predicted_CellType_prob, `mapping error score` = mapping_error_score) %>%
+  pivot_longer(c(`label probability`, `mapping error score`), names_to = "metric")
+ref <- tibble(metric = c("label probability", "mapping error score"),
+              v = c(median(md$predicted_CellType_prob), median(md$mapping_error_score)))
+LEG$`conf-box` <- c("The discordant HSC-cluster cells are not mapped worse than other cells: their mapping error sits within the cohort range.",
+  paste0("Boxes: median and IQR (whiskers 1.5 IQR, outliers not drawn) per subgroup; columns = all donors pooled and each examined",
+         " donor; rows = BoneMarrowMap label probability and mapping error score. Dashed line: cohort median over all cells. 'HSC-cl' =",
+         " protein HSC cluster (report 57); 'outside' = cells of that RNA type outside it. Subgroups with < 5 cells in a donor not drawn. ", EXCL, "."))
+ggplot(cb %>% group_by(set, sub, metric) %>% filter(n() >= 5) %>% ungroup(), aes(sub, value, fill = sub)) +
+  geom_boxplot(outlier.shape = NA) + geom_hline(data = ref, aes(yintercept = v), linetype = 2) +
+  facet_grid(metric ~ set, scales = "free_y") + theme(axis.text.x = element_text(angle = 50, hjust = 1), legend.position = "none") +
+  labs(x = NULL, y = NULL)
+```
+
+# 3. Doublet tests within each donor
+
+Report 57 tested doublets on all donors pooled. Here each examined donor is tested on its
+own: synthetic doublets are made from **that donor's** HSC-cluster stem/prog cells and each
+possible partner type of the same donor (monocyte, T, B, NK); a real doublet of this donor
+would look like them.
+
+```{r dbl-metrics}
+# Doublet indicators per subgroup within each donor: scDblFinder score and
+# library size relative to the donor's median over all its cells.
+dm <- md %>% filter(donor %in% params$donors, sub != "other") %>% group_by(donor, sub) %>%
+  summarise(cells = n(), `median scDblFinder` = median(scDblFinder.score, na.rm = TRUE),
+            `% scDblFinder > 0.2` = 100 * mean(scDblFinder.score > 0.2, na.rm = TRUE),
+            `median nCount ratio` = median(nCount_ratio), `median nFeature ratio` = median(nFeature_ratio),
+            `% HTO doublet` = 100 * mean(hto_class == "Doublet", na.rm = TRUE), .groups = "drop")
+write_csv(dm, file.path(TAB_DIR, "doublet_metrics_by_donor_subgroup.csv"))
+LEG$`dbl-metrics` <- c("Doublet indicators per subgroup within each examined donor.",
+  paste0("scDblFinder score from the pipeline (05_scdblfinder, before filtering; all cells shown were called singlet). Count ratios",
+         " = cell / median of all the donor's cohort cells, so a doublet of two typical cells reads ~2. HTO doublet: hashtag call",
+         " (kept by the pipeline when vireo called a singlet). Subgroups as in ", fr("conf-box"), "."))
+kable(dm %>% mutate(across(where(is.double), ~ signif(.x, 3))), caption = tabcap("dbl-metrics"))
+```
+
+```{r synth}
+# Lineage programme scores (mean log-normalised expression of each panel)
+# for every cell, and synthetic doublets per donor and partner type: summed
+# raw counts of one HSC-cluster stem/prog cell and one partner cell of the
+# same donor, log-normalised at 1e4 as NormalizeData does.
+GENESETS <- list(
+  HSC = c("CD34", "CRHBP", "AVP", "HLF", "MECOM", "SPINK2", "PROM1", "MLLT3"),
+  Monocyte = c("CD14", "LYZ", "S100A8", "S100A9", "FCN1", "VCAN", "CSF1R", "CTSS"),
+  `T/NK` = c("CD3E", "CD3D", "TRAC", "IL7R", "NKG7", "GNLY", "CD2"),
+  B = c("CD79A", "CD79B", "MS4A1", "CD19", "IGHM"))
+score_of <- function(lognorm) sapply(GENESETS, function(g) Matrix::colMeans(lognorm[intersect(g, rownames(lognorm)), , drop = FALSE]))
+sc <- score_of(ex$rna_data[, md$cell]); rownames(sc) <- md$cell
+md <- md %>% bind_cols(as_tibble(sc))
+PARTNERS <- c(Monocyte = "Monocyte (outside)", T = "T (outside)", B = "B (outside)", NK = "NK (outside)")
+cnt <- ex$rna_counts_markers
+synth <- map_dfr(params$donors, function(dn) map_dfr(names(PARTNERS), function(p) {
+  a <- md$cell[md$donor == dn & md$sub == SUB_LEVELS[1]]; b <- md$cell[md$donor == dn & md$sub == PARTNERS[[p]]]
+  if (length(a) < params$min_partner || length(b) < params$min_partner) return(NULL)
+  ia <- sample(a, params$n_synth, replace = TRUE); ib <- sample(b, params$n_synth, replace = TRUE)
+  lib <- md$nCount_RNA[match(ia, md$cell)] + md$nCount_RNA[match(ib, md$cell)]
+  as_tibble(score_of(log1p(t(t(cnt[, ia] + cnt[, ib]) / lib) * 1e4))) %>% mutate(donor = dn, partner = p)
+}))
+```
+
+```{r partners}
+# How many possible partners each donor has: a heterotypic doublet rate
+# scales with the partner's share of the donor's cells.
+pt <- expand_grid(donor = params$donors, `partner pool` = unname(PARTNERS)) %>%
+  mutate(`donor cells` = map_int(donor, ~ sum(md$donor == .x)),
+         cells = map2_int(donor, `partner pool`, ~ sum(md$donor == .x & md$sub == .y)),
+         `% of donor` = 100 * cells / `donor cells`, `synthetic doublets made` = ifelse(cells >= params$min_partner, params$n_synth, 0))
+LEG$partners <- c("Possible doublet partners per donor.",
+  paste0("Cells of each partner type outside the protein HSC cluster, as number and % of the donor's cohort cells. Synthetic doublets",
+         " (", params$n_synth, " per donor and partner) are made only where the pool has >= ", params$min_partner, " cells; a rare partner",
+         " can only form rare doublets."))
+kable(pt %>% mutate(`% of donor` = round(`% of donor`, 1)), caption = tabcap("partners"))
+```
+
+```{r dbl-scatter, fig.width=14, fig.height=9, fig.cap = figcap("dbl-scatter")}
+# HSC score against each partner's score, per donor: the donor's real
+# HSC-cluster cells (stem/prog, myeloid, lymphoid progenitor, mature
+# lymphoid) and its synthetic doublets with that partner.
+ax <- c(Monocyte = "Monocyte", T = "T/NK", B = "B", NK = "T/NK")
+real <- md %>% filter(donor %in% params$donors, sub %in% SUB_LEVELS[1:4])
+pd <- map_dfr(names(PARTNERS), function(p) bind_rows(
+  real %>% transmute(donor, kind = as.character(sub), HSC, partner_score = .data[[ax[[p]]]]),
+  synth %>% filter(partner == p) %>% transmute(donor, kind = "synthetic doublet", HSC, partner_score = .data[[ax[[p]]]])) %>%
+  mutate(partner = sprintf("HSC + %s (y: %s score)", p, ax[[p]])))
+kind_cols <- c(`HSC-cl stem/prog` = "#1B9E77", `HSC-cl myeloid` = "#E31A1C", `HSC-cl lymphoid progenitor` = "#9E9AC8",
+               `HSC-cl mature lymphoid` = "#2171B5", `synthetic doublet` = "black")
+LEG$`dbl-scatter` <- c("Within each donor, real HSC-cluster cells do not sit where that donor's synthetic doublets do.",
+  paste0("Rows: donors; columns: partner type of the synthetic doublets. x = HSC programme score, y = the partner's programme",
+         " score (mean log-normalised expression: HSC ", paste(GENESETS$HSC, collapse = ", "), "; Monocyte ", paste(GENESETS$Monocyte, collapse = ", "),
+         "; T/NK ", paste(GENESETS$`T/NK`, collapse = ", "), "; B ", paste(GENESETS$B, collapse = ", "), "). Coloured: the donor's real",
+         " HSC-cluster cells by subgroup (stem/prog subsampled to 2,000); black: synthetic doublets of that donor (",
+         fr("conf-box"), " subgroups; partners and numbers in ", tr("partners"), "). Empty panel = partner pool too small."))
+pdp <- pd %>% group_by(donor, partner, kind) %>% group_modify(~ if (.y$kind == "HSC-cl stem/prog" && nrow(.x) > 2000) slice_sample(.x, n = 2000) else .x) %>% ungroup()
+ggplot(shuffle_rows(pdp), aes(HSC, partner_score, colour = kind)) + geom_point(size = 0.5, alpha = 0.6) +
+  facet_grid(donor ~ partner) + scale_colour_manual(values = kind_cols) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) + labs(colour = NULL, y = "partner programme score")
+```
+
+```{r corner}
+# Share of each subgroup in each doublet corner: above the 10th percentile
+# of that donor's synthetic doublets on both the HSC and the partner score.
+corner <- map_dfr(params$donors, function(dn) map_dfr(names(PARTNERS), function(p) {
+  s <- synth %>% filter(donor == dn, partner == p)
+  if (nrow(s) == 0) return(NULL)
+  th <- c(quantile(s$HSC, 0.1), quantile(s[[ax[[p]]]], 0.1))
+  md %>% filter(donor == dn, sub %in% SUB_LEVELS[1:4]) %>% group_by(sub) %>%
+    summarise(pct = 100 * mean(HSC > th[1] & .data[[ax[[p]]]] > th[2]), n = n(), .groups = "drop") %>%
+    mutate(donor = dn, partner = paste("HSC +", p))
+})) %>% select(donor, sub, n, partner, pct) %>% pivot_wider(names_from = partner, values_from = pct)
+LEG$corner <- c("Percentage of each donor's HSC-cluster cells that fall in a synthetic-doublet corner.",
+  paste0("Corner = HSC score and partner score both above the 10th percentile of that donor's synthetic doublets with that partner",
+         " (so 90% of synthetic doublets pass each threshold). Same scores as ", fr("dbl-scatter"), "; all cells, not the plotted subsample.",
+         " NA / missing column = no synthetic doublets for that partner. Caveat: where the partner programme is weak in the",
+         " donor's own partner cells (AH6248338-FLT3's monocytes; the B score in both donors, where CD79A/B are also expressed in",
+         " progenitors) the 10th-percentile threshold falls near zero and many ordinary HSC-cluster stem cells pass it (e.g. 47%",
+         " for HSC + B in AH6248338-FLT3), so those columns do not discriminate; compare each subgroup with the stem/prog row."))
+kable(corner %>% mutate(across(where(is.double), ~ round(.x, 1))), caption = tabcap("corner"))
+```
+
+# 4. What the lymphoid and myeloid HSC-cluster cells express
+
+```{r lymph-labels}
+# Fine labels of the HSC-cluster lymphoid and myeloid cells per donor.
+LEG$`lymph-labels` <- c("Fine BoneMarrowMap labels of the HSC-cluster discordant cells in each examined donor.",
+  "Counts per fine label, with the median label probability of those cells; donors and subgroups as above.")
+md %>% filter(donor %in% params$donors, sub %in% SUB_LEVELS[2:4]) %>% group_by(donor, sub, predicted_CellType) %>%
+  summarise(cells = n(), `median label prob` = round(median(predicted_CellType_prob), 2), .groups = "drop") %>%
+  arrange(donor, sub, desc(cells)) %>% kable(caption = tabcap("lymph-labels"))
+```
+
+```{r dotplot, fig.width=15, fig.height=8, fig.cap = figcap("dotplot")}
+# Dot plot of HSC, lymphoid-priming, pDC, mature lymphoid and myeloid genes
+# in each donor's subgroups, next to normal-donor references (HSC MPP,
+# Early Lymphoid, pDC and monocytes from the five healthy donors).
+GENES <- list(HSC = c("CD34", "CRHBP", "AVP", "HLF", "MECOM", "SPINK2", "FLT3"),
+              `lymphoid priming` = c("DNTT", "IGLL1", "MME", "CD7", "VPREB1", "EBF1", "SOX4"),
+              pDC = c("IRF8", "TCF4", "SPIB", "LILRA4", "IL3RA", "CLEC4C", "GZMB"),
+              `mature lymphoid` = c("CD3E", "TRAC", "IL7R", "MS4A1", "CD79A", "NKG7"),
+              myeloid = c("MPO", "ELANE", "AZU1", "CEBPA", "LYZ", "S100A8", "CD14", "CSF1R"))
+gl <- stack(lapply(GENES, function(g) intersect(g, rownames(rna)))) %>% transmute(gene = values, panel = factor(ind, levels = names(GENES)))
+rows <- bind_rows(
+  md %>% filter(donor %in% params$donors, sub %in% SUB_LEVELS[1:4]) %>% transmute(cell, row = paste(donor, sub, sep = " | ")),
+  md %>% filter(category == "Normal", celltype %in% c("HSC MPP", "Early Lymphoid", "pDC", "Monocyte")) %>%
+    transmute(cell, row = paste("normal donors |", celltype)))
+dp <- map_dfr(split(rows$cell, rows$row), function(cs) {
+  m <- rna[gl$gene, cs, drop = FALSE]
+  tibble(gene = gl$gene, mean = Matrix::rowMeans(m), pct = 100 * Matrix::rowMeans(m > 0), n = length(cs))
+}, .id = "row") %>% left_join(gl, by = "gene") %>% mutate(row = sprintf("%s (n=%s)", row, comma(n)))
+dp$gene <- factor(dp$gene, levels = gl$gene)
+# Mean scaled per gene across rows (0-1) so genes with very different levels share a colour scale.
+dp <- dp %>% group_by(gene) %>% mutate(scaled = (mean - min(mean)) / max(diff(range(mean)), 1e-9)) %>% ungroup()
+LEG$dotplot <- c("Lineage gene expression in the examined donors' HSC-cluster subgroups and in normal reference populations.",
+  paste0("Dot size = % of cells with any expression; colour = mean log-normalised expression scaled 0-1 per gene across rows. Rows:",
+         " each donor's protein HSC-cluster subgroups (n in label) and, as references, all HSC MPP, Early Lymphoid, pDC and monocyte",
+         " cells of the five healthy donors. Genes missing from the object are dropped: ",
+         paste(setdiff(unlist(GENES), gl$gene), collapse = ", "), "."))
+ggplot(dp, aes(gene, row, size = pct, colour = scaled)) + geom_point() + facet_grid(~ panel, scales = "free_x", space = "free_x") +
+  scale_colour_viridis_c(name = "scaled mean") + scale_size_area(max_size = 6, name = "% expressing") +
+  theme(axis.text.x = element_text(angle = 50, hjust = 1)) + labs(x = NULL, y = NULL)
+```
+
+# 5. HBDN392-MDS: whole-donor composition
+
+```{r composition, fig.width=13, fig.height=6, fig.cap = figcap("composition")}
+# Broad cell-type composition of each examined donor against all other
+# cohort donors pooled: is a high lymphoid share specific to its HSC
+# cluster, or the whole donor?
+comp <- bind_rows(md %>% filter(donor %in% params$donors) %>% mutate(set = donor),
+                  md %>% filter(!donor %in% params$donors) %>% mutate(set = "all other donors")) %>%
+  count(set, celltype) %>% group_by(set) %>% mutate(pct = 100 * n / sum(n)) %>% ungroup() %>%
+  mutate(set = factor(set, levels = c(params$donors, "all other donors")),
+         celltype = factor(as.character(celltype), levels = rev(celltype_order)))
+LEG$composition <- c("Broad cell-type composition of each examined donor against the rest of the cohort.",
+  paste0("% of the donor's cohort cells per BoneMarrowMap broad cell type (bespoke palette); 'all other donors' pools the other 17. ", EXCL, "."))
+ggplot(comp, aes(celltype, pct, fill = celltype)) + geom_col() + facet_wrap(~ set, nrow = 1) +
+  scale_fill_manual(values = check_palette(as.character(comp$celltype))) + coord_flip() +
+  theme(legend.position = "none") + labs(x = NULL, y = "% of donor's cells")
+```
+
+```{r hbdn392-hsc}
+# Where HBDN392-MDS's Early Lymphoid cells are (in or out of the protein
+# HSC cluster) and how its HSC cluster splits by fine label.
+LEG$`hbdn392-hsc` <- c("HBDN392-MDS: its cells by fine label, inside vs outside the protein HSC cluster.",
+  "All of the donor's cohort cells with a stem/progenitor or lymphoid broad call; counts in and out of the HSC cluster and median label probability.")
+md %>% filter(donor == "HBDN392-MDS", lineage_of(as.character(celltype)) %in% c("Stem / progenitor", "Lymphoid")) %>%
+  mutate(where = ifelse(startsWith(group, "HSC-cluster"), "in HSC cluster", "outside")) %>%
+  group_by(celltype, predicted_CellType, where) %>% summarise(cells = n(), prob = median(predicted_CellType_prob), .groups = "drop") %>%
+  pivot_wider(names_from = where, values_from = c(cells, prob), values_fill = list(cells = 0)) %>%
+  arrange(desc(`cells_in HSC cluster`)) %>% mutate(across(starts_with("prob"), ~ round(.x, 2))) %>%
+  kable(caption = tabcap("hbdn392-hsc"))
+```
+
+# 6. HBDN392-MDS: do the B-primed progenitors carry B-lineage surface protein?
+
+The HSC-cluster lymphoid progenitors of HBDN392-MDS express DNTT, VPREB1 and EBF1 RNA with
+CD34. Pro-B cells are CD34+, so sitting in a protein HSC cluster is expected **if** they also
+carry early B surface proteins (CD19, CD10, CD24, CD22, CD79b). If the RNA programme is there
+but the surface B markers are not, that is an RNA-protein disconnect.
+
+```{r bprot-data}
+# Rows: HBDN392-MDS's HSC-cluster stem/prog cells and its HSC-cluster
+# lymphoid progenitors split by label (CLP/MLP vs Pro-B / Pre-ProB), and
+# references from the whole cohort: Pro-B, Pre-B and B cells outside the
+# HSC cluster (normal B development), and the HSC MPP cells of the five
+# healthy donors. HBDN392-MDS is in LK1, where only biotin failed (not used here).
+B_LAB <- c("Pro-B VDJ", "Pre-ProB", "Large Pre-B", "Small Pre-B", "Pro-B Cycling")
+brows <- bind_rows(
+  md %>% filter(donor == "HBDN392-MDS", sub == SUB_LEVELS[1]) %>% transmute(cell, row = "HBDN392 | HSC-cl stem/prog"),
+  md %>% filter(donor == "HBDN392-MDS", sub == SUB_LEVELS[3], !predicted_CellType %in% B_LAB) %>% transmute(cell, row = "HBDN392 | HSC-cl CLP/MLP"),
+  md %>% filter(donor == "HBDN392-MDS", sub == SUB_LEVELS[3], predicted_CellType %in% B_LAB) %>% transmute(cell, row = "HBDN392 | HSC-cl Pro-B/Pre-ProB"),
+  md %>% filter(!startsWith(group, "HSC-cluster"), celltype == "Pro-B") %>% transmute(cell, row = "cohort | Pro-B (outside)"),
+  md %>% filter(!startsWith(group, "HSC-cluster"), celltype == "Pre-B") %>% transmute(cell, row = "cohort | Pre-B (outside)"),
+  md %>% filter(celltype == "B", category == "Normal") %>% transmute(cell, row = "normal donors | B"),
+  md %>% filter(celltype == "HSC MPP", category == "Normal") %>% transmute(cell, row = "normal donors | HSC MPP"))
+ROW_LEVELS <- unique(brows$row)
+# Protein -> gene pairs (antibody names as in the ADT matrices).
+PAIRS <- tribble(~protein, ~gene,
+  "CD34", "CD34", "CD38", "CD38", "CD10", "MME", "CD19", "CD19", "CD24", "CD24", "CD22", "CD22", "CD79b", "CD79B",
+  "IgM", "IGHM", "CD20", "MS4A1", "CD7", "CD7", "IL-7Ralpha", "IL7R", "CD123", "IL3RA", "HLA-DR", "HLA-DRA", "CD33", "CD33")
+# Per-run DSB from the verified slim caches (positive gate 3, report 53).
+bdsb <- do.call(cbind, lapply(paste0("LK", 1:6), function(r) {
+  x <- readRDS(file.path("../../results/DSB_normalisation/cache", paste0("slim_", r, ".rds")))$dsb
+  x[PAIRS$protein, intersect(colnames(x), brows$cell), drop = FALSE]
+}))
+brows <- brows %>% filter(cell %in% colnames(bdsb))
+prot <- map_dfr(split(brows$cell, factor(brows$row, levels = ROW_LEVELS)), function(cs)
+  tibble(protein = PAIRS$protein, pos = 100 * rowMeans(bdsb[PAIRS$protein, cs, drop = FALSE] > 3),
+         med = apply(bdsb[PAIRS$protein, cs, drop = FALSE], 1, median), n = length(cs)), .id = "row")
+genes_ok <- intersect(PAIRS$gene, rownames(rna))
+rnap <- map_dfr(split(brows$cell, factor(brows$row, levels = ROW_LEVELS)), function(cs)
+  tibble(gene = genes_ok, pos = 100 * Matrix::rowMeans(rna[genes_ok, cs, drop = FALSE] > 0)), .id = "row")
+write_csv(prot, file.path(TAB_DIR, "hbdn392_bmarker_protein.csv"))
+```
+
+```{r bprot, fig.width=14, fig.height=6.5, fig.cap = figcap("bprot")}
+# Left: % of cells above per-run DSB 3 per protein. Right: % of cells with
+# any RNA for the matching gene. Same rows, same column order, so a protein
+# that is RNA-positive but surface-negative stands out.
+bp <- bind_rows(prot %>% transmute(row, marker = protein, pos, modality = "protein: % > DSB 3"),
+                rnap %>% left_join(PAIRS, by = "gene") %>% transmute(row, marker = protein, pos, modality = "RNA: % expressing (matching gene)")) %>%
+  mutate(row = factor(row, levels = rev(ROW_LEVELS)), marker = factor(marker, levels = PAIRS$protein))
+LEG$bprot <- c("Surface B-lineage proteins against the matching RNA in HBDN392-MDS's HSC-cluster cells and reference B-progenitor and HSC populations.",
+  paste0("Left: % of cells above per-run DSB 3 (report 53's positive gate; values from the verified slim caches). Right: % of cells with",
+         " any log-normalised RNA of the matching gene (columns labelled by protein; CD10 = MME, CD79b = CD79B, IgM = IGHM, CD20 = MS4A1,",
+         " IL-7Ralpha = IL7R, CD123 = IL3RA; grey = gene not in the cached RNA). Rows: HBDN392-MDS's protein HSC-cluster stem/prog",
+         " cells and its HSC-cluster lymphoid progenitors split by BoneMarrowMap label; references: all cohort Pro-B and Pre-B cells",
+         " outside the HSC cluster, and B and HSC MPP cells of the five healthy donors. n per row in ", tr("bprot-n"), ". ", EXCL, "."))
+ggplot(bp, aes(marker, row, fill = pos)) + geom_tile(colour = "white") + geom_text(aes(label = round(pos)), size = 3) +
+  facet_wrap(~ modality) + scale_fill_viridis_c(name = "%", limits = c(0, 100)) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) + labs(x = NULL, y = NULL)
+```
+
+```{r bprot-n}
+# Cells per row and the median per-run DSB of the key B-lineage proteins.
+LEG$`bprot-n` <- c("Cells per row and median per-run DSB of the key markers.",
+  paste0("Same rows as ", fr("bprot"), "; median DSB (0 = empty-droplet background, 3 = positive gate)."))
+prot %>% filter(protein %in% c("CD34", "CD10", "CD19", "CD24", "CD22", "CD79b", "IgM")) %>%
+  select(row, n, protein, med) %>% mutate(med = round(med, 1)) %>%
+  pivot_wider(names_from = protein, values_from = med) %>% kable(caption = tabcap("bprot-n"))
+```
+
+# 7. Mature cells in the HSC island: a low-ADT patch?
+
+On the protein UMAP (report 53, Figure 3a), RNA-mature cells of every lineage (naive and
+memory T, NK, B, plasma cells, monocytes, late erythroid) converge on the same patch at the
+edge of the HSC island. Converging lineages point to the protein side. This section tests
+whether those cells have weak ADT capture (so no lineage protein and a "lineage-negative",
+HSC-like profile), a run- or donor-specific failure, or a protein profile that belongs to
+other cells (RNA/ADT barcode mixing).
+
+```{r c4-setup}
+# Protein clusters at resolution 0.2 from report 57's cache. The patch is
+# the cluster that takes cells of the most mature RNA types outside their
+# own home cluster (each type's home = its majority cluster).
+cl57 <- readRDS("../../results/cite_hsc_discordant/cache/cite_clusters.rds")
+md$k02 <- as.character(cl57[md$cell, grep("res.0.2$", colnames(cl57))])
+MATURE <- c("Naive T", "CD4 Memory T", "CD8 Memory T", "NK", "B", "Plasma Cell", "Monocyte", "Late Erythroid")
+home_of <- md %>% filter(celltype %in% MATURE) %>% count(celltype, k02) %>% group_by(celltype) %>% slice_max(n, n = 1, with_ties = FALSE) %>%
+  ungroup() %>% select(celltype, home = k02)
+# Patch = the non-home cluster receiving the most displaced mature cells.
+PATCH <- md %>% filter(celltype %in% MATURE) %>% left_join(home_of, by = "celltype") %>% filter(k02 != home, !k02 %in% home_of$home) %>%
+  count(k02, sort = TRUE) %>% slice_head(n = 1) %>% pull(k02)
+HSC_K <- md %>% filter(celltype == "HSC MPP") %>% count(k02, sort = TRUE) %>% slice_head(n = 1) %>% pull(k02)
+md <- md %>% left_join(home_of, by = "celltype") %>%
+  mutate(loc = case_when(is.na(home) ~ NA_character_, k02 == home ~ "home cluster", k02 == PATCH ~ "patch", TRUE ~ "elsewhere")) %>%
+  group_by(donor) %>% mutate(adt_ratio = nCount_ADT / median(nCount_ADT)) %>% ungroup()
+cat("Patch = protein cluster", PATCH, "; main HSC cluster =", HSC_K, "\n")
+
+# Per-run DSB and raw ADT for the lineage, blast and isotype tags of every
+# cohort cell (verified slim caches).
+ISO <- c("Mouse-IgG1", "Mouse-IgG2a", "Mouse-IgG2b", "Rat-IgG2b", "Rat-IgG1-k", "Rat-IgG1-l", "Rat-IgG2a-k", "Rat-IgG2c-k", "Armenian-Hamster-IgG")
+LIN_PROT <- c(`Naive T` = "CD3", `CD4 Memory T` = "CD3", `CD8 Memory T` = "CD3", NK = "NCAM", B = "CD19", `Plasma Cell` = "CD38",
+              Monocyte = "CD14", `Late Erythroid` = "CD235ab")
+BLAST_PROT <- c("CD123", "CD33", "c-Kit", "CD34")
+slims <- lapply(paste0("LK", 1:6), function(r) readRDS(file.path("../../results/DSB_normalisation/cache", paste0("slim_", r, ".rds"))))
+pdsb <- do.call(cbind, lapply(slims, function(x) x$dsb[unique(c(LIN_PROT, BLAST_PROT, "CD8", "CD4", "CD45")), , drop = FALSE]))
+iso_raw <- unlist(lapply(slims, function(x) Matrix::colSums(x$adt[ISO, , drop = FALSE])))
+rm(slims); gc(verbose = FALSE)
+md <- md %>% mutate(iso_raw = unname(iso_raw[cell]))
+```
+
+```{r c4-comp}
+# What the patch is made of, by RNA broad type, and its run / donor make-up
+# against the whole cohort.
+LEG$`c4-comp` <- c("The patch collects cells of every lineage, from every run.",
+  paste0("Protein cluster ", PATCH, " (resolution 0.2, report 57's clustering of harmony_cite): cells and % per RNA broad type (top 10), and",
+         " % of the patch per run next to the run's % of the cohort. ", EXCL, "."))
+pc <- md %>% filter(k02 == PATCH)
+bind_rows(
+  pc %>% count(item = as.character(celltype), sort = TRUE) %>% slice_head(n = 10) %>% mutate(kind = "RNA broad type", `% of patch` = 100 * n / nrow(pc), `% of cohort` = NA),
+  pc %>% count(item = as.character(run)) %>% mutate(kind = "run", `% of patch` = 100 * n / nrow(pc)) %>%
+    left_join(md %>% count(item = as.character(run), name = "m") %>% mutate(`% of cohort` = 100 * m / nrow(md)) %>% select(-m), by = "item")) %>%
+  select(kind, item, cells = n, `% of patch`, `% of cohort`) %>% mutate(across(starts_with("%"), ~ round(.x, 1))) %>%
+  kable(caption = tabcap("c4-comp"))
+```
+
+```{r displaced}
+# Mature RNA types in their home cluster vs in the patch: ADT depth, their
+# own lineage protein, blast-like protein, isotype background and RNA
+# identity. Barcode mixing would give the patch cells blast-like protein
+# and no lineage protein at normal ADT depth; weak capture gives low depth
+# and everything low.
+rna_lin <- c(`Naive T` = "T/NK", `CD4 Memory T` = "T/NK", `CD8 Memory T` = "T/NK", NK = "T/NK", B = "B", `Plasma Cell` = "B",
+             Monocyte = "Monocyte", `Late Erythroid` = NA)
+# One row per RNA type x location; the type decides which lineage protein
+# and RNA score apply, so the summary is a function of the group key.
+disp_one <- function(d, key) {
+  ct <- as.character(key$celltype); lp <- LIN_PROT[[ct]]; rs <- rna_lin[[ct]]
+  tibble(cells = nrow(d), donors = n_distinct(d$donor),
+         `RNA count / donor median` = median(d$nCount_ratio), `genes / donor median` = median(d$nFeature_ratio),
+         `% mito` = median(d$percent.mt),
+         `ADT count / donor median` = median(d$adt_ratio), `ADT tags detected` = median(d$nFeature_ADT),
+         `isotype raw counts` = median(d$iso_raw, na.rm = TRUE), `lineage protein` = lp,
+         `% lineage protein > 3` = 100 * mean(pdsb[lp, d$cell] > 3),
+         `% any blast protein > 3` = 100 * mean(colSums(pdsb[BLAST_PROT, d$cell, drop = FALSE] > 3) > 0),
+         `RNA lineage score` = if (is.na(rs)) NA_real_ else median(d[[rs]]),
+         `median label prob` = median(d$predicted_CellType_prob))
+}
+disp <- md %>% filter(celltype %in% MATURE, loc %in% c("home cluster", "patch")) %>%
+  mutate(celltype = as.character(celltype)) %>% group_by(celltype, loc) %>% group_modify(disp_one) %>% ungroup()
+write_csv(disp, file.path(TAB_DIR, "displaced_mature_cells.csv"))
+LEG$displaced <- c("Mature cells in the patch are poor-quality droplets: a third of the RNA, half the ADT, twice the mitochondrial share, no lineage protein and no blast-like protein instead.",
+  paste0("Per RNA broad type, cells in its home protein cluster (majority cluster) vs in the patch (cluster ", PATCH, "). RNA count and genes =",
+         " nCount_RNA and nFeature_RNA / the donor's median over all its cells; % mito = percent.mt. ADT count = nCount_ADT",
+         " / the donor's median over all its cells; tags detected = nFeature_ADT; isotype raw counts = summed raw counts of the 9 isotype controls.",
+         " Lineage protein (per-run DSB > 3): CD3 for T, NCAM (CD56) for NK, CD19 for B, CD38 for plasma, CD14 for monocyte, CD235ab for late",
+         " erythroid. Blast protein: any of CD123, CD33, c-Kit, CD34 above DSB 3. RNA lineage score: mean log-normalised expression of the",
+         " lineage panel (T/NK, B or Monocyte as in ", fr("dbl-scatter"), "; none for erythroid). ", EXCL, "."))
+kable(disp %>% mutate(across(where(is.double), ~ signif(.x, 3))), caption = tabcap("displaced"))
+```
+
+```{r adt-box, fig.width=13, fig.height=5.5, fig.cap = figcap("adt-box")}
+# ADT depth of each mature type by location, and of the HSC MPP cells in the
+# main HSC cluster and in the patch, for comparison.
+ab <- md %>% filter((celltype %in% MATURE & loc %in% c("home cluster", "patch", "elsewhere")) |
+                      (celltype == "HSC MPP" & k02 %in% c(HSC_K, PATCH))) %>%
+  mutate(loc = ifelse(celltype == "HSC MPP", ifelse(k02 == PATCH, "patch", "home cluster"), loc),
+         loc = factor(loc, levels = c("home cluster", "patch", "elsewhere")),
+         celltype = factor(as.character(celltype), levels = c("HSC MPP", MATURE)))
+LEG$`adt-box` <- c("Cells in the patch, of every type including HSC MPP, have low ADT depth.",
+  paste0("nCount_ADT / donor median (log scale) per RNA broad type, in its home protein cluster, in the patch (cluster ", PATCH,
+         ") or elsewhere; HSC MPP: main HSC cluster (", HSC_K, ") vs patch. Boxes: median and IQR, outliers not drawn. Dashed line = 1. ", EXCL, "."))
+ggplot(ab, aes(celltype, adt_ratio, fill = loc)) + geom_boxplot(outlier.shape = NA) + geom_hline(yintercept = 1, linetype = 2) +
+  scale_y_log10(limits = c(0.1, 5)) + scale_fill_manual(values = c(`home cluster` = "grey70", patch = "#E31A1C", elsewhere = "#9ECAE1")) +
+  theme(axis.text.x = element_text(angle = 40, hjust = 1)) + labs(x = NULL, y = "ADT count / donor median", fill = NULL)
+```
+
+```{r adt-umap, fig.width=13, fig.height=6, fig.cap = figcap("adt-umap")}
+# Protein UMAP of the whole cohort (adt.umap.harmony): left, ADT depth per
+# cell; right, the patch cluster highlighted.
+um <- md %>% mutate(UMAP1 = ex$adt_umap[cell, 1], UMAP2 = ex$adt_umap[cell, 2])
+LEG$`adt-umap` <- c("The patch is the low-ADT corner of the HSC island.",
+  paste0("All ", comma(nrow(um)), " cohort cells on the object's protein UMAP (adt.umap.harmony). Left: nCount_ADT / donor median, log2,",
+         " clipped at +-2. Right: the patch (cluster ", PATCH, ") in red, the main HSC cluster (", HSC_K, ") in green, other cells grey. ", EXCL, "."))
+p1 <- ggplot(shuffle_rows(um), aes(UMAP1, UMAP2, colour = pmin(pmax(log2(adt_ratio), -2), 2))) + geom_point(size = 0.05) +
+  scale_colour_gradient2(low = "#2166AC", mid = "grey85", high = "#B2182B", name = "log2 ADT / donor median") + theme_void(base_size = 11)
+p2 <- ggplot(um %>% mutate(z = case_when(k02 == PATCH ~ "patch", k02 == HSC_K ~ "main HSC cluster", TRUE ~ "other")) %>% arrange(z != "other"),
+             aes(UMAP1, UMAP2, colour = z)) + geom_point(size = 0.05) +
+  scale_colour_manual(values = c(patch = "#E31A1C", `main HSC cluster` = "#1B9E77", other = "grey85"), name = NULL) +
+  guides(colour = guide_legend(override.aes = list(size = 3))) + theme_void(base_size = 11)
+p1 | p2
+```
+
+```{r run-auroc}
+# Barcode-mixing check per run: if a run's ADT were attached to the wrong
+# cells, lineage protein would no longer separate the RNA-defined lineage
+# (AUROC ~ 0.5). AUROC = probability that a random cell of the RNA lineage
+# reads higher than a random other cell of the same run (Mann-Whitney).
+auroc <- function(x, pos) { r <- rank(x); n1 <- sum(pos); n0 <- sum(!pos); (sum(r[pos]) - n1 * (n1 + 1) / 2) / (n1 * n0) }
+CHK <- list(`CD3 in T` = list(p = "CD3", ct = c("Naive T", "CD4 Memory T", "CD8 Memory T")), `CD19 in B` = list(p = "CD19", ct = "B"),
+            `CD14 in monocyte` = list(p = "CD14", ct = "Monocyte"), `CD235ab in late erythroid` = list(p = "CD235ab", ct = "Late Erythroid"),
+            `NCAM in NK` = list(p = "NCAM", ct = "NK"))
+ra <- map_dfr(paste0("LK", 1:6), function(r) {
+  d <- md %>% filter(run == r)
+  imap_dfr(CHK, function(ck, nm) tibble(run = r, check = nm,
+    all = auroc(pdsb[ck$p, d$cell], d$celltype %in% ck$ct),
+    patch = { dd <- d %>% filter(k02 == PATCH); if (sum(dd$celltype %in% ck$ct) >= 10) auroc(pdsb[ck$p, dd$cell], dd$celltype %in% ck$ct) else NA_real_ }))
+})
+LEG$`run-auroc` <- c("Within every run, lineage protein still separates the RNA-defined lineages: no sign of RNA/ADT barcode mixing.",
+  paste0("AUROC of the lineage protein (per-run DSB) for cells of the RNA lineage vs all other cells of the run; 'all' = all cohort cells",
+         " of the run, 'patch' = only the run's cells in the patch (cluster ", PATCH, "; blank if < 10 lineage cells there). 1 = perfect separation,",
+         " 0.5 = none (what scrambled barcodes would give)."))
+ra %>% mutate(across(c(all, patch), ~ round(.x, 2))) %>% pivot_wider(names_from = run, values_from = c(all, patch)) %>% kable(caption = tabcap("run-auroc"))
+```
+
+# Session info
+
+```{r session}
+# Package versions used for this render.
+sessionInfo()
+```

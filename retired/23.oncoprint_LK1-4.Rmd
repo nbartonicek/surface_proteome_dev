@@ -1,0 +1,409 @@
+---
+title: "Oncoprint: Genotype + RNA Signature Calls Across LK1-LK4"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+    self_contained: true
+params:
+  results_dir: "../../results_nf"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE, fig.width = 12)
+
+# Everything this report needs: Seurat objects + metadata (per-patient
+# scoring), the already-collated signature panel (van Galen lineage, NPM1
+# class I/II, LSC17, broad AML Tier 1/2), and ComplexHeatmap for the actual
+# oncoprint. ComplexHeatmap is a real, separate dependency - if this errors
+# on your R install, `BiocManager::install("ComplexHeatmap")` first.
+suppressPackageStartupMessages({
+  library(Seurat)
+  library(dplyr)
+  library(tidyr)
+  library(purrr)
+  library(readr)
+  library(readxl)
+  library(tibble)
+  library(stringr)
+  library(AUCell)
+  library(ComplexHeatmap)
+  library(circlize)
+})
+
+RESULTS_DIR <- params$results_dir
+PROJECT_DIR <- dirname(RESULTS_DIR)
+SIG_DIR <- file.path(PROJECT_DIR, "annotation", "signatures")
+CLINICAL_SHEET <- file.path(PROJECT_DIR, "annotation", "AMGEN_project_samples.xlsx")
+
+# Confirmed on disk (not guessed) - one run per LK label.
+RUN_TBL <- tibble::tribble(
+  ~run_id,                            ~sr_sample,  ~label,
+  "260522_VH01624_461_222JLJVNX",     "LK1-GEX",   "LK1",
+  "260528_VH01624_464_222K7VKNX",     "LK2-GEX",   "LK2",
+  "260717_VH01624_477_222KG22NX",     "LK3-GEX",   "LK3",
+  "260820_VH01624_484_222KYVGNX",     "LK4-GEX",   "LK4"
+)
+```
+
+## Overview
+
+Genotype (where known) plus RNA signature calls, one column per patient,
+across all four sequencing runs (`r paste(RUN_TBL$label, collapse = ", ")`).
+Signatures reused as-is from `annotation/signatures/` - no new signature
+work here, this report is a display layer on top of what's already
+collated and already used in `22.patient_qc_report.Rmd`.
+
+```{r load-signatures}
+# The same panel 22.patient_qc_report.Rmd already scores per patient -
+# reused here unchanged, not re-derived.
+van_galen_sigs <- readRDS(file.path(SIG_DIR, "van_galen_signatures_top50.rds"))
+aml_broad_sigs <- readRDS(file.path(SIG_DIR, "signatures_broad", "aml_broad_signatures.rds"))
+lsc17_coefs    <- readRDS(file.path(SIG_DIR, "signatures_broad", "LSC17_coefficients.rds"))
+
+rna_gene_signatures <- c(van_galen_sigs, aml_broad_sigs)
+cat("RNA signatures loaded:", paste(names(rna_gene_signatures), collapse = ", "), "\n")
+```
+
+## Donor discovery
+
+Donor lists come straight from each run's composition table, same as the
+mito-clone pipeline's `discover_donors()` - not hand-typed, so a run with a
+different donor count won't silently go stale here.
+
+```{r discover-donors}
+# One row per (run, donor) - the unit everything below operates on.
+discover_donors <- function(run_id, results_dir, sr_sample, label) {
+  comp_path <- file.path(results_dir, run_id, "08_annotate", sr_sample, "tables",
+                          "composition_broad_by_sample_name.csv")
+  if (!file.exists(comp_path)) {
+    warning("Composition table not found for ", label, ": ", comp_path)
+    return(tibble())
+  }
+  donors <- sort(unique(read_csv(comp_path, show_col_types = FALSE)$sample_name))
+  tibble(run_id = run_id, sr_sample = sr_sample, label = label, donor_id = donors)
+}
+
+donor_tbl <- pmap_dfr(RUN_TBL, discover_donors, results_dir = RESULTS_DIR)
+donor_tbl <- donor_tbl %>% mutate(patient_col = paste0(label, "_", donor_id))
+
+DT::datatable(donor_tbl, rownames = FALSE)
+```
+
+## Genotype / mutation calls
+
+Real per-sample clinical data from `annotation/AMGEN_project_samples.xlsx`
+("Mutation info" column) - not a naming-convention guess. That column is
+free-text clinical narrative, so genes are pulled out with a curated
+whitelist (compiled by reading every entry in the sheet) checked with
+word-boundary matching, rather than a generic "any uppercase token" regex -
+the latter would misfire on codon notation like "MET237" (Met237 within
+TP53, not a gene called MET) or clinical shorthand like "VRF"/"CLL"/"EM"/"ET".
+A handful of literal typos in the source sheet (`DNMT4A`, `SRSFR`, `FLT-3`,
+`FLT3-ITS`) are normalized to the intended gene - documented here, not
+silently invented, and cross-checked where possible against that row's
+"haem gene panel" column.
+
+```{r parse-mutation-info}
+# Curated from actually scanning every "Mutation info" entry in
+# AMGEN_project_samples.xlsx - see rationale above.
+AML_GENES <- c("TP53","ZRSR2","ASXL1","KMT2A","SETBP1","KRAS","PTPN11","NF1",
+               "FLT3","NPM1","IDH1","IDH2","DNMT3A","NRAS","PPM1D","CEBPA",
+               "STAG2","BRAF","KIT","TET2","UBTF","RUNX1","WT1","GATA1",
+               "GATA2","SRSF2","SH2B3","CALR","MPL","CBL")
+
+GENE_ALIASES <- c("DNMT4A" = "DNMT3A", "SRSFR" = "SRSF2", "FLT-3" = "FLT3", "FLT3-ITS" = "FLT3-ITD")
+
+extract_genes <- function(text) {
+  if (is.na(text)) return(character(0))
+  for (typo in names(GENE_ALIASES)) text <- str_replace_all(text, fixed(typo), GENE_ALIASES[[typo]])
+  hits <- AML_GENES[sapply(AML_GENES, function(g) str_detect(text, paste0("\\b", g, "\\b")))]
+  sort(unique(hits))
+}
+
+mutation_status <- function(text) {
+  if (is.na(text)) return("Unknown")
+  tl <- tolower(text)
+  if (length(extract_genes(text)) > 0) return("Mutated")
+  if (str_detect(tl, "confirmed healthy|normal karyotype")) return("WT/Normal")
+  if (str_detect(tl, "waiting")) return("Pending")
+  "Unknown"
+}
+
+clinical_tbl <- read_excel(CLINICAL_SHEET, sheet = "Sheet1") %>%
+  filter(!is.na(Sample)) %>%
+  transmute(
+    sample_sheet_id = Sample,
+    mutation_text = `Mutation info`,
+    mutated_genes = map(mutation_text, extract_genes),
+    mutation_status = map_chr(mutation_text, mutation_status)
+  )
+
+DT::datatable(clinical_tbl %>% mutate(mutated_genes = map_chr(mutated_genes, paste, collapse = ", ")),
+              rownames = FALSE)
+```
+
+Matching each donor to its row in the clinical sheet: IDs are formatted
+inconsistently between the two sources (`HBDN-501` in the sheet vs
+`HBDN501-KMT2A` as the donor_id, `WEI21/26-17` vs `WEI21_26-17_NK`), so
+matching strips separators and compares normalized prefixes - confirmed
+against every real donor in LK1-LK4 to resolve to exactly one sheet row
+each, except `normal-01` (LK1), which genuinely has no matching row in the
+sheet (not a matching bug - checked directly, that exact label isn't
+there).
+
+```{r match-clinical-to-donors}
+normalize_id <- function(x) toupper(gsub("[-_/ ]", "", x))
+
+match_clinical <- function(donor_id) {
+  nd <- normalize_id(donor_id)
+  hits <- clinical_tbl$sample_sheet_id[
+    sapply(normalize_id(clinical_tbl$sample_sheet_id), function(s) startsWith(nd, s) || startsWith(s, nd))
+  ]
+  if (length(hits) == 0) return(NA_character_)
+  hits[1]  # first match; sheet has no duplicate Sample values among these hits in practice
+}
+
+donor_tbl <- donor_tbl %>%
+  mutate(
+    sample_sheet_id = map_chr(donor_id, match_clinical),
+    mutation_status = clinical_tbl$mutation_status[match(sample_sheet_id, clinical_tbl$sample_sheet_id)],
+    mutated_genes = clinical_tbl$mutated_genes[match(sample_sheet_id, clinical_tbl$sample_sheet_id)]
+  )
+
+DT::datatable(
+  donor_tbl %>% mutate(mutated_genes = map_chr(mutated_genes, ~ if (is.null(.x)) "" else paste(.x, collapse = ", "))) %>%
+    select(label, donor_id, sample_sheet_id, mutation_status, mutated_genes),
+  rownames = FALSE
+)
+```
+
+## Per-patient signature scoring
+
+For each patient: load their Seurat object (same `find_seurat_object()`
+fallback chain as `22.patient_qc_report.Rmd`), score every signature with
+AUCell, then take the median AUCell score across malignant cells only
+(falling back to all cells if `malignant_call` isn't available for that
+patient) - one number per patient per signature. A patient whose Seurat
+object can't be found is skipped, not fabricated - shows up as blank/NA in
+the oncoprint rather than a guessed value.
+
+```{r find-seurat-object-fn}
+# Same candidate-path chain as 22.patient_qc_report.Rmd, unchanged.
+find_seurat_object <- function(run_id, sr_sample, donor_id, results_dir, project_dir) {
+  run_dir <- file.path(results_dir, run_id)
+  annot_dir <- file.path(project_dir, "results", "seurat_annotated", run_id)
+  sample_prefix <- sub("-GEX$", "", sr_sample)
+
+  nf_numbat_dir <- file.path(run_dir, "rds", "10_numbat_annotation", sr_sample, "rds")
+  nf_numbat_candidates <- if (dir.exists(nf_numbat_dir)) {
+    list.files(nf_numbat_dir,
+               pattern = paste0("^", sample_prefix, "_projected_CITE_DSB_Numbat_integrated\\.rds$"),
+               full.names = TRUE)
+  } else character(0)
+
+  numbat_dir <- file.path(annot_dir, "numbat")
+  numbat_candidates <- if (dir.exists(numbat_dir)) {
+    list.files(numbat_dir,
+               pattern = paste0("^", sample_prefix, "_projected_CITE_DSB_Numbat_integrated\\.rds$"),
+               full.names = TRUE)
+  } else character(0)
+
+  candidates <- c(
+    nf_numbat_candidates,
+    numbat_candidates,
+    file.path(annot_dir, "demux_singlets_annotated_seurat.rds"),
+    file.path(run_dir, "rds", "08_annotate", sr_sample, "rds", "demux_singlets_annotated_seurat.rds"),
+    file.path(run_dir, "08_annotate", sr_sample, paste0(sr_sample, "_projected_CITE_DSB_BoneMarrowMap.rds"))
+  )
+  candidates <- candidates[file.exists(candidates)]
+  if (length(candidates) == 0) return(NA_character_)
+  candidates[1]
+}
+```
+
+```{r score-patient-fn}
+# One AUCell pass per patient's Seurat object, restricted to that donor's
+# own cells and (where available) that donor's malignant cells only -
+# scoring a signature against a mix of malignant+normal cells would dilute
+# a signal that's really specific to the tumour compartment.
+score_patient_signatures <- function(seurat_path, donor_id, gene_signatures) {
+  seu <- tryCatch(readRDS(seurat_path), error = function(e) NULL)
+  if (is.null(seu)) return(NULL)
+
+  if ("sample_name" %in% colnames(seu@meta.data)) {
+    seu <- subset(seu, subset = sample_name == donor_id)
+  }
+  if (ncol(seu) == 0) return(NULL)
+
+  if ("RNA" %in% names(seu@assays)) {
+    Seurat::DefaultAssay(seu) <- "RNA"
+    if (inherits(seu[["RNA"]], "Assay5")) seu <- SeuratObject::JoinLayers(seu, assay = "RNA")
+  }
+
+  expr <- tryCatch(GetAssayData(seu, assay = "RNA", layer = "data"), error = function(e) NULL)
+  if (is.null(expr)) return(NULL)
+
+  gene_signatures <- map(gene_signatures, ~ intersect(.x, rownames(expr)))
+  gene_signatures <- gene_signatures[lengths(gene_signatures) >= 3]
+  if (length(gene_signatures) == 0) return(NULL)
+
+  cells_rankings <- AUCell_buildRankings(expr, plotStats = FALSE, verbose = FALSE)
+  cells_auc <- AUCell_calcAUC(gene_signatures, cells_rankings, verbose = FALSE)
+  auc_mat <- t(as.matrix(AUCell::getAUC(cells_auc)))  # cells x signatures
+
+  use_cells <- rownames(auc_mat)
+  if ("malignant_call" %in% colnames(seu@meta.data)) {
+    mal_cells <- colnames(seu)[!is.na(seu$malignant_call) & seu$malignant_call == "Malignant"]
+    if (length(mal_cells) >= 10) use_cells <- intersect(use_cells, mal_cells)
+  }
+
+  apply(auc_mat[use_cells, , drop = FALSE], 2, median, na.rm = TRUE)
+}
+```
+
+```{r run-scoring}
+# Runs the (real, per-Seurat-object) scoring above for every patient - this
+# is genuine per-donor compute across all 4 runs, not something testable
+# without the actual cluster data.
+score_one_donor <- function(run_id, sr_sample, label, donor_id, patient_col, ...) {
+  # ... absorbs donor_tbl's other columns (sample_sheet_id, mutation_status,
+  # mutated_genes, etc.) - pmap() over a data frame passes every column as a
+  # named argument, so this function needs to tolerate columns added to
+  # donor_tbl upstream that it doesn't itself use.
+  seurat_path <- find_seurat_object(run_id, sr_sample, donor_id, RESULTS_DIR, PROJECT_DIR)
+  if (is.na(seurat_path)) {
+    message(patient_col, ": no Seurat object found - leaving blank")
+    return(NULL)
+  }
+  scores <- tryCatch(
+    score_patient_signatures(seurat_path, donor_id, rna_gene_signatures),
+    error = function(e) { message(patient_col, ": scoring failed - ", conditionMessage(e)); NULL }
+  )
+  if (is.null(scores)) return(NULL)
+  as_tibble(as.list(scores)) %>% mutate(patient_col = patient_col, .before = 1)
+}
+
+score_tbl <- pmap_dfr(donor_tbl, score_one_donor)
+```
+
+## Binarizing signature scores
+
+A signature is called `Positive` for a patient if their median AUCell score
+is above that signature's own across-patient median (i.e. relative to the
+other patients actually scored here, not an absolute external cutoff -
+there's no established absolute AUCell threshold for these particular gene
+sets in this cohort). `NA` means the patient couldn't be scored for that
+signature (no Seurat object, or too few signature genes detected) - shown
+as blank in the oncoprint, not folded into `Negative`.
+
+```{r binarize-scores}
+binarize_signature <- function(x) {
+  if (all(is.na(x))) return(x)
+  m <- median(x, na.rm = TRUE)
+  ifelse(is.na(x), NA_character_, ifelse(x > m, "Positive", "Negative"))
+}
+
+sig_cols <- setdiff(names(score_tbl), "patient_col")
+binarized_tbl <- score_tbl %>%
+  mutate(across(all_of(sig_cols), binarize_signature))
+```
+
+## Oncoprint
+
+```{r build-matrix}
+# ComplexHeatmap::oncoPrint() wants a matrix (rows = features, columns =
+# samples) of short string codes. Rows here: one per gene that's actually
+# mutated in at least one patient in this cohort (not every gene in
+# AML_GENES - that would mostly be blank), plus every signature. Patient
+# columns come from the full donor list, not just the ones that scored/
+# matched successfully, so a missing patient still gets a column, just an
+# empty one rather than disappearing silently.
+all_patients <- donor_tbl$patient_col
+
+# Mutant: gene detected in that patient's own mutation info.
+# WT: not detected, AND the sheet explicitly says this patient is clean
+#     (mutation_status == "WT/Normal", e.g. "confirmed healthy") - a real
+#     confirmed-negative, not an assumption.
+# NA: not detected and not confirmed clean - genuinely unknown (untested,
+#     pending, or no clinical-sheet match at all) - never upgraded to WT.
+gene_call <- function(patient_genes, status, gene) {
+  if (!is.null(patient_genes) && gene %in% patient_genes) return("Mutant")
+  if (!is.na(status) && status == "WT/Normal") return("WT")
+  NA_character_
+}
+
+observed_genes <- sort(unique(unlist(donor_tbl$mutated_genes)))
+
+gene_mat <- sapply(observed_genes, function(g) {
+  mapply(gene_call, donor_tbl$mutated_genes, donor_tbl$mutation_status, MoreArgs = list(gene = g))
+})
+rownames(gene_mat) <- all_patients
+gene_mat <- t(gene_mat)
+
+sig_mat <- binarized_tbl %>%
+  right_join(tibble(patient_col = all_patients), by = "patient_col") %>%
+  arrange(match(patient_col, all_patients)) %>%
+  select(all_of(sig_cols)) %>%
+  t()
+colnames(sig_mat) <- all_patients
+
+onco_mat <- rbind(gene_mat, sig_mat)
+onco_mat[is.na(onco_mat)] <- ""
+```
+
+```{r oncoprint-plot, fig.height=12}
+# Fixed, meaningful colors throughout: red = confirmed mutant, grey = WT,
+# blank = unknown (never colored, since it isn't a call). Signature rows
+# use their own Positive/Negative scale so the two row blocks stay visually
+# distinct despite sharing the same plot.
+col_fun <- c("Mutant" = "firebrick3", "WT" = "grey70",
+             "Positive" = "steelblue4", "Negative" = "grey85")
+
+alter_fun <- c(
+  background = function(x, y, w, h) grid::grid.rect(x, y, w, h, gp = grid::gpar(fill = "grey95", col = "white")),
+  setNames(
+    lapply(names(col_fun), function(v) {
+      force(v)
+      function(x, y, w, h) grid::grid.rect(x, y, w, h, gp = grid::gpar(fill = col_fun[[v]], col = "white"))
+    }),
+    names(col_fun)
+  )
+)
+
+oncoPrint(
+  onco_mat,
+  alter_fun = alter_fun,
+  col = col_fun,
+  row_order = rownames(onco_mat),
+  row_split = c(rep("Mutation calls", nrow(gene_mat)), rep("RNA signatures", nrow(sig_mat))),
+  column_split = donor_tbl$label[match(all_patients, donor_tbl$patient_col)],
+  column_title = "Mutation calls + RNA signature calls, LK1-LK4",
+  heatmap_legend_param = list(title = "Call")
+)
+```
+
+## Notes / caveats
+
+- Mutation calls come from `AMGEN_project_samples.xlsx`'s free-text "Mutation
+  info" column, parsed with a curated gene whitelist + word-boundary matching
+  (validated against every real entry in the sheet as of when this was
+  written - re-check if the sheet gets updated with new phrasing patterns).
+  `WT` only appears where the sheet explicitly says the patient is clean
+  (e.g. "confirmed healthy", "normal karyotype") - a gene simply not being
+  mentioned does NOT get called `WT`, it's left blank (unknown), since
+  "not mentioned" could mean untested rather than tested-and-negative.
+- `normal-01` (LK1) has no matching row in the clinical sheet at all
+  (checked directly, not a matching bug) - shows entirely blank.
+- Signature positivity is relative to the patients actually in this report,
+  not an absolute cutoff - adding or removing runs will shift the per-signature
+  median and can flip borderline calls.
+- Untested against live cluster data (no cluster execution access when this
+  was written) - the scoring/binarizing/plotting logic is straightforward and
+  mirrors `22.patient_qc_report.Rmd`'s already-validated approach, but this
+  specific script has not been run end-to-end. The mutation-parsing and
+  ID-matching logic (the new parts) *was* tested directly against real
+  strings pulled from the sheet and every real donor ID from LK1-LK4.

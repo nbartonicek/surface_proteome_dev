@@ -1,0 +1,552 @@
+---
+title: "Filtered cohort, oncoprint v2 and stem/progenitor UMAP"
+subtitle: "LK1-LK6, 19 donors (5 normals, 14 AML); de-novo Harmony UMAP of every stem/progenitor cell type"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  dsb_cache: "../../results/DSB_normalisation/cache"
+  joint_cache: "../../results/joint_umap/cache"
+  cache40: "../../results/cohort_biotin_tp53/cache"
+  hsc_cache: "../../results/hsc_lmpp_umap/cache"
+  out_dir: "../../results/stem_progenitor_umap"
+  annot_dir: "../../annotation"
+  onco_dir: "../../results/oncoprint"
+  # HBDN498-TP53 = B-ALL; AWEI486 = removed from cohort (55 mapped cells);
+  # MOLM13 = cell line; normal-CD34-01 = CD34-enriched, not whole marrow
+  # (already excluded in script 40).
+  exclude_donors: !r c("HBDN498-TP53", "AWEI486", "MOLM13", "normal-CD34-01")
+  expected_normals: !r c("normal-01", "normal-02", "HBDN557", "HBDN619", "HBDN601")
+  n_hvg: 2000
+  n_pcs: 50
+  n_dims: 30
+  # 0.8 chosen in 44.resolution_benchmark (0.3, 0.5, 0.8, 1.2, 1.6 compared):
+  # it is the lowest resolution at which the normal cells separate from the
+  # AML clumps (28 clusters; 0.3 gave 17).
+  cluster_resolution: 0.8
+  rebuild: FALSE
+---
+
+```{r setup, include=FALSE}
+# Same conventions as script 40: every figure is written as a PNG embedded in
+# the HTML and as a PDF in the shared figure folder (prefix "44_") for reuse
+# in slides.
+PDF_DIR <- "../../results/figures/pdfs"
+dir.create(PDF_DIR, recursive = TRUE, showWarnings = FALSE)
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 7, dev = c("png", "pdf"), dpi = 150,
+                      fig.path = file.path(PDF_DIR, "44_"))
+
+# Packages: Seurat + harmony for the embedding, ComplexHeatmap for the
+# oncoprint, tidyverse pieces for everything else.
+suppressPackageStartupMessages({
+  library(Seurat); library(SeuratObject); library(harmony)
+  library(dplyr); library(tidyr); library(tibble); library(stringr); library(purrr)
+  library(ggplot2); library(scales); library(readxl); library(DT); library(patchwork)
+  library(ComplexHeatmap)
+})
+set.seed(1234)
+theme_set(theme_bw(base_size = 12))
+
+# Output folders. The cache folder holds the objects that later scripts
+# (45 onwards) read instead of recomputing: filtered cell table, donor table,
+# the Harmony/UMAP stem-progenitor object and its per-cell table.
+OUT_DIR <- params$out_dir; CACHE_DIR <- file.path(OUT_DIR, "cache"); TAB_DIR <- file.path(OUT_DIR, "tables")
+for (d in c(OUT_DIR, CACHE_DIR, TAB_DIR)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+# Shared bespoke cell type palette (Stromal = grey25) and the lineage
+# grouping lineage_of(); sourced rather than re-declared so every script uses
+# one copy. The file only draws its reference UMAPs when run directly.
+source("../lab_archives/7.Benchmarking-cell_type_annotation/00.celltype_palette.R")
+
+# Group colours carried over from script 40 so figures stay comparable.
+run_cols  <- setNames(RColorBrewer::brewer.pal(6, "Dark2"), paste0("LK", 1:6))
+cat_cols  <- c(Cancer = "#E31A1C", Normal = "#2171B5")
+geno_cols <- c(Normal = "#2171B5", TP53 = "#B2182B", FLT3 = "#E08214", `KRAS/NRAS` = "#7B3294", Other = "grey50")
+disease_cols <- c(Healthy = "#2171B5", Diagnosis = "#FDB863", Refractory = "#5E3C99", Unknown = "grey70")
+
+# Zeng differentiation patterns, recoloured so neighbouring patterns are easy
+# to tell apart while still reading along the hierarchy: stem/primitive
+# patterns in green/cyan, lymphoid blue, megakaryocyte/erythroid in
+# lilac/magenta, early-to-intermediate myeloid yellow -> orange -> brown,
+# GMP purple and the monocytic end in salmon/red. Fixed for all 12 patterns so
+# a pattern keeps its colour whichever donors are present.
+zeng_cols <- c(`c01 - HSC/MPP` = "#1B7837", `c02 - LMPP` = "#35B7E5", `c03 - Early Lymphoid` = "#2166AC",
+               `c04 - HSC/MEP` = "#A6D854", `c05 - MEP/MkP` = "#BC80BD", `c06 - Erythroid` = "#C51B8A",
+               `c07 - Early Myeloid` = "#E6AB02", `c08 - Intermediate` = "#F16913",
+               `c09 - Intermediate / pDC` = "#8C510A", `c10 - GMP` = "#6A3D9A",
+               `c11 - ProMono` = "#FB9A99", `c12 - Mono` = "#B2182B")
+
+# Draws points in random order so no group is systematically painted on top.
+shuffle_rows <- function(d) d[sample.int(nrow(d)), , drop = FALSE]
+```
+
+# Aim
+
+First part of the 44+ series, on a cleaned cohort:
+
+1. remove HBDN498-TP53, AWEI486 and MOLM13 (and the CD34-enriched normal, as in
+   script 40), leaving exactly five normals: normal-01, normal-02, HBDN557,
+   HBDN619 and HBDN601;
+2. redraw the oncoprint on that cohort, with lineage reduced to one number
+   (% stem/progenitor of all cells) and Zeng patterns in distinct colours;
+3. build a new, non-projected UMAP of **all stem/progenitor cell types** (HSC MPP
+   and LMPP as in script 34, plus MEP, GMPs, cycling progenitors,
+   EoBasoMast and megakaryocyte precursors);
+4. show how sample type, genotype group, disease state, batch, cell type, Zeng
+   pattern and other cell- and donor-level variables sit on that UMAP.
+
+# Conclusions
+
+*To be filled in once the figures have been reviewed.*
+
+# 1. Cohort after filtering
+
+```{r cohort}
+# Per-cell metadata for all six runs from report 36's caches - the same
+# source as script 40 (only the metadata table is kept; the ADT matrices are
+# not needed here). Donor annotation from the newest oncoprint table.
+RUNS <- paste0("LK", 1:6)
+md_raw <- bind_rows(lapply(RUNS, function(r) readRDS(file.path(params$dsb_cache, paste0("slim_", r, ".rds")))$md))
+
+onco_files <- sort(list.files(params$onco_dir, pattern = "^AML_cohort_oncoprint_table_.*\\.xlsx$", full.names = TRUE))
+onco <- as.data.frame(read_excel(tail(onco_files, 1), sheet = 1))
+
+# Table of what is removed and why, so the exclusions are visible in the report.
+knitr::kable(onco %>% filter(Donor_ID %in% params$exclude_donors) %>%
+               transmute(donor = Donor_ID, run = Run, category = Sample_category,
+                         reason = recode(Donor_ID, `HBDN498-TP53` = "B-ALL, not AML", AWEI486 = "removed on request (55 mapped cells)",
+                                         MOLM13 = "cell line", `normal-CD34-01` = "CD34-enriched, not whole marrow")),
+             caption = sprintf("Removed before anything is computed (oncoprint table: %s)", basename(tail(onco_files, 1))))
+```
+
+```{r donor-meta}
+# Donor table as in script 40: mutation flags, genotype group with priority
+# TP53 > FLT3 > KRAS/NRAS, clinical fields. Normals get disease state
+# "Healthy" (normal-01 is blank in the oncoprint table); an AML donor with no
+# recorded state is "Unknown" rather than dropped.
+MUT_COLS <- c("TP53", "KRAS_NRAS", "FLT3", "NPM1", "DNMT3A", "Spliceosome", "KMT2A_translocation", "Complex_karyotype")
+donor_meta <- onco %>%
+  filter(!Donor_ID %in% params$exclude_donors) %>%
+  transmute(donor = Donor_ID, category = Sample_category, disease_state = Disease_state, BM_Blast_pct,
+            cell_state_tier = Cell_state_tier, LSC17_score, FAB, ELN,
+            across(all_of(MUT_COLS), ~ !is.na(.x) & .x %in% c("Mutant", "Yes")), Other_mutations) %>%
+  mutate(genotype_group = case_when(category == "Normal" ~ "Normal", TP53 ~ "TP53", FLT3 ~ "FLT3", KRAS_NRAS ~ "KRAS/NRAS", TRUE ~ "Other"),
+         genotype_group = factor(genotype_group, levels = names(geno_cols)),
+         disease_state = case_when(category == "Normal" ~ "Healthy", is.na(disease_state) ~ "Unknown", TRUE ~ disease_state))
+
+# Hard checks: exactly the five requested normals, and no cell line left.
+# These stop the render rather than letting a wrong cohort flow downstream.
+normals <- sort(donor_meta$donor[donor_meta$category == "Normal"])
+if (!setequal(normals, params$expected_normals))
+  stop("Normals in cohort (", paste(normals, collapse = ", "), ") differ from expected (",
+       paste(params$expected_normals, collapse = ", "), ")")
+stopifnot(!any(donor_meta$category == "Cell line"), !"MOLM13" %in% donor_meta$donor)
+
+# Cells: same filters as script 40 (annotated cells of retained donors), plus
+# donor-level annotation and the lineage of each broad cell type.
+md <- md_raw %>% filter(sample_name %in% donor_meta$donor, !is.na(predicted_CellType_Broad)) %>%
+  mutate(donor = sample_name, run = factor(run, levels = RUNS),
+         celltype = factor(predicted_CellType_Broad, levels = intersect(celltype_order, unique(predicted_CellType_Broad))),
+         lineage = lineage_of(predicted_CellType_Broad)) %>%
+  left_join(donor_meta %>% select(donor, category, genotype_group, disease_state), by = "donor")
+stopifnot(!any(is.na(md$category)), setequal(unique(md$donor), donor_meta$donor))
+celltype_cols <- check_palette(md$predicted_CellType_Broad)
+
+# Donor order used everywhere: normals, then TP53, FLT3, KRAS/NRAS, other;
+# within a group by run then name (same rule as script 40).
+donor_order <- donor_meta %>% left_join(md %>% distinct(donor, run), by = "donor") %>%
+  arrange(genotype_group, run, donor) %>% pull(donor)
+
+# % stem/progenitor = stem/progenitor cells / all annotated cells of the
+# donor (Stromal included in the denominator). Computed from the cells
+# actually in this cohort rather than read from the oncoprint table, which
+# used a slightly different QC filter.
+pct_stem_tbl <- md %>% group_by(donor) %>% summarise(n_cells = n(), pct_stem = 100 * mean(lineage == "Stem / progenitor"), .groups = "drop")
+
+# Zeng differentiation pattern per donor from script 40's cache. It is a
+# per-donor classification (each donor's own composition against fixed
+# reference centroids), so removing other donors does not change it.
+zeng <- readRDS(file.path(params$cache40, "zeng_pattern_per_donor.rds"))
+stopifnot(all(zeng$zeng_pattern %in% names(zeng_cols)))
+donor_meta <- donor_meta %>% left_join(pct_stem_tbl, by = "donor") %>%
+  left_join(zeng %>% select(donor, zeng_pattern, zeng_r, pct_GMP), by = "donor") %>%
+  mutate(donor = factor(donor, levels = donor_order)) %>% arrange(donor)
+md <- md %>% left_join(donor_meta %>% transmute(donor = as.character(donor), zeng_pattern), by = "donor")
+
+# Saved for scripts 45+: the filtered cell table and the donor table.
+saveRDS(md, file.path(CACHE_DIR, "cohort_cells_md.rds"))
+saveRDS(list(donor_meta = donor_meta, donor_order = donor_order), file.path(CACHE_DIR, "cohort_donor_meta.rds"))
+write.csv(donor_meta, file.path(TAB_DIR, "cohort_donor_meta.csv"), row.names = FALSE)
+
+cat(sprintf("%s cells, %d donors (%d normal, %d AML)\n", comma(nrow(md)), length(donor_order),
+            sum(donor_meta$category == "Normal"), sum(donor_meta$category == "Cancer")))
+```
+
+```{r donor-table}
+# The retained cohort in oncoprint order.
+knitr::kable(donor_meta %>% left_join(md %>% distinct(donor, run) %>% mutate(donor = factor(donor, levels = donor_order)), by = "donor") %>%
+               transmute(donor, run, category, genotype_group, disease_state, BM_Blast_pct, zeng_pattern,
+                         `% stem/progenitor` = round(pct_stem, 1), n_cells),
+             caption = "Retained donors in oncoprint order")
+```
+
+# 2. Oncoprint
+
+```{r oncoprint, fig.height=14, fig.width=14}
+# Mutation matrix as in script 40: curated driver columns, then every gene
+# named in Other_mutations. Normals are shown WT on every row; an AML donor
+# without a call is blank (not called), never upgraded to WT.
+other_genes <- donor_meta %>% filter(!is.na(Other_mutations)) %>% pull(Other_mutations) %>% str_split(",\\s*") %>% unlist() %>% unique() %>% sort()
+ROW_ORDER <- c("TP53", "FLT3", "KRAS_NRAS", "NPM1", "DNMT3A", "Spliceosome", "KMT2A_translocation", "Complex_karyotype")
+row_names <- c(ROW_ORDER, other_genes)
+onco_mat <- sapply(donor_order, function(d) {
+  r <- donor_meta[donor_meta$donor == d, ]
+  others <- if (is.na(r$Other_mutations)) character(0) else str_split(r$Other_mutations, ",\\s*")[[1]]
+  vapply(row_names, function(g) {
+    hit <- if (g %in% MUT_COLS) isTRUE(r[[g]]) else g %in% others
+    if (hit) "Mutant" else if (r$category == "Normal") "WT" else ""
+  }, character(1))
+})
+rownames(onco_mat) <- str_replace_all(row_names, "_", "/")
+write.csv(onco_mat, file.path(TAB_DIR, "oncoprint_matrix.csv"))
+
+# Cell drawing functions for the oncoprint grid.
+col_fun <- c(Mutant = "firebrick3", WT = "grey75")
+alter_fun <- c(background = function(x, y, w, h) grid::grid.rect(x, y, w, h, gp = grid::gpar(fill = "grey95", col = "white")),
+               Mutant = function(x, y, w, h) grid::grid.rect(x, y, w, h, gp = grid::gpar(fill = col_fun["Mutant"], col = "white")),
+               WT = function(x, y, w, h) grid::grid.rect(x, y, w, h, gp = grid::gpar(fill = col_fun["WT"], col = "white")))
+
+# Top annotation. Changes from script 40: the five-way lineage stacked bar is
+# replaced by a single green bar of % stem/progenitor (0-100, value printed
+# underneath via the axis), and Zeng patterns use the fixed zeng_cols
+# palette. Only the Zeng levels present are passed so the legend lists those.
+tier_levels <- c("Primitive/Intermediate", "GMP", "Mature", "Normal")
+tier_cols <- setNames(c("purple4", "goldenrod2", "seagreen", "grey60"), tier_levels)
+batch_vec <- md %>% distinct(donor, run) %>% { setNames(as.character(.$run), .$donor) } %>% .[donor_order]
+top_ann <- HeatmapAnnotation(
+  Sample_type     = as.character(donor_meta$category),
+  Genotype_group  = as.character(donor_meta$genotype_group),
+  Disease_state   = donor_meta$disease_state,
+  Batch           = batch_vec,
+  BM_Blast_pct    = as.numeric(donor_meta$BM_Blast_pct),
+  Cell_state_tier = factor(donor_meta$cell_state_tier, levels = tier_levels),
+  Zeng_pattern    = donor_meta$zeng_pattern,
+  pct_GMP         = as.numeric(donor_meta$pct_GMP),
+  LSC17           = as.numeric(donor_meta$LSC17_score),
+  `Stem/progenitor %` = anno_barplot(donor_meta$pct_stem, ylim = c(0, 100), gp = grid::gpar(fill = lineage_cols[["Stem / progenitor"]], col = NA),
+                                     height = unit(1.6, "cm"), bar_width = 0.85, axis_param = list(at = c(0, 50, 100))),
+  Cells           = anno_barplot(donor_meta$n_cells, height = unit(1.2, "cm")),
+  col = list(
+    Sample_type     = c(Cancer = "firebrick3", Normal = "steelblue4"),
+    Genotype_group  = geno_cols,
+    Disease_state   = disease_cols[intersect(names(disease_cols), donor_meta$disease_state)],
+    Batch           = run_cols,
+    BM_Blast_pct    = circlize::colorRamp2(c(0, 100), c("white", "darkgreen")),
+    Cell_state_tier = tier_cols,
+    Zeng_pattern    = zeng_cols[intersect(names(zeng_cols), donor_meta$zeng_pattern)],
+    pct_GMP         = circlize::colorRamp2(c(0, 40), c("white", "#33A02C")),
+    LSC17           = circlize::colorRamp2(range(donor_meta$LSC17_score, na.rm = TRUE), c("white", "darkorange"))),
+  na_col = "grey90", annotation_name_side = "left", annotation_name_gp = grid::gpar(fontsize = 9),
+  gap = unit(1, "mm"))
+
+# Columns fixed to donor_order and split by genotype group; no right-hand
+# per-row barplot (percentages are printed on the left).
+ht <- oncoPrint(onco_mat, alter_fun = alter_fun, col = col_fun, row_order = seq_len(nrow(onco_mat)),
+                column_order = seq_along(donor_order), column_split = donor_meta$genotype_group,
+                top_annotation = top_ann, right_annotation = NULL, show_pct = TRUE,
+                show_column_names = TRUE, column_names_gp = grid::gpar(fontsize = 9), column_names_rot = 60,
+                column_title = "AML cohort LK1-LK6 (19 donors): normals, then AML by TP53 / FLT3 / KRAS-NRAS",
+                heatmap_legend_param = list(title = "Call"))
+draw(ht, merge_legends = TRUE)
+```
+
+# 3. Stem/progenitor UMAP
+
+The compartment is re-embedded from raw counts, as in script 34, but now with
+every cell type in the stem/progenitor lineage:
+`r paste(names(celltype_cols)[lineage_of(names(celltype_cols)) == "Stem / progenitor"], collapse = ", ")`.
+Variable genes are chosen within the compartment, PCA is corrected with Harmony on
+run (batch), and clusters are called on the Harmony embedding.
+
+```{r build-umap}
+# Stem/progenitor broad types, from the shared lineage grouping.
+STEM_TYPES <- names(celltype_cols)[lineage_of(names(celltype_cols)) == "Stem / progenitor"]
+SUB_PATH <- file.path(CACHE_DIR, "stem_progenitor_harmony.rds")
+
+# Build (or read the cached) object. Per-run slim Seurat objects from report
+# 32 carry raw RNA counts; cells are prefixed with the run (add.cell.ids) so
+# their names match the "LK1_<barcode>" IDs of the metadata table, and only
+# cells present in the filtered cohort table are kept - this is where the
+# excluded donors drop out. Steps and parameters follow script 34
+# (2000 HVGs, 50 PCs, Harmony on run, 30 dims for UMAP and neighbours);
+# scale.data is dropped before saving to keep the cache small.
+if (!file.exists(SUB_PATH) || params$rebuild) {
+  keep_cells <- md$cell[md$predicted_CellType_Broad %in% STEM_TYPES]
+  objs <- lapply(RUNS, function(r) {
+    o <- readRDS(file.path(params$joint_cache, paste0("slim_", r, ".rds")))
+    o <- RenameCells(o, add.cell.id = r)
+    keep <- intersect(colnames(o), keep_cells)
+    if (length(keep) == 0) return(NULL)
+    subset(o, cells = keep)
+  })
+  objs <- objs[!vapply(objs, is.null, logical(1))]
+  obj <- merge(objs[[1]], y = objs[-1]); rm(objs); gc(verbose = FALSE)
+  obj <- JoinLayers(obj)
+  obj <- NormalizeData(obj, verbose = FALSE)
+  obj <- FindVariableFeatures(obj, nfeatures = params$n_hvg, verbose = FALSE)
+  obj <- ScaleData(obj, features = VariableFeatures(obj), verbose = FALSE)
+  obj <- RunPCA(obj, features = VariableFeatures(obj), npcs = params$n_pcs, verbose = FALSE)
+  obj[["RNA"]]$scale.data <- NULL; gc(verbose = FALSE)
+  obj <- RunHarmony(obj, group.by.vars = "run", reduction.use = "pca", reduction.save = "harmony",
+                    project.dim = FALSE, verbose = FALSE)
+  obj <- RunUMAP(obj, reduction = "harmony", dims = 1:params$n_dims, reduction.name = "umap", verbose = FALSE)
+  obj <- FindNeighbors(obj, reduction = "harmony", dims = 1:params$n_dims, verbose = FALSE)
+  obj <- FindClusters(obj, resolution = params$cluster_resolution, cluster.name = "sp_cluster", verbose = FALSE)
+  obj@misc$sp_cluster_resolution <- params$cluster_resolution
+  saveRDS(obj, SUB_PATH)
+} else {
+  obj <- readRDS(SUB_PATH)
+  # The cached object keeps its clusters, so a changed cluster_resolution
+  # would otherwise be ignored. If the cached call was made at a different
+  # resolution (or predates this record, i.e. the original 0.3), clusters are
+  # re-called - the embedding and UMAP are untouched - and the cache is
+  # re-saved so later scripts see the same clusters. The SNN graph is rebuilt
+  # on the same Harmony dims first in case it was not kept in the cache; in
+  # 44.resolution_benchmark this reproduced the original 0.3 clusters exactly.
+  if (!identical(obj@misc$sp_cluster_resolution, params$cluster_resolution)) {
+    obj <- FindNeighbors(obj, reduction = "harmony", dims = 1:params$n_dims, verbose = FALSE)
+    obj <- FindClusters(obj, resolution = params$cluster_resolution, cluster.name = "sp_cluster", verbose = FALSE)
+    obj@misc$sp_cluster_resolution <- params$cluster_resolution
+    saveRDS(obj, SUB_PATH)
+  }
+}
+stopifnot(all(colnames(obj) %in% md$cell))
+```
+
+```{r umap-table}
+# Per-cell table for plotting and for reuse by scripts 45+: UMAP coordinates,
+# cluster, cohort metadata, cell-cycle phase and the two tumour-cell calls.
+# Cell cycle: script 34's scores computed on the full joint object (scoring
+# a homogeneous subset centres the module scores on itself and calls ~60% of
+# cells cycling by chance - see script 34). Numbat: the per-cell call is a
+# list of CNV segments or "unassigned"; any segment list = a CNV clone was
+# assigned to the cell.
+cc <- readRDS(file.path(params$hsc_cache, "cell_cycle_scores_fullobject.rds"))
+um <- as.data.frame(Embeddings(obj, "umap")) %>% setNames(c("UMAP1", "UMAP2")) %>% rownames_to_column("cell") %>%
+  mutate(sp_cluster = factor(obj$sp_cluster[cell])) %>%
+  left_join(md %>% select(cell, donor, run, category, genotype_group, disease_state, zeng_pattern, celltype,
+                          predicted_CellType, numbat_call, copykat_call, nCount_RNA), by = "cell") %>%
+  left_join(cc %>% select(cell, Phase), by = "cell") %>%
+  mutate(donor = factor(donor, levels = donor_order),
+         celltype = droplevels(celltype),
+         disease_state = factor(disease_state, levels = intersect(names(disease_cols), disease_state)),
+         zeng_pattern = factor(zeng_pattern, levels = intersect(names(zeng_cols), zeng_pattern)),
+         cell_cycle = factor(replace_na(Phase, "Not scored"), levels = c("G1", "S", "G2M", "Not scored")),
+         numbat = ifelse(is.na(numbat_call) | numbat_call == "unassigned", "No CNV clone", "CNV clone assigned"),
+         copykat = replace_na(copykat_call, "not run"))
+saveRDS(um, file.path(CACHE_DIR, "stem_progenitor_umap_cells.rds"))
+write.csv(um, file.path(TAB_DIR, "stem_progenitor_umap_cells.csv"), row.names = FALSE)
+cat(sprintf("Stem/progenitor compartment: %s cells, %d donors, %d clusters (resolution %g)\n",
+            comma(nrow(um)), n_distinct(um$donor), n_distinct(um$sp_cluster), params$cluster_resolution))
+```
+
+```{r composition-donor, fig.height=6, fig.width=12}
+# What each donor contributes to the compartment: cell numbers and the mix of
+# stem/progenitor types, donors in oncoprint order. Read the UMAPs against
+# this - a donor with few cells cannot shape the embedding.
+p_n <- um %>% count(donor, genotype_group) %>%
+  ggplot(aes(donor, n, fill = genotype_group)) + geom_col() + scale_fill_manual(values = geno_cols) +
+  scale_y_continuous(labels = comma) + labs(x = NULL, y = "cells", fill = "Genotype group", title = "Cells per donor in the compartment") +
+  theme(axis.text.x = element_blank(), axis.ticks.x = element_blank())
+p_ct <- um %>% count(donor, celltype) %>% group_by(donor) %>% mutate(pct = 100 * n / sum(n)) %>%
+  ggplot(aes(donor, pct, fill = celltype)) + geom_col() + scale_fill_manual(values = celltype_cols) +
+  labs(x = NULL, y = "% of compartment cells", fill = "Cell type", title = "Stem/progenitor cell type mix per donor") +
+  theme(axis.text.x = element_text(angle = 60, hjust = 1))
+p_n / p_ct + plot_layout(heights = c(1, 2))
+```
+
+# 4. What maps where on the stem/progenitor UMAP
+
+Each variable is shown twice: all cells coloured on one UMAP, then one panel per
+level with the other cells in grey for position.
+
+```{r umap-helpers}
+# Two plotting helpers used for every variable below.
+# umap_joint(): all cells coloured by `var`, drawn in random order; optional
+# labels at each level's median position.
+umap_joint <- function(d, var, cols = NULL, title = var, label = FALSE, legend_ncol = 1) {
+  p <- ggplot(shuffle_rows(d), aes(UMAP1, UMAP2, colour = .data[[var]])) + geom_point(size = 0.15, alpha = 0.6) +
+    guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1), ncol = legend_ncol)) +
+    theme_void(base_size = 12) + labs(title = title, colour = NULL)
+  p <- if (is.null(cols)) p + scale_colour_hue() else p + scale_colour_manual(values = cols)
+  if (label) {
+    lab <- d %>% group_by(.data[[var]]) %>% summarise(UMAP1 = median(UMAP1), UMAP2 = median(UMAP2), n = n(), .groups = "drop") %>% filter(n >= 100)
+    p <- p + geom_text(data = lab, aes(UMAP1, UMAP2, label = .data[[var]]), colour = "black", size = 3.2, fontface = "bold", inherit.aes = FALSE)
+  }
+  p
+}
+# umap_facet(): one panel per level of `var`, that level coloured on a grey
+# background of the whole compartment; panel titles carry the cell count.
+umap_facet <- function(d, var, cols = NULL, ncol = 4, title = var) {
+  d <- d %>% add_count(.data[[var]], name = "n_lvl") %>% mutate(panel = sprintf("%s (n=%s)", .data[[var]], comma(n_lvl)))
+  d$panel <- factor(d$panel, levels = unique(d$panel[order(d[[var]])]))
+  p <- ggplot(d, aes(UMAP1, UMAP2)) + geom_point(data = d %>% select(UMAP1, UMAP2), colour = "grey88", size = 0.1) +
+    geom_point(aes(colour = .data[[var]]), size = 0.2, alpha = 0.7, show.legend = FALSE) +
+    facet_wrap(~ panel, ncol = ncol) + theme_void(base_size = 11) +
+    theme(strip.text = element_text(size = 10, face = "bold", margin = margin(b = 3))) + labs(title = title)
+  if (is.null(cols)) p + scale_colour_hue() else p + scale_colour_manual(values = cols)
+}
+```
+
+## Broad cell type
+
+```{r umap-celltype, fig.height=7, fig.width=10}
+# Broad cell type (bespoke palette), labelled at each population's median.
+umap_joint(um, "celltype", celltype_cols, "Broad cell type", label = TRUE)
+```
+
+```{r umap-celltype-facet, fig.height=8, fig.width=13}
+umap_facet(um, "celltype", celltype_cols, ncol = 4, title = "Broad cell type, one panel each")
+```
+
+## Fine cell state (BoneMarrowMap)
+
+```{r umap-fine, fig.height=8, fig.width=12}
+# The fine BoneMarrowMap label; no bespoke palette exists at this level, so
+# default hues. Labelled where a state has >= 100 cells.
+umap_joint(um, "predicted_CellType", NULL, "Fine BoneMarrowMap cell state", label = TRUE, legend_ncol = 2)
+```
+
+## Clusters
+
+```{r umap-cluster, fig.height=7, fig.width=9}
+# Leiden/Louvain clusters on the Harmony embedding (resolution in params).
+umap_joint(um, "sp_cluster", NULL, sprintf("Clusters (resolution %g)", params$cluster_resolution), label = TRUE)
+```
+
+```{r cluster-composition, fig.height=9, fig.width=12}
+# What each cluster is made of: broad cell type, sample type, genotype
+# group and batch, as % of the cluster's cells.
+comp_bar <- function(var, cols, title) um %>% count(sp_cluster, .data[[var]]) %>% group_by(sp_cluster) %>% mutate(pct = 100 * n / sum(n)) %>%
+  ggplot(aes(sp_cluster, pct, fill = .data[[var]])) + geom_col() + scale_fill_manual(values = cols) +
+  labs(x = "cluster", y = "% of cluster", fill = NULL, title = title)
+(comp_bar("celltype", celltype_cols, "Cell type") + comp_bar("category", cat_cols, "Sample type")) /
+  (comp_bar("genotype_group", geno_cols, "Genotype group") + comp_bar("run", run_cols, "Batch"))
+```
+
+## Sample type (normal vs AML)
+
+```{r umap-category, fig.height=6, fig.width=14}
+umap_joint(um, "category", cat_cols, "Sample type") + umap_facet(um, "category", cat_cols, ncol = 2, title = "") + plot_layout(widths = c(1, 2))
+```
+
+## Genotype group
+
+```{r umap-genotype, fig.height=7, fig.width=8}
+umap_joint(um, "genotype_group", geno_cols, "Genotype group")
+```
+
+```{r umap-genotype-facet, fig.height=7, fig.width=13}
+umap_facet(um, "genotype_group", geno_cols, ncol = 3, title = "Genotype group, one panel each")
+```
+
+## Disease state
+
+```{r umap-disease, fig.height=6, fig.width=16}
+umap_joint(um, "disease_state", disease_cols, "Disease state") + umap_facet(um, "disease_state", disease_cols, ncol = 4, title = "") +
+  plot_layout(widths = c(1, 3))
+```
+
+## Batch (run)
+
+```{r umap-batch, fig.height=7, fig.width=8}
+# Harmony corrected on run, so batches should overlap; a batch-specific
+# island here would point to residual batch effect (or to donors unique to
+# that run - compare with the donor panels below).
+umap_joint(um, "run", run_cols, "Batch (run)")
+```
+
+```{r umap-batch-facet, fig.height=7, fig.width=12}
+umap_facet(um, "run", run_cols, ncol = 3, title = "Batch, one panel each")
+```
+
+## Zeng differentiation pattern of the donor
+
+```{r umap-zeng, fig.height=7, fig.width=9}
+# Each cell coloured by its donor's Zeng pattern (a donor-level label).
+umap_joint(um, "zeng_pattern", zeng_cols, "Donor Zeng differentiation pattern")
+```
+
+```{r umap-zeng-facet, fig.height=8, fig.width=13}
+umap_facet(um, "zeng_pattern", zeng_cols, ncol = 4, title = "Zeng pattern, one panel each")
+```
+
+## Donor
+
+```{r umap-donor, fig.height=8, fig.width=10}
+# One colour per donor (19 donors: Paired + Dark2 qualitative sets), in
+# oncoprint order in the legend.
+donor_cols <- setNames(c(RColorBrewer::brewer.pal(12, "Paired"), RColorBrewer::brewer.pal(8, "Dark2"))[seq_along(donor_order)], donor_order)
+umap_joint(um, "donor", donor_cols, "Donor")
+```
+
+```{r umap-donor-facet, fig.height=13, fig.width=14}
+# Per donor panels coloured by sample type, in oncoprint order.
+um_d <- um %>% add_count(donor, name = "n_d") %>% mutate(panel = factor(sprintf("%s (n=%s)", donor, comma(n_d)), levels = unique(sprintf("%s (n=%s)", donor, comma(n_d))[order(donor)])))
+ggplot(um_d, aes(UMAP1, UMAP2)) + geom_point(data = um %>% select(UMAP1, UMAP2), colour = "grey88", size = 0.1) +
+  geom_point(aes(colour = genotype_group), size = 0.25, alpha = 0.8) + scale_colour_manual(values = geno_cols) +
+  facet_wrap(~ panel, ncol = 5) + theme_void(base_size = 11) +
+  theme(strip.text = element_text(size = 9, face = "bold", margin = margin(b = 3)), legend.position = "bottom") +
+  guides(colour = guide_legend(override.aes = list(size = 3))) + labs(colour = "Genotype group", title = "Each donor against the whole compartment")
+```
+
+## Cell cycle
+
+```{r umap-cycle, fig.height=6, fig.width=16}
+# Phase from Seurat CellCycleScoring on the full joint object (script 34).
+cyc_cols <- c(G1 = "grey60", S = "#E6AB02", G2M = "#D95F02", `Not scored` = "grey90")
+umap_joint(um, "cell_cycle", cyc_cols, "Cell-cycle phase") + umap_facet(um %>% filter(cell_cycle != "Not scored"), "cell_cycle", cyc_cols, ncol = 3, title = "") +
+  plot_layout(widths = c(1, 2.5))
+```
+
+## Tumour-cell calls (numbat, copyKAT)
+
+```{r umap-malignancy, fig.height=11, fig.width=14}
+# Two independent per-cell malignancy proxies. Numbat: whether a CNV clone
+# was assigned. copyKAT: aneuploid / diploid. Neither is reliable in a
+# CNV-quiet AML, so these show where CNV-bearing cells sit, not tumour vs
+# normal in general.
+numbat_cols <- c(`CNV clone assigned` = "#B2182B", `No CNV clone` = "grey75")
+copykat_cols <- c(aneuploid = "#B2182B", diploid = "#2166AC", not.defined = "grey75", `not run` = "grey90")
+(umap_joint(um, "numbat", numbat_cols, "Numbat CNV clone") + umap_facet(um, "numbat", numbat_cols, ncol = 2, title = "")) /
+  (umap_joint(um, "copykat", copykat_cols, "copyKAT call") + umap_facet(um, "copykat", copykat_cols, ncol = 2, title = ""))
+```
+
+## Sequencing depth
+
+```{r umap-depth, fig.height=6, fig.width=8}
+# RNA UMIs per cell (log10), to check that no region of the embedding is
+# driven by depth alone.
+ggplot(um %>% arrange(nCount_RNA), aes(UMAP1, UMAP2, colour = log10(nCount_RNA))) + geom_point(size = 0.15, alpha = 0.7) +
+  scale_colour_viridis_c(direction = -1) + theme_void(base_size = 12) + labs(colour = "log10 RNA UMIs", title = "RNA UMIs per cell")
+```
+
+# Saved for scripts 45+
+
+```{r saved-objects}
+# Paths of the cached objects later scripts should read.
+knitr::kable(tibble(object = c("Filtered cell metadata (all cell types)", "Donor table + donor order",
+                               "Stem/progenitor Seurat object (counts, data, PCA, Harmony, UMAP, sp_cluster)",
+                               "Stem/progenitor per-cell table (UMAP, cluster, metadata)"),
+                    path = file.path(CACHE_DIR, c("cohort_cells_md.rds", "cohort_donor_meta.rds",
+                                                  "stem_progenitor_harmony.rds", "stem_progenitor_umap_cells.rds"))))
+```
+
+```{r session}
+sessionInfo()
+```

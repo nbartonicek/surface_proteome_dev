@@ -1,0 +1,549 @@
+---
+title: "What defines the stem/progenitor clusters: genotype, donor or batch?"
+subtitle: "Follow-up to script 50 (report_261009); script 40's cluster-attribution approach applied to script 50's stem/progenitor UMAP and its resolution-0.8 clusters"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  # Script 44's Harmony/UMAP object: read only for its "harmony" and "pca"
+  # embeddings (the variance decomposition), never modified.
+  sp_cache: "../../results/stem_progenitor_umap/cache"
+  # Script 50's output folder: cells, UMAP coordinates and clusters come from
+  # here, so this report uses exactly script 50's compartment and clusters.
+  r50_dir: "../../results/report_261009"
+  out_dir: "../../results/report_261009_cluster_drivers"
+  # Embedding dimensions used for the variance decomposition: the same 30
+  # Harmony dimensions the clusters were built on (script 50's n_dims).
+  n_dims: 30
+  # Random permutations per factor for the NMI chance baseline (script 40: 200).
+  n_perm: 200
+  # Per-cluster labels (section 4): a cluster is "single-donor" when one donor
+  # makes up at least donor_dominant of it, and a "genotype programme" when
+  # one genotype makes up at least genotype_dominant of it across at least
+  # min_donors donors that each contribute at least donor_min_frac.
+  donor_dominant: 0.5
+  genotype_dominant: 0.7
+  min_donors: 2
+  donor_min_frac: 0.1
+---
+
+```{r setup, include=FALSE}
+# Same conventions as scripts 50 / 50.1 / 50.2: every figure is a PNG in the
+# HTML and a PDF in the shared figure folder, here with the prefix "50.3_".
+PDF_DIR <- "../../results/figures/pdfs"
+dir.create(PDF_DIR, recursive = TRUE, showWarnings = FALSE)
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 7, dev = c("png", "pdf"), dpi = 150,
+                      fig.path = file.path(PDF_DIR, "50.3_"))
+
+# Packages: SeuratObject only to read the two embeddings from the cached
+# object; tidyverse pieces and patchwork for everything else.
+suppressPackageStartupMessages({
+  library(Seurat); library(SeuratObject)
+  library(dplyr); library(tidyr); library(tibble); library(purrr); library(stringr)
+  library(ggplot2); library(scales); library(patchwork); library(ggrepel)
+})
+set.seed(1234)
+theme_set(theme_bw(base_size = 12))
+
+# This report's own output folder (scripts 44 / 50 folders are only read).
+OUT_DIR <- params$out_dir; TAB_DIR <- file.path(OUT_DIR, "tables")
+for (d in c(OUT_DIR, TAB_DIR)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+# Shared bespoke cell type palette (Stromal = grey25) and check_palette(),
+# sourced as in scripts 50 / 50.1.
+source("../lab_archives/7.Benchmarking-cell_type_annotation/00.celltype_palette.R")
+
+# Genotype and run colours as in scripts 40 / 50 so the figures match.
+run_cols  <- setNames(RColorBrewer::brewer.pal(6, "Dark2"), paste0("LK", 1:6))
+geno_cols <- c(Normal = "#2171B5", TP53 = "#B2182B", FLT3 = "#E08214", `KRAS/NRAS` = "#7B3294", Other = "grey50")
+
+# Draws points in random order so no group is systematically painted on top.
+shuffle_rows <- function(d) d[sample.int(nrow(d)), , drop = FALSE]
+```
+
+# Aim
+
+Script 50 shows the stem/progenitor compartment (script 44's Harmony UMAP) split into
+resolution-0.8 clusters. This report asks what those clusters are made of: are
+they **genotype** programmes shared between patients, single **donors** (one patient's
+leukaemia each), or **batch** (sequencing run)? It uses the approach of script 40's
+section "What defines the clusters: genotype, donor or batch?", with three additions:
+
+1. **cell type** is tested as a fourth factor, because this compartment holds several
+   progenitor states (HSC/MPP, LMPP, GMP, MEP ...) and a cluster can be a state rather
+   than a patient;
+2. the variance decomposition is run on the **uncorrected PCA** as well as on the
+   Harmony embedding. Script 44 ran Harmony on run, so the Harmony embedding has had
+   batch removed by construction and cannot show how large batch was;
+3. each cluster gets its own label (single-donor, genotype programme, mixed), so the
+   answer is given per cluster as well as for the clustering as a whole.
+
+# Conclusions
+
+We investigated whether transcriptional heterogeneity within the AML stem/progenitor
+compartment was primarily associated with genotype, patient identity, sequencing batch
+or differentiation state.
+
+The analysis of 55,694 cells from 19 donors identified 28 clusters. Following Harmony
+batch correction, genotype accounted for 12.4% of embedding variance, while donor
+identity explained an additional 10.9% beyond genotype and sequencing run. Cell type
+was also a substantial contributor to the observed structure.
+
+Importantly, 63.6% of cells belonged to clusters dominated by individual donors,
+suggesting that patient-specific transcriptional heterogeneity is a major feature of
+the AML progenitor compartment.
+
+Nevertheless, several clusters were enriched for cells from multiple patients sharing
+TP53 or FLT3 genotype labels, providing candidate shared genotype-associated
+transcriptional states.
+
+These findings suggest that AML progenitor heterogeneity reflects a combination of
+differentiation state, patient-specific transcriptional programmes and potentially
+shared genotype-associated biology. However, because donor, genotype and sequencing
+run are partially confounded, genotype-specific programmes require further validation
+through within-cell-type comparisons and cross-patient reproducibility.
+
+*The numbers above are checked against this render by the last chunk of section 4,
+which stops the render if any of them changes.*
+
+# 1. Cells
+
+```{r load-cells}
+# Script 50's per-cell table: UMAP coordinates, resolution-0.8 cluster and
+# the cohort metadata (donor, run, genotype group, broad cell type). Read,
+# not re-derived, so the cells and clusters are exactly script 50's.
+um <- read.csv(file.path(params$r50_dir, "tables", "stem_progenitor_umap_cells.csv"), stringsAsFactors = FALSE)
+dm <- readRDS(file.path(params$r50_dir, "cache", "cohort_donor_meta.rds"))
+stopifnot(!any(is.na(um[, c("sp_cluster", "donor", "run", "genotype_group", "celltype")])))
+
+# Factor levels: clusters in numeric order, donors in script 50's oncoprint
+# order, genotype and run in the colour order, cell types in palette order.
+um <- um %>%
+  mutate(sp_cluster = factor(sp_cluster, levels = as.character(sort(unique(as.integer(sp_cluster))))),
+         donor = factor(donor, levels = intersect(dm$donor_order, unique(donor))),
+         genotype_group = factor(genotype_group, levels = intersect(names(geno_cols), unique(genotype_group))),
+         run = factor(run, levels = intersect(names(run_cols), unique(run))),
+         celltype = factor(celltype, levels = intersect(celltype_order, unique(celltype))))
+celltype_cols <- check_palette(as.character(um$celltype))
+
+cat(sprintf("Stem/progenitor compartment (script 50): %s cells, %d donors, %d runs, %d clusters\n",
+            comma(nrow(um)), n_distinct(um$donor), n_distinct(um$run), n_distinct(um$sp_cluster)))
+```
+
+```{r confounding}
+# How the factors are nested in this cohort. If every donor sits in one run
+# and has one genotype, donor determines both, and the attribution below can
+# only ask what donor adds beyond them (as in script 40).
+nest <- um %>% group_by(donor) %>% summarise(runs = n_distinct(run), genotypes = n_distinct(genotype_group), .groups = "drop")
+cat(sprintf("Donors in more than one run: %d; donors with more than one genotype group: %d\n",
+            sum(nest$runs > 1), sum(nest$genotypes > 1)))
+# Donors per run, by genotype: which genotypes each run could separate.
+knitr::kable(um %>% distinct(run, genotype_group, donor) %>% count(run, genotype_group) %>%
+               pivot_wider(names_from = genotype_group, values_from = n, values_fill = 0),
+             caption = "Donors per run and genotype group")
+```
+
+# 2. Clusters on the UMAP
+
+```{r clusters-umap, fig.height=18, fig.width=14}
+# Script 40's four panels (clusters, genotype, donor, batch) plus cell type,
+# all on script 50's UMAP. Cluster numbers are drawn at each cluster's
+# median position on every panel except donor, so the panels can be read
+# against each other.
+hu <- shuffle_rows(um)
+cl_lab <- um %>% group_by(sp_cluster) %>% summarise(UMAP1 = median(UMAP1), UMAP2 = median(UMAP2), .groups = "drop")
+add_labels <- function(p) p + geom_text(data = cl_lab, mapping = aes(UMAP1, UMAP2, label = sp_cluster),
+                                       colour = "black", size = 5, fontface = "bold", inherit.aes = FALSE)
+umap_panel <- function(var, cols, title, ncol = 1) {
+  p <- ggplot(hu, aes(UMAP1, UMAP2, colour = .data[[var]])) + geom_point(size = 0.15, alpha = 0.6) +
+    guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1), ncol = ncol)) +
+    theme_void(base_size = 12) + labs(title = title, colour = NULL)
+  if (is.null(cols)) p + scale_colour_hue() else p + scale_colour_manual(values = cols)
+}
+p1 <- add_labels(umap_panel("sp_cluster", NULL, "Clusters (resolution 0.8)", ncol = 2))
+p2 <- add_labels(umap_panel("genotype_group", geno_cols, "Genotype group, with cluster numbers"))
+p3 <- umap_panel("donor", NULL, "Donor", ncol = 2)
+# Batch (run): donors are nested in runs, so run structure and donor
+# structure are partly confounded - a cluster that is one run may also be
+# one or a few donors. Harmony was run on run, so run mixing here is
+# expected by construction.
+p4 <- add_labels(umap_panel("run", run_cols, "Batch (run), with cluster numbers"))
+p5 <- add_labels(umap_panel("celltype", celltype_cols, "Broad cell type, with cluster numbers"))
+(p1 + p2) / (p3 + p4) / (p5 + plot_spacer())
+```
+
+```{r clusters-composition, fig.height=12, fig.width=16}
+# Which genotype groups, donors, runs and cell types make up each cluster.
+# A cluster that is mostly one donor is that donor's leukaemia; a cluster
+# shared across donors of one genotype is a genotype programme; one shared
+# with normals is a normal-like state.
+comp_of <- function(var) um %>% count(sp_cluster, .data[[var]]) %>% group_by(sp_cluster) %>%
+  mutate(frac = n / sum(n), n_cluster = sum(n)) %>% ungroup()
+comp_geno <- comp_of("genotype_group"); comp_donor <- comp_of("donor"); comp_run <- comp_of("run"); comp_ct <- comp_of("celltype")
+write.csv(comp_geno, file.path(TAB_DIR, "cluster_composition_genotype.csv"), row.names = FALSE)
+write.csv(comp_donor, file.path(TAB_DIR, "cluster_composition_donor.csv"), row.names = FALSE)
+write.csv(comp_run, file.path(TAB_DIR, "cluster_composition_run.csv"), row.names = FALSE)
+write.csv(comp_ct, file.path(TAB_DIR, "cluster_composition_celltype.csv"), row.names = FALSE)
+comp_bar <- function(d, var, cols, title) {
+  p <- ggplot(d, aes(x = sp_cluster, y = frac, fill = .data[[var]])) + geom_col() +
+    labs(x = "cluster", y = "fraction of cells", fill = NULL, title = title)
+  if (is.null(cols)) p else p + scale_fill_manual(values = cols)
+}
+(comp_bar(comp_geno, "genotype_group", geno_cols, "By genotype group") +
+   comp_bar(comp_donor, "donor", NULL, "By donor") + theme(legend.text = element_text(size = 7))) /
+  (comp_bar(comp_run, "run", run_cols, "By batch (run)") + comp_bar(comp_ct, "celltype", celltype_cols, "By broad cell type"))
+```
+
+# 3. What defines the clusters: genotype, donor, batch or cell type?
+
+Donor, run and genotype are not independent here (section 1): donor is nested in
+run and in genotype, so donor determines both. The question that can still be
+answered is how much of the clustering each factor accounts for, and whether donor
+explains anything **beyond** its run and genotype. Cell type is a per-cell label,
+not nested in donor, so it is tested alongside. Two measures, as in script 40.
+
+```{r cluster-nmi}
+# (1) Agreement between the cluster labels and each factor, as normalised
+# mutual information. NMI rises with the number of categories, so donor
+# (~19 levels) would beat genotype (5) even with random labels; each value
+# is therefore compared with the mean NMI of n_perm random permutations of
+# that factor, and reported as the excess over chance (script 40's method).
+ent <- function(x) { p <- table(x) / length(x); -sum(p * log(p)) }
+nmi <- function(a, b) {
+  t <- table(a, b); pab <- t / sum(t); pa <- rowSums(pab); pb <- colSums(pab)
+  mi <- sum(pab * log(pab / outer(pa, pb)), na.rm = TRUE)
+  mi / sqrt(ent(a) * ent(b))
+}
+FACTORS <- c("genotype_group", "donor", "run", "celltype")
+set.seed(1234)
+cl <- as.character(um$sp_cluster)
+attr_tbl <- map_dfr(FACTORS, function(v) {
+  f <- as.character(um[[v]])
+  obs <- nmi(cl, f)
+  null <- replicate(params$n_perm, nmi(cl, sample(f)))
+  tibble(factor = v, levels = n_distinct(f), NMI = obs, NMI_chance = mean(null),
+         NMI_above_chance = obs - mean(null), z = (obs - mean(null)) / sd(null))
+})
+```
+
+```{r load-embeddings}
+# Embeddings for the variance decomposition, from script 44's object: the
+# Harmony embedding the clusters were built on, and the uncorrected PCA it
+# was computed from. A missing reduction stops the render. The 767 MB
+# object is freed straight after.
+obj <- readRDS(file.path(params$sp_cache, "stem_progenitor_harmony.rds"))
+missing_red <- setdiff(c("harmony", "pca"), Reductions(obj))
+if (length(missing_red) > 0) stop("Script 44's object lacks reduction(s): ", paste(missing_red, collapse = ", "))
+stopifnot(all(um$cell %in% colnames(obj)))
+EMB <- list(harmony = Embeddings(obj, "harmony")[um$cell, seq_len(params$n_dims)],
+            pca     = Embeddings(obj, "pca")[um$cell, seq_len(params$n_dims)])
+rm(obj); invisible(gc(verbose = FALSE))
+```
+
+```{r cluster-variance}
+# (2) Variance in the embedding. For each of the first n_dims dimensions, the
+# share of variance explained by a factor (R^2 of a linear model), averaged
+# over dimensions weighted by each dimension's variance. All dimensions are
+# fitted at once (multi-response least squares), which gives the same R^2
+# as one lm() per dimension.
+r2_weighted <- function(E, vars) {
+  X <- model.matrix(as.formula(paste("~", paste(vars, collapse = " + "))), data = um)
+  res <- qr.resid(qr(X), E)
+  Ec <- scale(E, center = TRUE, scale = FALSE)
+  r2 <- 1 - colSums(res^2) / colSums(Ec^2)
+  w <- apply(E, 2, var); sum(w / sum(w) * r2)
+}
+# Each factor on its own, per embedding.
+marg <- map_dfr(names(EMB), function(e) tibble(embedding = e, factor = FACTORS,
+                                               R2_alone = map_dbl(FACTORS, ~ r2_weighted(EMB[[e]], .x))))
+# Sequential decomposition, as in script 40: genotype, then run, then donor,
+# so the incremental terms show what run adds beyond genotype and what donor
+# adds beyond both. Because donor is nested in run and genotype, the donor
+# term is within-run, within-genotype variation: patient identity proper.
+# A second sequence puts cell type first, to ask how much of the patient
+# signal is left once the progenitor state of each cell is accounted for.
+SEQS <- list(`genotype > run > donor` = c("genotype_group", "run", "donor"),
+             `cell type > genotype > run > donor` = c("celltype", "genotype_group", "run", "donor"))
+TERM_LAB <- c(celltype = "cell type", genotype_group = "genotype", run = "run", donor = "donor")
+incr <- map_dfr(names(EMB), function(e) map_dfr(names(SEQS), function(s) {
+  vars <- SEQS[[s]]
+  cum <- map_dbl(seq_along(vars), ~ r2_weighted(EMB[[e]], vars[seq_len(.x)]))
+  tibble(embedding = e, sequence = s, term = c(TERM_LAB[vars], "unexplained"),
+         variance_share = c(diff(c(0, cum)), 1 - tail(cum, 1)))
+}))
+attribution <- attr_tbl %>% left_join(marg %>% pivot_wider(names_from = embedding, values_from = R2_alone, names_prefix = "R2_alone_"), by = "factor")
+write.csv(attribution, file.path(TAB_DIR, "cluster_attribution_nmi_r2.csv"), row.names = FALSE)
+write.csv(incr, file.path(TAB_DIR, "cluster_attribution_sequential.csv"), row.names = FALSE)
+knitr::kable(attribution %>% mutate(across(c(NMI, NMI_chance, NMI_above_chance, starts_with("R2")), ~ round(.x, 3)), z = round(z, 1)),
+             caption = "Agreement with the cluster labels (NMI, with its permutation baseline) and share of embedding variance explained by each factor on its own (Harmony and uncorrected PCA)")
+knitr::kable(incr %>% mutate(variance_share = round(variance_share, 3)) %>%
+               pivot_wider(names_from = embedding, values_from = variance_share),
+             caption = "Sequential variance decomposition: what each factor adds beyond the previous ones, per embedding")
+```
+
+```{r cluster-attribution-plot, fig.height=7, fig.width=14}
+# Main figure, Harmony embedding only (the one the clusters were built on).
+# Top: the two sequential decompositions as stacked bars, each segment
+# labelled with its share, read left to right as "this much, then this much
+# more". Bottom: agreement of each factor with the cluster labels (NMI above
+# chance), on the same factor colours. The uncorrected PCA is only used as
+# the batch check below.
+term_cols <- c("cell type" = "#1B7837", "genotype" = "#B2182B", "run" = "#E08214", "donor" = "#7B3294", "unexplained" = "grey80")
+var_bar <- function(d, title, subtitle = NULL) {
+  d <- d %>% mutate(term = factor(term, levels = rev(names(term_cols))),
+                    txt = ifelse(variance_share >= 0.02, percent(variance_share, accuracy = 0.1), ""),
+                    txt_col = ifelse(term == "unexplained", "black", "white"))
+  ggplot(d, aes(x = variance_share, y = sequence, fill = term)) + geom_col(width = 0.7, colour = "white") +
+    geom_text(aes(label = txt, colour = txt_col), position = position_stack(vjust = 0.5), size = 4, fontface = "bold") +
+    scale_fill_manual(values = term_cols, breaks = names(term_cols)) + scale_colour_identity() +
+    scale_x_continuous(labels = percent, expand = expansion(mult = c(0, 0.01))) +
+    labs(x = "share of embedding variance", y = NULL, fill = NULL, title = title, subtitle = subtitle) +
+    theme(legend.position = "top", panel.grid.major.y = element_blank())
+}
+p_var <- var_bar(incr %>% filter(embedding == "harmony") %>% mutate(sequence = factor(sequence, levels = rev(names(SEQS)))),
+                 "Harmony embedding: what each factor adds beyond the ones before it",
+                 "top bar: genotype, then run, then donor (patient identity beyond genotype and batch); bottom bar: cell type first")
+# NMI bars coloured with the same factor colours as the decomposition.
+fac_cols <- setNames(term_cols[c("genotype", "donor", "run", "cell type")], FACTORS)
+fac_lab  <- setNames(c("genotype", "donor", "run", "cell type"), FACTORS)
+p_nmi <- ggplot(attr_tbl, aes(x = NMI_above_chance, y = reorder(fac_lab[factor], NMI_above_chance), fill = factor)) +
+  geom_col(width = 0.7) + geom_text(aes(label = sprintf("%.2f", NMI_above_chance)), hjust = -0.15, size = 4) +
+  scale_fill_manual(values = fac_cols, guide = "none") +
+  scale_x_continuous(limits = c(0, max(attr_tbl$NMI_above_chance) * 1.15), expand = expansion(mult = c(0, 0))) +
+  labs(x = "NMI with the cluster labels, above chance", y = NULL,
+       title = "Agreement with the cluster labels", subtitle = "chance level from random permutations of each factor (~0 for all four)") +
+  theme(panel.grid.major.y = element_blank())
+p_var / p_nmi + plot_layout(heights = c(1.1, 1))
+```
+
+```{r cluster-attribution-note}
+# A short verdict computed from the numbers above rather than asserted.
+best <- attr_tbl$factor[which.max(attr_tbl$NMI_above_chance)]
+cat(sprintf("Highest agreement with the clusters: %s (NMI above chance %.3f).\n", best, max(attr_tbl$NMI_above_chance)))
+for (e in names(EMB)) {
+  s <- incr %>% filter(embedding == e, sequence == "genotype > run > donor")
+  v <- setNames(100 * s$variance_share, s$term)
+  cat(sprintf("%s: genotype %.1f%%, run beyond genotype %.1f%%, donor beyond run and genotype %.1f%%, unexplained %.1f%%.\n",
+              e, v[["genotype"]], v[["run"]], v[["donor"]], v[["unexplained"]]))
+}
+```
+
+Read the sequential table rather than the "alone" columns: donor is nested in run and
+genotype, so its "alone" figure includes both. The incremental donor term is the part
+that cannot be genotype or batch (variation between patients who share a genotype and
+a run). If that term is the largest, the clusters follow patient identity rather than
+biology or batch. Compare the two embeddings for the run term. Harmony was run on run,
+so a run term much larger in the PCA than in Harmony is batch that Harmony removed. A
+run term still sizeable in Harmony means batch that it did not remove.
+
+### Which factors matter most, before and after Harmony
+
+```{r batch-check, fig.height=5, fig.width=11}
+# Ranking of the factors: each factor's share of embedding variance on its
+# own (R2_alone from marg), not the sequential terms, whose ranking depends
+# on the order the factors are added in. One row per factor, sorted by the
+# Harmony value so the most important factor is on top; Harmony (dark) and
+# uncorrected PCA (light) side by side, each bar labelled with its share.
+emb_cols <- c(Harmony = "#08306B", `uncorrected PCA` = "#9ECAE1")
+imp <- marg %>% mutate(factor = fac_lab[factor],
+                       embedding = factor(recode(embedding, harmony = "Harmony", pca = "uncorrected PCA"), levels = names(emb_cols)))
+imp_order <- imp %>% filter(embedding == "Harmony") %>% arrange(R2_alone) %>% pull(factor)
+ggplot(imp %>% mutate(factor = factor(factor, levels = imp_order)),
+       aes(x = R2_alone, y = factor, fill = embedding)) +
+  geom_col(position = position_dodge2(width = 0.8, reverse = TRUE), width = 0.75) +
+  geom_text(aes(label = percent(R2_alone, accuracy = 0.1)), position = position_dodge2(width = 0.75, reverse = TRUE),
+            hjust = -0.1, size = 3.8) +
+  scale_fill_manual(values = emb_cols, name = NULL) +
+  scale_x_continuous(labels = percent, limits = c(0, max(imp$R2_alone) * 1.15), expand = c(0, 0)) +
+  labs(x = "share of embedding variance explained by the factor on its own", y = NULL,
+       title = "Which factors matter most, before and after Harmony",
+       subtitle = "sorted by the Harmony value; donor includes its genotype and run (each donor has one of each)") +
+  theme(legend.position = "top", panel.grid.major.y = element_blank())
+```
+
+Donor's bar includes genotype and run, because each donor has one genotype and one
+run. Donor's own share beyond those is the donor segment of the stacked bar above.
+Cell type rises after Harmony because removing batch makes cell state a larger share
+of the variance that is left.
+
+# 4. Cluster by cluster
+
+```{r cluster-labels}
+# One row per cluster: genotype purity, the dominant donor, how many donors
+# really contribute (inverse Simpson index of the donor fractions: 1 = one
+# donor, k = k donors in equal shares), the dominant run and cell type.
+inv_simpson <- function(p) 1 / sum(p^2)
+cluster_summary <- comp_geno %>% group_by(sp_cluster) %>%
+  summarise(n_cells = first(n_cluster), top_genotype = as.character(genotype_group[which.max(frac)]), top_genotype_frac = max(frac), .groups = "drop") %>%
+  left_join(comp_donor %>% group_by(sp_cluster) %>%
+              summarise(top_donor = as.character(donor[which.max(frac)]), top_donor_frac = max(frac),
+                        eff_donors = inv_simpson(frac), n_donors_over_10pct = sum(frac >= params$donor_min_frac), .groups = "drop"), by = "sp_cluster") %>%
+  left_join(comp_run %>% group_by(sp_cluster) %>%
+              summarise(top_run = as.character(run[which.max(frac)]), top_run_frac = max(frac), eff_runs = inv_simpson(frac), .groups = "drop"), by = "sp_cluster") %>%
+  left_join(comp_ct %>% group_by(sp_cluster) %>%
+              summarise(top_celltype = as.character(celltype[which.max(frac)]), top_celltype_frac = max(frac), .groups = "drop"), by = "sp_cluster")
+
+# Genotype purity counted only over donors that contribute at least
+# donor_min_frac, so a "programme" is not called on one big donor plus noise.
+geno_programme <- comp_donor %>% filter(frac >= params$donor_min_frac) %>%
+  left_join(um %>% distinct(donor, genotype_group), by = "donor") %>%
+  group_by(sp_cluster) %>% summarise(n_geno_of_major_donors = n_distinct(genotype_group), .groups = "drop")
+
+# Label (params): single-donor first, then genotype programme, else mixed.
+cluster_summary <- cluster_summary %>% left_join(geno_programme, by = "sp_cluster") %>%
+  mutate(label = case_when(top_donor_frac >= params$donor_dominant ~ "single-donor",
+                           top_genotype_frac >= params$genotype_dominant & n_donors_over_10pct >= params$min_donors &
+                             n_geno_of_major_donors == 1 ~ paste(top_genotype, "programme"),
+                           TRUE ~ "mixed"))
+write.csv(cluster_summary, file.path(TAB_DIR, "cluster_summary.csv"), row.names = FALSE)
+knitr::kable(cluster_summary %>% select(sp_cluster, n_cells, label, top_genotype, top_genotype_frac, top_donor, top_donor_frac,
+                                        eff_donors, top_run, top_run_frac, top_celltype, top_celltype_frac),
+             digits = 2, caption = "Per cluster: genotype purity, dominant donor, effective number of donors, dominant run and cell type, and the resulting label")
+knitr::kable(cluster_summary %>% group_by(label) %>% summarise(clusters = n(), cells = sum(n_cells), .groups = "drop") %>%
+               mutate(pct_cells = round(100 * cells / sum(cells), 1)),
+             caption = "How much of the compartment falls in each kind of cluster")
+```
+
+```{r label-colours}
+# Colours and order for the cluster labels: shared genotype programmes first,
+# in their genotype colour; single-donor dark grey; mixed light grey. Only
+# labels that occur are kept. Clusters are ordered by label, then by size,
+# and that order is used by every figure in this section.
+label_cols <- c(setNames(geno_cols, paste(names(geno_cols), "programme")), `single-donor` = "grey30", mixed = "grey75")
+label_cols <- label_cols[names(label_cols) %in% cluster_summary$label]
+cluster_summary <- cluster_summary %>% mutate(label = factor(label, levels = names(label_cols))) %>% arrange(label, desc(n_cells))
+cluster_order <- as.character(cluster_summary$sp_cluster)
+um <- um %>% left_join(cluster_summary %>% transmute(sp_cluster = factor(as.character(sp_cluster), levels = levels(um$sp_cluster)), label), by = "sp_cluster")
+
+# Donor colours: shades of each donor's genotype colour (light to dark within
+# a genotype, in script 50's donor order), so a stacked donor bar shows both
+# which patient and which genotype at once.
+shades <- function(base, n) {
+  if (n == 1) return(base)
+  colorRampPalette(c(colorRampPalette(c("white", base))(10)[4], base, colorRampPalette(c(base, "black"))(10)[6]))(n)
+}
+donor_geno <- um %>% distinct(donor, genotype_group) %>% arrange(donor)
+donor_cols <- unlist(map(levels(droplevels(donor_geno$genotype_group)), function(g) {
+  d <- as.character(donor_geno$donor[donor_geno$genotype_group == g]); setNames(shades(geno_cols[[g]], length(d)), d)
+}))
+```
+
+## Cluster fingerprints
+
+```{r cluster-fingerprint, fig.height=11, fig.width=18}
+# One row per cluster (grouped by label, largest first), five aligned
+# panels sharing the rows: the label, the cluster size, and the cluster's
+# make-up by genotype, by donor (shades of the genotype colour) and by cell
+# type (bespoke palette). Single-donor clusters show one long donor segment;
+# a genotype programme shows several shades of one colour.
+fp <- function(d) d %>% mutate(sp_cluster = factor(as.character(sp_cluster), levels = rev(cluster_order)))
+fp_bar <- function(d, var, cols, title, ncol = 1) {
+  ggplot(fp(d), aes(x = frac, y = sp_cluster, fill = .data[[var]])) + geom_col(width = 0.85) +
+    scale_fill_manual(values = cols, drop = TRUE) + scale_x_continuous(labels = percent, expand = c(0, 0)) +
+    guides(fill = guide_legend(ncol = ncol, title = NULL)) +
+    labs(x = NULL, y = NULL, title = title) +
+    theme(axis.text.y = element_blank(), axis.ticks.y = element_blank(), panel.grid = element_blank(),
+          legend.text = element_text(size = 8), legend.key.size = unit(0.35, "cm"))
+}
+p_lab <- ggplot(fp(cluster_summary), aes(x = 1, y = sp_cluster, fill = label)) + geom_tile(colour = "white") +
+  geom_text(aes(label = sp_cluster), colour = "white", fontface = "bold", size = 3.5) +
+  scale_fill_manual(values = label_cols, name = "cluster label") + labs(x = NULL, y = NULL, title = "Cluster") +
+  theme_void(base_size = 12) + theme(plot.title = element_text(hjust = 0.5))
+p_n <- ggplot(fp(cluster_summary), aes(x = n_cells, y = sp_cluster)) + geom_col(width = 0.85, fill = "grey50") +
+  scale_x_continuous(labels = comma, expand = expansion(mult = c(0, 0.05))) + labs(x = NULL, y = NULL, title = "Cells") +
+  theme(axis.text.y = element_blank(), axis.ticks.y = element_blank(), panel.grid = element_blank())
+p_lab + p_n + fp_bar(comp_geno, "genotype_group", geno_cols, "Genotype") +
+  fp_bar(comp_donor, "donor", donor_cols, "Donor (shades of the genotype colour)", ncol = 2) +
+  fp_bar(comp_ct, "celltype", celltype_cols, "Broad cell type") +
+  plot_layout(widths = c(0.35, 1, 2.2, 2.2, 2.2), guides = "collect")
+```
+
+## Which donors share which clusters
+
+```{r donor-cluster-heatmap, fig.height=8, fig.width=16}
+# Fraction of each donor's compartment cells that falls in each cluster
+# (rows sum to 100%). Donors grouped by genotype, clusters grouped by label
+# in the fingerprint order. A single-donor cluster is one dark tile in its
+# column; a shared genotype programme is a column with several tiles in the
+# same genotype block. Values >= 5% are printed.
+dc <- um %>% count(donor, sp_cluster) %>% group_by(donor) %>% mutate(frac = n / sum(n)) %>% ungroup() %>%
+  complete(donor, sp_cluster, fill = list(n = 0, frac = 0)) %>%
+  left_join(donor_geno, by = "donor") %>%
+  left_join(cluster_summary %>% transmute(sp_cluster = factor(as.character(sp_cluster), levels = levels(um$sp_cluster)), label), by = "sp_cluster") %>%
+  mutate(sp_cluster = factor(as.character(sp_cluster), levels = cluster_order), donor = factor(donor, levels = rev(levels(um$donor))))
+write.csv(dc, file.path(TAB_DIR, "donor_fraction_per_cluster.csv"), row.names = FALSE)
+ggplot(dc, aes(sp_cluster, donor, fill = frac)) + geom_tile(colour = "grey92") +
+  geom_text(data = dc %>% filter(frac >= 0.05) %>% mutate(txt_col = ifelse(frac > 0.4, "white", "black")),
+            aes(label = round(100 * frac), colour = txt_col), size = 2.8) +
+  scale_colour_identity() +
+  scale_fill_gradient(low = "white", high = "#08306B", labels = percent, name = "% of the\ndonor's cells") +
+  facet_grid(genotype_group ~ label, scales = "free", space = "free") +
+  labs(x = "cluster", y = NULL, title = "Where each donor's stem/progenitor cells sit",
+       subtitle = "rows sum to 100%; numbers = % of the donor's cells in that cluster (>= 5% shown)") +
+  theme(panel.grid = element_blank(), strip.text.y = element_text(angle = 0), strip.text.x = element_text(size = 9),
+        axis.text.y = element_text(size = 8))
+```
+
+## Cluster labels on the UMAP
+
+```{r umap-labels, fig.height=7, fig.width=15}
+# Left: every cell coloured by the label of its cluster, cluster numbers at
+# the cluster medians. Right: share of the compartment's cells in each kind
+# of cluster (the figure quoted in the Conclusions).
+p_um <- ggplot(shuffle_rows(um), aes(UMAP1, UMAP2, colour = label)) + geom_point(size = 0.15, alpha = 0.6) +
+  geom_text(data = cl_lab, mapping = aes(UMAP1, UMAP2, label = sp_cluster), colour = "black", size = 4.5, fontface = "bold", inherit.aes = FALSE) +
+  scale_colour_manual(values = label_cols) + guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+  theme_void(base_size = 12) + labs(title = "Clusters by label", colour = NULL)
+lab_share <- cluster_summary %>% group_by(label) %>% summarise(clusters = n(), cells = sum(n_cells), .groups = "drop") %>%
+  mutate(frac = cells / sum(cells))
+p_share <- ggplot(lab_share, aes(x = frac, y = factor(label, levels = rev(levels(label))), fill = label)) + geom_col(width = 0.7) +
+  geom_text(aes(label = sprintf("%s (%d clusters)", percent(frac, accuracy = 0.1), clusters)), hjust = -0.05, size = 3.8) +
+  scale_fill_manual(values = label_cols, guide = "none") +
+  scale_x_continuous(labels = percent, limits = c(0, max(lab_share$frac) * 1.45), expand = c(0, 0)) +
+  labs(x = "share of compartment cells", y = NULL, title = "Cells in each kind of cluster") +
+  theme(panel.grid.major.y = element_blank())
+p_um + p_share + plot_layout(widths = c(1.6, 1))
+```
+
+## Donor share vs genotype share
+
+```{r cluster-labels-plot, fig.height=7, fig.width=11}
+# Each cluster placed by how much it is one donor (x) against how much it is
+# one genotype (y), sized by cells and coloured by its label. Dashed lines =
+# the label thresholds in params; the corners are named on the plot.
+ggplot(cluster_summary, aes(top_donor_frac, top_genotype_frac)) +
+  annotate("rect", xmin = params$donor_dominant, xmax = 1, ymin = 0, ymax = 1, fill = "grey30", alpha = 0.06) +
+  annotate("rect", xmin = 0, xmax = params$donor_dominant, ymin = params$genotype_dominant, ymax = 1, fill = "#B2182B", alpha = 0.06) +
+  geom_vline(xintercept = params$donor_dominant, linetype = "dashed", colour = "grey50") +
+  geom_hline(yintercept = params$genotype_dominant, linetype = "dashed", colour = "grey50") +
+  annotate("text", x = 0.99, y = 0.02, label = "one patient", hjust = 1, vjust = 0, colour = "grey30", fontface = "italic") +
+  annotate("text", x = 0.01, y = 0.99, label = "one genotype, several patients", hjust = 0, vjust = 1, colour = "#B2182B", fontface = "italic") +
+  annotate("text", x = 0.01, y = 0.02, label = "mixed", hjust = 0, vjust = 0, colour = "grey45", fontface = "italic") +
+  geom_point(aes(size = n_cells, colour = label), alpha = 0.85) +
+  geom_text_repel(aes(label = sp_cluster), size = 3.5, fontface = "bold", max.overlaps = Inf) +
+  scale_colour_manual(values = label_cols) + scale_size_area(max_size = 12, labels = comma) +
+  scale_x_continuous(limits = c(0, 1), labels = percent) + scale_y_continuous(limits = c(0, 1), labels = percent) +
+  labs(x = "share of the cluster from its top donor", y = "share of the cluster from its top genotype group",
+       colour = "cluster label", size = "cells", title = "Each cluster: one patient, one genotype, or mixed")
+```
+
+```{r conclusions-check}
+# The Conclusions quote numbers from this render. They are typed into the
+# text, so this chunk recomputes them and stops the render if any no longer
+# matches (e.g. after script 50 or 44 is re-run), rather than leaving stale
+# numbers in the report.
+h <- incr %>% filter(embedding == "harmony", sequence == "genotype > run > donor")
+quoted <- c(cells = 55694, donors = 19, clusters = 28, genotype_pct = 12.4, donor_pct = 10.9, single_donor_pct = 63.6)
+now <- c(cells = nrow(um), donors = n_distinct(um$donor), clusters = n_distinct(um$sp_cluster),
+         genotype_pct = round(100 * h$variance_share[h$term == "genotype"], 1),
+         donor_pct = round(100 * h$variance_share[h$term == "donor"], 1),
+         single_donor_pct = round(100 * lab_share$frac[lab_share$label == "single-donor"], 1))
+if (!isTRUE(all.equal(quoted, now[names(quoted)])))
+  stop("Numbers in the Conclusions no longer match this render: ",
+       paste(sprintf("%s quoted %s, now %s", names(quoted), quoted, now[names(quoted)])[quoted != now[names(quoted)]], collapse = "; "))
+```

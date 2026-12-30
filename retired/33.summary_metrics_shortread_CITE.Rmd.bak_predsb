@@ -1,0 +1,1690 @@
+---
+title: "Cohort summary metrics: short-read and CITE"
+subtitle: "Cells, genes and transcripts per cell, CITE detection, and per-sample cell-type composition"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+    self_contained: true
+params:
+  results_nf: "../../results_nf"
+  out_dir: "../../results/summary_metrics"
+  annot_dir: "../../annotation"
+  onco_dir: "../../results/oncoprint"
+  adt_assay: "ADT_raw"
+  adt_min_count: 1
+  adt_pct_detected: 10
+  rebuild: TRUE
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 10,
+  fig.height = 7,
+  dev = "png",
+  dpi = 150
+)
+
+suppressPackageStartupMessages({
+  library(Seurat)
+  library(SeuratObject)
+  library(Matrix)
+  library(dplyr)
+  library(tidyr)
+  library(tibble)
+  library(stringr)
+  library(ggplot2)
+  library(scales)
+  library(readxl)
+  library(DT)
+  library(patchwork)
+})
+
+set.seed(1234)
+theme_set(theme_bw(base_size = 12))
+
+OUT_DIR   <- params$out_dir
+CACHE_DIR <- file.path(OUT_DIR, "cache")
+FIG_DIR   <- file.path(OUT_DIR, "figures")
+TAB_DIR   <- file.path(OUT_DIR, "tables")
+
+for (d in c(OUT_DIR, CACHE_DIR, FIG_DIR, TAB_DIR)) {
+  dir.create(
+    d,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+}
+
+PALETTE_PATH <- file.path(
+  params$annot_dir,
+  "celltype_color_palette.rds"
+)
+
+celltype_palette <- if (file.exists(PALETTE_PATH)) {
+  readRDS(PALETTE_PATH)
+} else {
+  list()
+}
+
+celltype_cols <- c(
+  celltype_palette$celltype_cols,
+  "Stromal" = "grey70"
+)
+
+celltype_order <- unique(
+  c(
+    "Stromal",
+    celltype_palette$celltype_order
+  )
+)
+
+lineage_cols <- celltype_palette$lineage_cols
+
+extend_palette <- function(base_cols, all_levels) {
+  all_levels <- all_levels[!is.na(all_levels)]
+
+  missing <- setdiff(
+    all_levels,
+    names(base_cols)
+  )
+
+  if (length(missing) > 0) {
+    base_cols <- c(
+      base_cols,
+      setNames(
+        scales::hue_pal()(length(missing)),
+        missing
+      )
+    )
+  }
+
+  base_cols
+}
+
+get_adt_matrix <- function(
+    object,
+    assay_name,
+    run_name = NA_character_
+) {
+
+  if (!assay_name %in% Assays(object)) {
+    message(
+      run_name,
+      ": assay ",
+      assay_name,
+      " not present."
+    )
+    return(NULL)
+  }
+
+  assay_object <- object[[assay_name]]
+
+  available_layers <- tryCatch(
+    Layers(assay_object),
+    error = function(e) character(0)
+  )
+
+  message(
+    run_name,
+    ": ",
+    assay_name,
+    " layers = ",
+    paste(available_layers, collapse = ", ")
+  )
+
+  if ("counts" %in% available_layers) {
+
+    x <- LayerData(
+      object,
+      assay = assay_name,
+      layer = "counts"
+    )
+
+    source_layer <- "counts"
+
+  } else if ("data" %in% available_layers) {
+
+    x <- LayerData(
+      object,
+      assay = assay_name,
+      layer = "data"
+    )
+
+    source_layer <- "data"
+
+  } else {
+
+    warning(
+      run_name,
+      ": assay ",
+      assay_name,
+      " contains neither a 'counts' nor a 'data' layer."
+    )
+
+    return(NULL)
+  }
+
+  if (
+    is.null(x) ||
+    is.null(dim(x)) ||
+    length(dim(x)) != 2
+  ) {
+    stop(
+      "\nInvalid ADT object in run ",
+      run_name,
+      "\nAssay: ",
+      assay_name,
+      "\nLayer: ",
+      source_layer,
+      "\nClass: ",
+      paste(class(x), collapse = ", "),
+      "\nLength: ",
+      length(x),
+      "\nDimensions: ",
+      paste(dim(x), collapse = " x ")
+    )
+  }
+
+  if (
+    nrow(x) == 0 ||
+    ncol(x) == 0
+  ) {
+    warning(
+      run_name,
+      ": ADT layer ",
+      source_layer,
+      " has zero rows or columns."
+    )
+    return(NULL)
+  }
+
+  if (is.null(rownames(x))) {
+    stop(
+      run_name,
+      ": ADT matrix has no feature names."
+    )
+  }
+
+  if (is.null(colnames(x))) {
+    stop(
+      run_name,
+      ": ADT matrix has no cell barcodes."
+    )
+  }
+
+  message(
+    run_name,
+    ": using ADT layer '",
+    source_layer,
+    "' — ",
+    format(nrow(x), big.mark = ","),
+    " antibodies x ",
+    format(ncol(x), big.mark = ","),
+    " cells."
+  )
+
+  attr(x, "source_layer") <- source_layer
+
+  x
+}
+```
+
+```{r manifest}
+manifest <- tribble(
+  ~run,  ~run_folder,                          ~stage,        ~sample_dir, ~file,
+  "LK1", "260522_VH01624_461_222JLJVNX", "11_final",    "LK1-GEX",   "LK1_final.rds",
+  "LK2", "260528_VH01624_464_222K7VKNX", "11_final",    "LK2-GEX",   "LK2_final.rds",
+  "LK3", "260717_VH01624_477_222KG22NX", "11_final",    "LK3-GEX",   "LK3_final.rds",
+  "LK4", "260820_VH01624_484_222KYVGNX", "11_final",    "LK4-GEX",   "LK4_final.rds",
+  "LK5", "260825_VH01624_486_222LJKFNX", "11_final",    "LK5-GEX",   "LK5_final.rds",
+  "LK6", "260903_VH01624_488_222LJHVNX", "08_annotate", "LK6-GEX",   "demux_singlets_annotated_seurat.rds"
+) %>%
+  mutate(
+    path = file.path(
+      params$results_nf,
+      run_folder,
+      "rds",
+      stage,
+      sample_dir,
+      "rds",
+      file
+    )
+  )
+
+missing_files <- manifest %>%
+  filter(!file.exists(path))
+
+if (nrow(missing_files) > 0) {
+  stop(
+    "The following Seurat objects do not exist:\n",
+    paste(
+      missing_files$path,
+      collapse = "\n"
+    )
+  )
+}
+
+datatable(
+  manifest %>% select(run, stage, sample_dir, file),
+  rownames = FALSE,
+  options = list(dom = "t"),
+  caption = "Source Seurat objects used for this report."
+)
+```
+
+```{r extract-metrics}
+CELL_PATH <- file.path(
+  CACHE_DIR,
+  "cell_metrics.rds"
+)
+
+ADT_PATH <- file.path(
+  CACHE_DIR,
+  "adt_feature_stats.rds"
+)
+
+if (
+  !file.exists(CELL_PATH) ||
+  !file.exists(ADT_PATH) ||
+  params$rebuild
+) {
+
+  cell_list <- list()
+  adt_list  <- list()
+
+  for (i in seq_len(nrow(manifest))) {
+
+    r <- manifest$run[i]
+
+    o <- readRDS(manifest$path[i])
+    md <- o@meta.data
+
+    if (!all(colnames(o) %in% rownames(md))) {
+      stop(r, ": metadata rownames do not match Seurat cell barcodes.")
+    }
+
+    md <- md[colnames(o), , drop = FALSE]
+
+    required_metadata <- c(
+      "sample_name",
+      "predicted_CellType_Broad",
+      "nCount_RNA",
+      "nFeature_RNA"
+    )
+
+    missing_metadata <- setdiff(required_metadata, colnames(md))
+
+    if (length(missing_metadata) > 0) {
+      stop(
+        r,
+        ": missing metadata column(s): ",
+        paste(missing_metadata, collapse = ", ")
+      )
+    }
+
+    cm <- tibble(
+      cell         = colnames(o),
+      run          = r,
+      donor        = md$sample_name,
+      celltype     = md$predicted_CellType_Broad,
+      nCount_RNA   = md$nCount_RNA,
+      nFeature_RNA = md$nFeature_RNA,
+      adt_total     = NA_real_,
+      adt_detected  = NA_real_,
+      n_adt_panel   = NA_integer_
+    )
+
+    A <- params$adt_assay
+
+    adt <- get_adt_matrix(
+      object = o,
+      assay_name = A,
+      run_name = r
+    )
+
+    if (!is.null(adt)) {
+
+      adt_cells <- colnames(adt)
+
+      unknown_cells <- setdiff(adt_cells, colnames(o))
+
+      if (length(unknown_cells) > 0) {
+        stop(
+          r,
+          ": ",
+          length(unknown_cells),
+          " ADT cell barcodes are absent from the Seurat object."
+        )
+      }
+
+      cm_idx <- match(adt_cells, cm$cell)
+
+      cm$adt_total[cm_idx] <- as.numeric(Matrix::colSums(adt))
+      cm$adt_detected[cm_idx] <- as.numeric(
+        Matrix::colSums(adt >= params$adt_min_count)
+      )
+      cm$n_adt_panel[cm_idx] <- nrow(adt)
+
+      det <- adt >= params$adt_min_count
+
+      adt_md <- md[adt_cells, , drop = FALSE]
+      donors <- unique(adt_md$sample_name)
+      donors <- donors[!is.na(donors)]
+
+      for (dn in donors) {
+
+        idx <- which(adt_md$sample_name == dn)
+
+        if (length(idx) == 0) next
+
+        donor_adt <- adt[, idx, drop = FALSE]
+        donor_det <- det[, idx, drop = FALSE]
+        donor_adt_dense <- as.matrix(donor_adt)
+
+        median_counts <- apply(
+          donor_adt_dense,
+          MARGIN = 1,
+          FUN = median,
+          na.rm = TRUE
+        )
+
+        adt_list[[paste(r, dn, sep = "__")]] <- tibble(
+          run = r,
+          donor = dn,
+          adt = rownames(adt),
+          n_cells = length(idx),
+          n_detected = as.numeric(Matrix::rowSums(donor_det)),
+          median_count = as.numeric(median_counts)
+        ) %>%
+          mutate(
+            pct_detected = 100 * n_detected / n_cells
+          )
+      }
+    }
+
+    cell_list[[r]] <- cm
+  }
+
+  cell_metrics <- bind_rows(cell_list)
+
+  if (length(adt_list) > 0) {
+    adt_stats <- bind_rows(adt_list)
+  } else {
+    adt_stats <- tibble(
+      run          = character(),
+      donor        = character(),
+      adt          = character(),
+      n_cells      = integer(),
+      n_detected   = integer(),
+      median_count = numeric(),
+      pct_detected = numeric()
+    )
+  }
+
+  saveRDS(cell_metrics, CELL_PATH)
+  saveRDS(adt_stats, ADT_PATH)
+
+} else {
+
+  cell_metrics <- readRDS(CELL_PATH)
+  adt_stats <- readRDS(ADT_PATH)
+}
+```
+
+# Extraction summary
+
+```{r extraction-summary}
+extraction_summary <- cell_metrics %>%
+  group_by(run) %>%
+  summarise(
+    n_cells = n(),
+    n_cells_with_adt = sum(!is.na(adt_total)),
+    pct_cells_with_adt = 100 * mean(!is.na(adt_total)),
+    n_adt_panel =
+      if (all(is.na(n_adt_panel))) {
+        NA_integer_
+      } else {
+        max(n_adt_panel, na.rm = TRUE)
+      },
+    .groups = "drop"
+  )
+
+datatable(
+  extraction_summary,
+  rownames = FALSE,
+  options = list(dom = "t"),
+  caption = "RNA cells and availability of ADT measurements by run."
+)
+```
+
+```{r annotation}
+onco_files <- sort(
+  list.files(
+    params$onco_dir,
+    pattern = "^AML_cohort_oncoprint_table_.*\\.xlsx$",
+    full.names = TRUE
+  )
+)
+
+if (length(onco_files) == 0) {
+  stop("No AML cohort oncoprint file found in ", params$onco_dir)
+}
+
+onco <- as.data.frame(
+  read_excel(tail(onco_files, 1), sheet = 1)
+)
+
+annot <- as.data.frame(
+  read_excel(
+    file.path(params$annot_dir, "AMGEN_project_samples.xlsx"),
+    sheet = "Sheet1"
+  )
+)
+
+annot_healthy <- annot %>%
+  filter(!is.na(Sample)) %>%
+  transmute(
+    Sample_Sheet_ID = Sample,
+    timepoint = `Sample timepoint`
+  ) %>%
+  group_by(Sample_Sheet_ID) %>%
+  summarise(
+    sheet_healthy = any(grepl("healthy", timepoint, ignore.case = TRUE)),
+    .groups = "drop"
+  )
+
+MUT_COLS <- c(
+  "TP53",
+  "KRAS_NRAS",
+  "FLT3",
+  "DNMT3A",
+  "NPM1",
+  "Spliceosome",
+  "KMT2A_translocation",
+  "Complex_karyotype"
+)
+
+missing_mut_cols <- setdiff(MUT_COLS, colnames(onco))
+
+if (length(missing_mut_cols) > 0) {
+  stop(
+    "Missing mutation columns from oncoprint: ",
+    paste(missing_mut_cols, collapse = ", ")
+  )
+}
+
+onco_flags <- onco %>%
+  mutate(
+    across(
+      all_of(MUT_COLS),
+      ~ !is.na(.x) & .x %in% c("Mutant", "Yes")
+    )
+  ) %>%
+  left_join(
+    annot_healthy,
+    by = "Sample_Sheet_ID"
+  )
+
+mut_mat <- as.matrix(
+  onco_flags[, MUT_COLS, drop = FALSE]
+)
+
+mode(mut_mat) <- "logical"
+
+onco_flags$mutated_genes <- apply(
+  mut_mat,
+  1,
+  function(v) {
+    paste(MUT_COLS[which(v)], collapse = ", ")
+  }
+)
+
+donor_meta <- onco_flags %>%
+  mutate(
+    sheet_healthy = ifelse(is.na(sheet_healthy), FALSE, sheet_healthy),
+    category = case_when(
+      !is.na(Sample_category) & Sample_category == "Cell line" ~ "Cell line",
+      sheet_healthy ~ "Normal",
+      !is.na(Sample_category) & Sample_category == "Normal" ~ "Normal",
+      TRUE ~ "Cancer"
+    ),
+    genotype = case_when(
+      category == "Cell line" ~ "Cell line (MOLM13)",
+      category == "Normal" ~ "Normal",
+      mutated_genes == "" ~ "No driver called",
+      TRUE ~ mutated_genes
+    )
+  ) %>%
+  select(
+    donor = Donor_ID,
+    category,
+    genotype
+  )
+
+cell_metrics <- cell_metrics %>%
+  left_join(
+    donor_meta,
+    by = "donor"
+  ) %>%
+  mutate(
+    category = factor(
+      ifelse(is.na(category), "Cancer", category),
+      levels = c("Cancer", "Normal", "Cell line")
+    ),
+    celltype = factor(
+      celltype,
+      levels = intersect(celltype_order, unique(celltype))
+    )
+  )
+```
+
+# Aim
+
+Summarise the cohort's short-read and CITE-seq data: how many cells were recovered from AML and from normal samples, how deeply each cell was sequenced, and how well the antibody panel was detected.
+
+Long-read data is deliberately out of scope here.
+
+# Headline numbers
+
+```{r headline}
+hl <- cell_metrics %>%
+  group_by(category) %>%
+  summarise(
+    n_donors = n_distinct(donor),
+    n_cells = n(),
+    median_genes = median(nFeature_RNA, na.rm = TRUE),
+    median_umis = median(nCount_RNA, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+total_row <- cell_metrics %>%
+  summarise(
+    category = "TOTAL",
+    n_donors = n_distinct(donor),
+    n_cells = n(),
+    median_genes = median(nFeature_RNA, na.rm = TRUE),
+    median_umis = median(nCount_RNA, na.rm = TRUE)
+  )
+
+bind_rows(
+  hl %>% mutate(category = as.character(category)),
+  total_row
+) %>%
+  mutate(
+    across(
+      c(n_cells, median_genes, median_umis),
+      comma
+    )
+  ) %>%
+  datatable(
+    rownames = FALSE,
+    options = list(dom = "t"),
+    colnames = c(
+      "Category",
+      "Donors",
+      "Cells",
+      "Median genes/cell",
+      "Median transcripts/cell"
+    ),
+    caption = "Cells recovered and sequencing depth, by sample category."
+  )
+```
+
+# Cells per run and per sample
+
+```{r cells-per-sample}
+per_sample <- cell_metrics %>%
+  group_by(
+    run,
+    donor,
+    category,
+    genotype
+  ) %>%
+  summarise(
+    n_cells = n(),
+    median_genes = median(nFeature_RNA, na.rm = TRUE),
+    median_umis = median(nCount_RNA, na.rm = TRUE),
+    median_adt_detected =
+      if (all(is.na(adt_detected))) {
+        NA_real_
+      } else {
+        median(adt_detected, na.rm = TRUE)
+      },
+    n_adt_panel =
+      if (all(is.na(n_adt_panel))) {
+        NA_integer_
+      } else {
+        max(n_adt_panel, na.rm = TRUE)
+      },
+    .groups = "drop"
+  ) %>%
+  arrange(
+    run,
+    desc(n_cells)
+  )
+
+write.csv(
+  per_sample,
+  file.path(TAB_DIR, "summary_metrics_per_sample.csv"),
+  row.names = FALSE
+)
+
+datatable(
+  per_sample,
+  rownames = FALSE,
+  options = list(pageLength = 25),
+  caption = "Per-sample cell counts, depth, and number of antibodies detected per cell."
+)
+```
+
+```{r cells-per-run-plot, fig.height=6}
+p_cells <- cell_metrics %>%
+  count(
+    run,
+    category
+  ) %>%
+  ggplot(
+    aes(
+      run,
+      n,
+      fill = category
+    )
+  ) +
+  geom_col() +
+  scale_fill_manual(
+    values = c(
+      Cancer = "#E31A1C",
+      Normal = "#2171B5",
+      `Cell line` = "grey30"
+    )
+  ) +
+  scale_y_continuous(
+    labels = comma
+  ) +
+  labs(
+    title = "Cells recovered per run",
+    x = NULL,
+    y = "Cells",
+    fill = "Category"
+  )
+
+p_cells
+
+ggsave(
+  file.path(FIG_DIR, "cells_per_run.png"),
+  p_cells,
+  width = 9,
+  height = 6,
+  dpi = 300
+)
+```
+
+# Genes and transcripts per cell
+
+```{r depth-plots, fig.height=9}
+d_long <- cell_metrics %>%
+  select(
+    run,
+    donor,
+    category,
+    nFeature_RNA,
+    nCount_RNA
+  ) %>%
+  pivot_longer(
+    c(nFeature_RNA, nCount_RNA),
+    names_to = "metric",
+    values_to = "value"
+  ) %>%
+  mutate(
+    metric = recode(
+      metric,
+      nFeature_RNA = "Genes per cell",
+      nCount_RNA = "Transcripts (UMIs) per cell"
+    )
+  )
+
+p_depth <- ggplot(
+  d_long,
+  aes(
+    reorder(
+      donor,
+      value,
+      median,
+      na.rm = TRUE
+    ),
+    value,
+    fill = category
+  )
+) +
+  geom_violin(
+    scale = "width",
+    linewidth = 0.2
+  ) +
+  geom_boxplot(
+    width = 0.12,
+    outlier.shape = NA,
+    fill = "white",
+    linewidth = 0.25
+  ) +
+  scale_y_log10(
+    labels = comma
+  ) +
+  scale_fill_manual(
+    values = c(
+      Cancer = "#E31A1C",
+      Normal = "#2171B5",
+      `Cell line` = "grey30"
+    )
+  ) +
+  facet_wrap(
+    ~ metric,
+    ncol = 1,
+    scales = "free_y"
+  ) +
+  coord_flip() +
+  labs(
+    title = "Sequencing depth per cell, by sample",
+    x = NULL,
+    y = "Value (log scale)",
+    fill = "Category"
+  )
+
+p_depth
+
+ggsave(
+  file.path(FIG_DIR, "depth_per_sample.png"),
+  p_depth,
+  width = 11,
+  height = 10,
+  dpi = 300
+)
+```
+
+# CITE-seq detection
+
+```{r cite-per-cell, fig.height=7}
+if (
+  all(
+    is.na(
+      cell_metrics$adt_detected
+    )
+  )
+) {
+
+  cat(
+    "No usable ADT assay found in these objects — CITE section skipped.\n"
+  )
+
+} else {
+
+  p_cite <- cell_metrics %>%
+    filter(
+      !is.na(adt_detected)
+    ) %>%
+    ggplot(
+      aes(
+        reorder(
+          donor,
+          adt_detected,
+          median,
+          na.rm = TRUE
+        ),
+        adt_detected,
+        fill = category
+      )
+    ) +
+    geom_violin(
+      scale = "width",
+      linewidth = 0.2
+    ) +
+    geom_boxplot(
+      width = 0.12,
+      outlier.shape = NA,
+      fill = "white",
+      linewidth = 0.25
+    ) +
+    scale_fill_manual(
+      values = c(
+        Cancer = "#E31A1C",
+        Normal = "#2171B5",
+        `Cell line` = "grey30"
+      )
+    ) +
+    coord_flip() +
+    labs(
+      title = "Antibodies detected per cell",
+      subtitle = sprintf(
+        "Detection threshold: >= %s count in %s",
+        params$adt_min_count,
+        params$adt_assay
+      ),
+      x = NULL,
+      y = "Antibodies detected per cell",
+      fill = "Category"
+    )
+
+  p_cite
+
+  ggsave(
+    file.path(FIG_DIR, "cite_detected_per_cell.png"),
+    p_cite,
+    width = 11,
+    height = 8,
+    dpi = 300
+  )
+}
+```
+
+```{r cite-per-sample-bar, fig.height=7}
+# Bar-chart version of the plot above: one bar per sample (median antibodies
+# detected per cell), rather than the full per-cell distribution.
+if (all(is.na(per_sample$median_adt_detected))) {
+
+  cat(
+    "No usable ADT assay found in these objects — CITE bar chart skipped.\n"
+  )
+
+} else {
+
+  p_cite_bar <- per_sample %>%
+    filter(
+      !is.na(median_adt_detected)
+    ) %>%
+    ggplot(
+      aes(
+        reorder(
+          donor,
+          median_adt_detected
+        ),
+        median_adt_detected,
+        fill = category
+      )
+    ) +
+    geom_col() +
+    scale_fill_manual(
+      values = c(
+        Cancer = "#E31A1C",
+        Normal = "#2171B5",
+        `Cell line` = "grey30"
+      )
+    ) +
+    coord_flip() +
+    facet_wrap(
+      ~run,
+      scales = "free_y"
+    ) +
+    labs(
+      title = "Median antibodies detected per cell, by sample",
+      subtitle = sprintf(
+        "Detection threshold: >= %s count in %s",
+        params$adt_min_count,
+        params$adt_assay
+      ),
+      x = NULL,
+      y = "Median antibodies detected per cell",
+      fill = "Category"
+    )
+
+  p_cite_bar
+
+  ggsave(
+    file.path(FIG_DIR, "cite_detected_per_sample_bar.png"),
+    p_cite_bar,
+    width = 11,
+    height = 9,
+    dpi = 300
+  )
+}
+```
+
+```{r cite-panel-summary}
+if (nrow(adt_stats) > 0) {
+
+  panel_summary <- adt_stats %>%
+    group_by(adt) %>%
+    summarise(
+      n_samples = n(),
+      n_samples_detected =
+        sum(
+          pct_detected >= params$adt_pct_detected,
+          na.rm = TRUE
+        ),
+      median_pct_detected =
+        median(
+          pct_detected,
+          na.rm = TRUE
+        ),
+      max_pct_detected =
+        max(
+          pct_detected,
+          na.rm = TRUE
+        ),
+      .groups = "drop"
+    ) %>%
+    arrange(desc(median_pct_detected))
+
+  write.csv(
+    panel_summary,
+    file.path(TAB_DIR, "cite_panel_summary.csv"),
+    row.names = FALSE
+  )
+
+  panel_summary %>%
+    mutate(
+      across(
+        where(is.numeric),
+        ~ round(.x, 1)
+      )
+    ) %>%
+    datatable(
+      rownames = FALSE,
+      options = list(pageLength = 25),
+      caption = sprintf(
+        paste0(
+          "CITE panel performance. ",
+          "'Detected' means >= %s%% of a sample's cells ",
+          "at >= %s count."
+        ),
+        params$adt_pct_detected,
+        params$adt_min_count
+      )
+    )
+
+} else {
+
+  cat(
+    "No per-antibody CITE statistics available.\n"
+  )
+}
+```
+
+```{r cite-ranked, fig.height=14, fig.width=11}
+# The key CITE figure: every antibody ranked by how widely it is detected,
+# with the isotype controls marked. Isotypes are the species-prefixed
+# controls only (Mouse-IgG*, Rat-IgG*, Armenian-Hamster-IgG) - IgM, IgD,
+# IgG-Fc and the Ig light chains are genuine anti-human B-cell markers and
+# are NOT controls. Anything sitting inside the isotype band is being
+# "detected" at background rather than stained.
+if (nrow(adt_stats) > 0) {
+  ISOTYPE_RE <- "^(Mouse-IgG|Rat-IgG|Armenian-Hamster-IgG)"
+
+  rank_df <- adt_stats %>%
+    group_by(adt) %>%
+    summarise(
+      median_pct = median(pct_detected),
+      lo = min(pct_detected),
+      hi = max(pct_detected),
+      .groups = "drop"
+    ) %>%
+    mutate(is_isotype = grepl(ISOTYPE_RE, adt))
+
+  # The isotype band: the span of the negative controls. Real markers should
+  # sit clearly to the right of it.
+  iso_band <- rank_df %>%
+    filter(is_isotype) %>%
+    summarise(lo = min(median_pct), hi = max(median_pct))
+
+  p_rank <- rank_df %>%
+    mutate(adt = reorder(adt, median_pct)) %>%
+    ggplot(aes(median_pct, adt, colour = is_isotype)) +
+    annotate(
+      "rect",
+      xmin = iso_band$lo, xmax = iso_band$hi,
+      ymin = -Inf, ymax = Inf,
+      fill = "grey70", alpha = 0.25
+    ) +
+    geom_segment(aes(x = lo, xend = hi, yend = adt), linewidth = 0.4, alpha = 0.6) +
+    geom_point(size = 1.6) +
+    scale_colour_manual(
+      values = c(`FALSE` = "#1B9E77", `TRUE` = "#E31A1C"),
+      labels = c(`FALSE` = "Antibody", `TRUE` = "Isotype control"),
+      name = NULL
+    ) +
+    labs(
+      title = "CITE antibody detection, ranked",
+      subtitle = sprintf(
+        "Point = median across %d samples, line = range. Grey band spans the isotype controls.",
+        n_distinct(adt_stats$donor)
+      ),
+      x = "% of cells detected",
+      y = NULL
+    ) +
+    theme(axis.text.y = element_text(size = 5.5), legend.position = "top")
+  p_rank
+  ggsave(file.path(FIG_DIR, "cite_ranked_detection.png"), p_rank, width = 11, height = 14, dpi = 300)
+}
+```
+
+```{r cite-bars-per-sample, fig.height=7}
+# Bar chart 1: how many of the panel's antibodies clear the detection
+# threshold in each sample. This is the direct per-sample answer to "are the
+# CITEs being detected", and a sample staining badly shows up as a short bar.
+if (nrow(adt_stats) > 0) {
+  n_panel <- n_distinct(adt_stats$adt)
+
+  det_per_sample <- adt_stats %>%
+    group_by(run, donor) %>%
+    summarise(
+      n_detected = sum(pct_detected >= params$adt_pct_detected),
+      .groups = "drop"
+    ) %>%
+    mutate(pct_panel = 100 * n_detected / n_panel)
+
+  p_bar_sample <- det_per_sample %>%
+    mutate(donor = reorder(donor, n_detected)) %>%
+    ggplot(aes(n_detected, donor, fill = run)) +
+    geom_col() +
+    geom_text(aes(label = n_detected), hjust = -0.2, size = 3) +
+    scale_x_continuous(
+      limits = c(0, n_panel),
+      expand = expansion(mult = c(0, 0.08))
+    ) +
+    scale_fill_brewer(palette = "Dark2", name = "Run") +
+    labs(
+      title = "Antibodies detected per sample",
+      subtitle = sprintf(
+        "Detected = >= %s%% of that sample's cells at >= %s count. Panel size %d.",
+        params$adt_pct_detected, params$adt_min_count, n_panel
+      ),
+      x = "Antibodies detected", y = NULL
+    )
+  p_bar_sample
+  ggsave(file.path(FIG_DIR, "cite_bars_antibodies_per_sample.png"),
+         p_bar_sample, width = 10, height = 7, dpi = 300)
+}
+```
+
+```{r cite-bars-median-per-cell, fig.height=7}
+# Bar chart 2: the typical cell's antibody count, per sample - the bar
+# equivalent of the violin above, easier to compare across samples.
+if (!all(is.na(cell_metrics$adt_detected))) {
+  med_per_cell <- cell_metrics %>%
+    filter(!is.na(adt_detected)) %>%
+    group_by(run, donor, category) %>%
+    summarise(median_adt = median(adt_detected), .groups = "drop")
+
+  p_bar_med <- med_per_cell %>%
+    mutate(donor = reorder(donor, median_adt)) %>%
+    ggplot(aes(median_adt, donor, fill = category)) +
+    geom_col() +
+    geom_text(aes(label = round(median_adt)), hjust = -0.2, size = 3) +
+    scale_x_continuous(expand = expansion(mult = c(0, 0.1))) +
+    scale_fill_manual(
+      values = c(Cancer = "#E31A1C", Normal = "#2171B5", `Cell line` = "grey30"),
+      name = "Category"
+    ) +
+    labs(
+      title = "Median antibodies detected per cell, by sample",
+      x = "Median antibodies per cell", y = NULL
+    )
+  p_bar_med
+  ggsave(file.path(FIG_DIR, "cite_bars_median_per_cell.png"),
+         p_bar_med, width = 10, height = 7, dpi = 300)
+}
+```
+
+```{r cite-bars-per-antibody, fig.height=20, fig.width=10}
+# Bar chart 3: every antibody as a bar, isotype controls coloured red so
+# they can be read against the real markers directly.
+if (nrow(adt_stats) > 0) {
+  ISOTYPE_RE2 <- "^(Mouse-IgG|Rat-IgG|Armenian-Hamster-IgG)"
+
+  ab_bars <- adt_stats %>%
+    group_by(adt) %>%
+    summarise(median_pct = median(pct_detected), .groups = "drop") %>%
+    mutate(is_isotype = grepl(ISOTYPE_RE2, adt))
+
+  p_bar_ab <- ab_bars %>%
+    mutate(adt = reorder(adt, median_pct)) %>%
+    ggplot(aes(median_pct, adt, fill = is_isotype)) +
+    geom_col() +
+    scale_fill_manual(
+      values = c(`FALSE` = "#1B9E77", `TRUE` = "#E31A1C"),
+      labels = c(`FALSE` = "Antibody", `TRUE` = "Isotype control"),
+      name = NULL
+    ) +
+    scale_x_continuous(expand = expansion(mult = c(0, 0.05))) +
+    labs(
+      title = "Percentage of cells positive, per antibody",
+      subtitle = "Median across samples; isotype controls in red",
+      x = "% of cells detected", y = NULL
+    ) +
+    theme(axis.text.y = element_text(size = 5.5), legend.position = "top")
+  p_bar_ab
+  ggsave(file.path(FIG_DIR, "cite_bars_per_antibody.png"),
+         p_bar_ab, width = 10, height = 20, dpi = 300)
+}
+```
+
+```{r cite-isotype-summary}
+# How much of the panel actually clears background.
+if (nrow(adt_stats) > 0) {
+  iso_max <- rank_df %>% filter(is_isotype) %>% pull(median_pct) %>% max()
+  above <- rank_df %>% filter(!is_isotype) %>% mutate(above_isotype = median_pct > iso_max)
+
+  tibble(
+    metric = c(
+      "Antibodies in panel",
+      "Isotype controls",
+      "Highest isotype control (median % cells)",
+      "Antibodies above highest isotype",
+      "Antibodies at or below highest isotype"
+    ),
+    value = c(
+      nrow(rank_df),
+      sum(rank_df$is_isotype),
+      round(iso_max, 1),
+      sum(above$above_isotype),
+      sum(!above$above_isotype)
+    )
+  ) %>%
+    datatable(
+      rownames = FALSE,
+      options = list(dom = "t"),
+      caption = "Panel performance relative to isotype background."
+    )
+}
+```
+
+```{r cite-heatmap, fig.height=11}
+if (nrow(adt_stats) > 0) {
+
+  p_hm <- adt_stats %>%
+    ggplot(
+      aes(
+        donor,
+        reorder(
+          adt,
+          pct_detected,
+          median,
+          na.rm = TRUE
+        ),
+        fill = pct_detected
+      )
+    ) +
+    geom_tile() +
+    scale_fill_viridis_c(
+      option = "magma",
+      name = "% cells\ndetected"
+    ) +
+    labs(
+      title = "CITE antibody detection per sample",
+      x = NULL,
+      y = NULL
+    ) +
+    theme(
+      axis.text.x = element_text(
+        angle = 45,
+        hjust = 1,
+        size = 8
+      ),
+      axis.text.y = element_text(
+        size = 6
+      )
+    )
+
+  p_hm
+
+  ggsave(
+    file.path(FIG_DIR, "cite_detection_heatmap.png"),
+    p_hm,
+    width = 12,
+    height = 12,
+    dpi = 300
+  )
+}
+```
+
+# Cell-type composition per sample
+
+```{r hierarchy-classes}
+PRIMITIVE <- c(
+  "HSC MPP",
+  "LMPP",
+  "Cycling Progenitor",
+  "MEP",
+  "Megakaryocyte Precursor"
+)
+
+GMPLIKE <- c(
+  "GMP",
+  "Early GMP",
+  "Late GMP"
+)
+
+MATURE <- c(
+  "Monocyte",
+  "Pro-Monocyte",
+  "cDC",
+  "pDC"
+)
+
+hier <- cell_metrics %>%
+  filter(
+    celltype %in% c(
+      PRIMITIVE,
+      GMPLIKE,
+      MATURE
+    )
+  ) %>%
+  mutate(
+    compartment = case_when(
+      celltype %in% PRIMITIVE ~ "primitive",
+      celltype %in% GMPLIKE ~ "gmp",
+      TRUE ~ "mature"
+    )
+  ) %>%
+  count(
+    donor,
+    compartment
+  ) %>%
+  group_by(donor) %>%
+  mutate(
+    frac = n / sum(n)
+  ) %>%
+  ungroup() %>%
+  select(-n) %>%
+  pivot_wider(
+    names_from = compartment,
+    values_from = frac,
+    values_fill = 0
+  )
+
+for (x in c("primitive", "gmp", "mature")) {
+  if (!x %in% colnames(hier)) {
+    hier[[x]] <- 0
+  }
+}
+
+# Assign each sample to its LARGEST compartment rather than requiring an
+# outright majority. A 50% threshold sent GMP-dominant samples to
+# "Intermediate" purely for falling short of half - MOLM13 is 49.1% GMP-like
+# (2,379 Late GMP cells) and was being called Intermediate. "Intermediate"
+# is now reserved for genuine ties: the top two compartments within
+# TIE_MARGIN of each other.
+TIE_MARGIN <- 0.05
+
+hier <- hier %>%
+  rowwise() %>%
+  mutate(
+    top_frac    = max(c(primitive, gmp, mature)),
+    second_frac = sort(c(primitive, gmp, mature), decreasing = TRUE)[2],
+    margin      = top_frac - second_frac,
+    hierarchy = if (margin < TIE_MARGIN) {
+      "Intermediate"
+    } else if (primitive == top_frac) {
+      "Primitive"
+    } else if (gmp == top_frac) {
+      "GMP"
+    } else {
+      "Mature"
+    }
+  ) %>%
+  ungroup() %>%
+  mutate(
+    hierarchy = factor(
+      hierarchy,
+      levels = c(
+        "Primitive",
+        "Intermediate",
+        "GMP",
+        "Mature"
+      )
+    )
+  )
+
+write.csv(
+  hier,
+  file.path(TAB_DIR, "sample_hierarchy_class.csv"),
+  row.names = FALSE
+)
+
+hier %>%
+  mutate(
+    across(
+      c(
+        primitive,
+        gmp,
+        mature
+      ),
+      ~ round(
+        100 * .x,
+        1
+      )
+    )
+  ) %>%
+  arrange(
+    hierarchy,
+    desc(primitive)
+  ) %>%
+  datatable(
+    rownames = FALSE,
+    options = list(pageLength = 25),
+    colnames = c(
+      "Donor",
+      "% primitive",
+      "% GMP-like",
+      "% mature",
+      "Hierarchy class"
+    ),
+    caption = "Sample hierarchy classification, computed within the myeloid/progenitor compartment."
+  )
+```
+
+```{r composition-broad, fig.height=9, fig.width=13}
+comp <- cell_metrics %>%
+  filter(!is.na(celltype)) %>%
+  count(
+    donor,
+    celltype
+  ) %>%
+  group_by(donor) %>%
+  mutate(
+    prop = n / sum(n)
+  ) %>%
+  ungroup() %>%
+  left_join(
+    hier %>%
+      select(
+        donor,
+        hierarchy,
+        primitive
+      ),
+    by = "donor"
+  ) %>%
+  mutate(
+    hierarchy = factor(
+      ifelse(
+        is.na(hierarchy),
+        "Unclassified",
+        as.character(hierarchy)
+      ),
+      levels = c(
+        "Primitive",
+        "Intermediate",
+        "GMP",
+        "Mature",
+        "Unclassified"
+      )
+    ),
+    primitive = ifelse(is.na(primitive), -1, primitive)
+  )
+
+write.csv(
+  comp,
+  file.path(TAB_DIR, "composition_per_sample.csv"),
+  row.names = FALSE
+)
+
+plot_celltypes <- unique(
+  as.character(comp$celltype)
+)
+
+plot_cols <- extend_palette(
+  celltype_cols,
+  plot_celltypes
+)
+
+p_comp_broad <- comp %>%
+  mutate(
+    donor =
+      reorder(
+        donor,
+        primitive
+      )
+  ) %>%
+  ggplot(
+    aes(
+      donor,
+      prop,
+      fill = celltype
+    )
+  ) +
+  geom_col(width = 1) +
+  scale_fill_manual(
+    values = plot_cols,
+    na.value = "grey85"
+  ) +
+  scale_y_continuous(
+    expand = c(0, 0)
+  ) +
+  facet_grid(
+    ~ hierarchy,
+    scales = "free_x",
+    space = "free_x"
+  ) +
+  labs(
+    title = "Cell-type composition per sample, by hierarchy class",
+    subtitle = "Projected bone-marrow annotation; samples ordered by primitive fraction",
+    x = NULL,
+    y = "Composition",
+    fill = "Projected\nannotation"
+  ) +
+  theme(
+    axis.text.x = element_text(
+      angle = 90,
+      hjust = 1,
+      vjust = 0.5,
+      size = 7
+    ),
+    panel.spacing =
+      unit(
+        0.15,
+        "lines"
+      )
+  )
+
+p_comp_broad
+
+ggsave(
+  file.path(FIG_DIR, "composition_per_sample_broad.png"),
+  p_comp_broad,
+  width = 14,
+  height = 8,
+  dpi = 300
+)
+```
+
+```{r composition-lineage, fig.height=7, fig.width=13}
+LINEAGE <- c(
+  setNames(
+    rep("Stem / progenitor", 9),
+    c(
+      "HSC MPP",
+      "LMPP",
+      "MEP",
+      "GMP",
+      "Early GMP",
+      "Late GMP",
+      "Cycling Progenitor",
+      "EoBasoMast Precursor",
+      "Megakaryocyte Precursor"
+    )
+  ),
+  setNames(
+    rep("Myeloid / DC", 4),
+    c(
+      "Monocyte",
+      "Pro-Monocyte",
+      "cDC",
+      "pDC"
+    )
+  ),
+  setNames(
+    rep("Lymphoid", 9),
+    c(
+      "Naive T",
+      "CD4 Memory T",
+      "CD8 Memory T",
+      "NK",
+      "Early Lymphoid",
+      "B",
+      "Pre-B",
+      "Pro-B",
+      "Plasma Cell"
+    )
+  ),
+  setNames(
+    rep("Erythroid", 2),
+    c(
+      "Early Erythroid",
+      "Late Erythroid"
+    )
+  )
+)
+
+comp_lin <- cell_metrics %>%
+  mutate(
+    lineage = ifelse(
+      as.character(celltype) %in% names(LINEAGE),
+      LINEAGE[
+        as.character(celltype)
+      ],
+      "Other"
+    ),
+    lineage = factor(
+      lineage,
+      levels = c(
+        "Stem / progenitor",
+        "Myeloid / DC",
+        "Lymphoid",
+        "Erythroid",
+        "Other"
+      )
+    )
+  ) %>%
+  count(
+    donor,
+    lineage
+  ) %>%
+  group_by(donor) %>%
+  mutate(
+    prop = n / sum(n)
+  ) %>%
+  ungroup() %>%
+  left_join(
+    hier %>%
+      select(
+        donor,
+        hierarchy,
+        primitive
+      ),
+    by = "donor"
+  ) %>%
+  mutate(
+    hierarchy = factor(
+      ifelse(
+        is.na(hierarchy),
+        "Unclassified",
+        as.character(hierarchy)
+      ),
+      levels = c(
+        "Primitive",
+        "Intermediate",
+        "GMP",
+        "Mature",
+        "Unclassified"
+      )
+    ),
+    primitive =
+      ifelse(
+        is.na(primitive),
+        -1,
+        primitive
+      )
+  )
+
+required_lineages <- levels(
+  droplevels(
+    comp_lin$lineage
+  )
+)
+
+if (
+  is.null(lineage_cols) ||
+  !all(
+    required_lineages %in%
+      names(lineage_cols)
+  )
+) {
+  lineage_cols <- extend_palette(
+    if (is.null(lineage_cols)) {
+      character(0)
+    } else {
+      lineage_cols
+    },
+    required_lineages
+  )
+}
+
+p_comp_lin <- comp_lin %>%
+  mutate(
+    donor =
+      reorder(
+        donor,
+        primitive
+      )
+  ) %>%
+  ggplot(
+    aes(
+      donor,
+      prop,
+      fill = lineage
+    )
+  ) +
+  geom_col(width = 1) +
+  scale_fill_manual(
+    values = lineage_cols,
+    na.value = "grey70"
+  ) +
+  scale_y_continuous(
+    expand = c(0, 0)
+  ) +
+  facet_grid(
+    ~ hierarchy,
+    scales = "free_x",
+    space = "free_x"
+  ) +
+  labs(
+    title = "Lineage composition per sample, by hierarchy class",
+    x = NULL,
+    y = "Composition",
+    fill = "Lineage"
+  ) +
+  theme(
+    axis.text.x = element_text(
+      angle = 90,
+      hjust = 1,
+      vjust = 0.5,
+      size = 7
+    ),
+    panel.spacing =
+      unit(
+        0.15,
+        "lines"
+      )
+  )
+
+p_comp_lin
+
+ggsave(
+  file.path(FIG_DIR, "composition_per_sample_lineage.png"),
+  p_comp_lin,
+  width = 14,
+  height = 7,
+  dpi = 300
+)
+```
+
+# Session info
+
+```{r session}
+sessionInfo()
+```

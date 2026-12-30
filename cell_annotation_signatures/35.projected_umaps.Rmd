@@ -1,0 +1,285 @@
+---
+title: "Reference-projected UMAPs per sample"
+subtitle: "All cells, plotted in the shared BoneMarrowMap projection space"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+    self_contained: true
+params:
+  results_nf: "../../results_nf"
+  out_dir: "../../results/projected_umaps"
+  annot_dir: "../../annotation"
+  onco_dir: "../../results/oncoprint"
+  reduction: "umap_projected"
+  exclude_donors: !r character(0)
+  rebuild: FALSE
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 7, dev = "png", dpi = 150)
+
+suppressPackageStartupMessages({
+  library(Seurat); library(SeuratObject)
+  library(dplyr); library(tidyr); library(tibble); library(stringr)
+  library(ggplot2); library(scales); library(readxl); library(DT)
+})
+
+set.seed(1234)
+theme_set(theme_bw(base_size = 12))
+
+OUT_DIR   <- params$out_dir
+CACHE_DIR <- file.path(OUT_DIR, "cache")
+FIG_DIR   <- file.path(OUT_DIR, "figures")
+TAB_DIR   <- file.path(OUT_DIR, "tables")
+for (d in c(OUT_DIR, CACHE_DIR, FIG_DIR, TAB_DIR)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+EMB_PATH <- file.path(CACHE_DIR, paste0(params$reduction, "_embeddings.rds"))
+
+PALETTE_PATH <- file.path(params$annot_dir, "celltype_color_palette.rds")
+celltype_palette <- if (file.exists(PALETTE_PATH)) readRDS(PALETTE_PATH) else list()
+celltype_cols  <- c(celltype_palette$celltype_cols, "Stromal" = "grey70")
+celltype_order <- unique(c("Stromal", celltype_palette$celltype_order))
+
+extend_palette <- function(base_cols, all_levels) {
+  all_levels <- all_levels[!is.na(all_levels)]
+  missing <- setdiff(all_levels, names(base_cols))
+  if (length(missing) > 0) base_cols <- c(base_cols, setNames(scales::hue_pal()(length(missing)), missing))
+  base_cols
+}
+```
+
+```{r manifest}
+manifest <- tribble(
+  ~run,  ~run_folder,                          ~stage,        ~sample_dir, ~file,
+  "LK1", "260522_VH01624_461_222JLJVNX", "11_final",    "LK1-GEX",   "LK1_final.rds",
+  "LK2", "260528_VH01624_464_222K7VKNX", "11_final",    "LK2-GEX",   "LK2_final.rds",
+  "LK3", "260717_VH01624_477_222KG22NX", "11_final",    "LK3-GEX",   "LK3_final.rds",
+  "LK4", "260820_VH01624_484_222KYVGNX", "11_final",    "LK4-GEX",   "LK4_final.rds",
+  "LK5", "260825_VH01624_486_222LJKFNX", "11_final",    "LK5-GEX",   "LK5_final.rds",
+  "LK6", "260903_VH01624_488_222LJHVNX", "08_annotate", "LK6-GEX",   "demux_singlets_annotated_seurat.rds"
+) %>%
+  mutate(path = file.path(params$results_nf, run_folder, "rds", stage, sample_dir, "rds", file))
+
+stopifnot(all(file.exists(manifest$path)))
+```
+
+```{r extract-embeddings}
+# The projected coordinates are computed upstream by the pipeline: every run
+# is mapped onto the same BoneMarrowMap reference, so the embeddings are
+# directly comparable between runs without any further integration. They are
+# not in the slimmed caches used elsewhere (those were rebuilt from counts,
+# which drops reductions), so they are pulled once from the source objects
+# and cached - coordinates and metadata only, no expression data.
+if (!file.exists(EMB_PATH) || params$rebuild) {
+  emb_list <- list()
+  for (i in seq_len(nrow(manifest))) {
+    r <- manifest$run[i]
+    o <- readRDS(manifest$path[i])
+
+    if (!params$reduction %in% Reductions(o)) {
+      stop(r, ": reduction '", params$reduction, "' not found. Available: ",
+           paste(Reductions(o), collapse = ", "))
+    }
+
+    e <- as.data.frame(Embeddings(o, params$reduction))[, 1:2]
+    colnames(e) <- c("UMAP_1", "UMAP_2")
+    md <- o@meta.data
+
+    emb_list[[r]] <- tibble(
+      cell     = colnames(o),
+      run      = r,
+      donor    = md$sample_name,
+      celltype = md$predicted_CellType_Broad,
+      celltype_fine = if ("predicted_CellType" %in% colnames(md)) md$predicted_CellType else NA_character_,
+      UMAP_1   = e$UMAP_1,
+      UMAP_2   = e$UMAP_2)
+
+    rm(o, e, md); gc(verbose = FALSE)
+  }
+  emb <- bind_rows(emb_list)
+  saveRDS(emb, EMB_PATH)
+} else {
+  emb <- readRDS(EMB_PATH)
+}
+```
+
+```{r annotation}
+# Donor annotation: genotype and disease state from the newest oncoprint
+# table, with the sample sheet overriding it wherever a sample is really a
+# healthy donor and filling disease state where the oncoprint is blank.
+onco_files <- sort(list.files(params$onco_dir,
+                              pattern = "^AML_cohort_oncoprint_table_.*\\.xlsx$", full.names = TRUE))
+onco <- as.data.frame(read_excel(tail(onco_files, 1), sheet = 1))
+
+annot <- as.data.frame(read_excel(file.path(params$annot_dir, "AMGEN_project_samples.xlsx"), sheet = "Sheet1"))
+annot_sheet <- annot %>%
+  filter(!is.na(Sample)) %>%
+  transmute(Sample_Sheet_ID = Sample, timepoint = `Sample timepoint`) %>%
+  group_by(Sample_Sheet_ID) %>%
+  summarise(sheet_healthy = any(grepl("healthy", timepoint, ignore.case = TRUE)),
+            sheet_timepoint = paste(unique(na.omit(timepoint)), collapse = " / "), .groups = "drop")
+
+MUT_COLS <- c("TP53", "KRAS_NRAS", "FLT3", "DNMT3A", "NPM1",
+              "Spliceosome", "KMT2A_translocation", "Complex_karyotype")
+
+onco_flags <- onco %>%
+  mutate(across(all_of(MUT_COLS), ~ !is.na(.x) & .x %in% c("Mutant", "Yes"))) %>%
+  left_join(annot_sheet, by = "Sample_Sheet_ID")
+mut_mat <- as.matrix(onco_flags[, MUT_COLS]); mode(mut_mat) <- "logical"
+onco_flags$mutated_genes <- apply(mut_mat, 1, function(v) paste(MUT_COLS[which(v)], collapse = ", "))
+
+donor_meta <- onco_flags %>%
+  mutate(
+    sheet_healthy = ifelse(is.na(sheet_healthy), FALSE, sheet_healthy),
+    category = case_when(
+      !is.na(Sample_category) & Sample_category == "Cell line" ~ "Cell line",
+      sheet_healthy                                            ~ "Normal",
+      !is.na(Sample_category) & Sample_category == "Normal"    ~ "Normal",
+      TRUE                                                     ~ "Cancer"),
+    genotype = case_when(
+      category == "Cell line" ~ "Cell line (MOLM13)",
+      category == "Normal"    ~ "Normal",
+      mutated_genes == ""     ~ "No driver called",
+      TRUE                    ~ mutated_genes)) %>%
+  select(donor = Donor_ID, category, genotype, mutated_genes, all_of(MUT_COLS))
+
+emb <- emb %>%
+  filter(!(donor %in% params$exclude_donors)) %>%
+  left_join(donor_meta, by = "donor") %>%
+  mutate(
+    category = factor(ifelse(is.na(category), "Cancer", category),
+                      levels = c("Cancer", "Normal", "Cell line")),
+    celltype = factor(celltype, levels = intersect(celltype_order, unique(celltype))))
+
+pal_ct <- extend_palette(celltype_cols, levels(droplevels(emb$celltype)))
+
+# Panel ordering used by the third figure: donors are sorted by genotype so
+# that samples sharing a driver sit next to each other, matching the grouping
+# the collated mutation figure implies. Donors carrying several drivers can
+# only sit in one place here - they are placed by their full genotype string.
+donor_order <- emb %>%
+  distinct(donor, genotype, category) %>%
+  arrange(category, genotype, donor) %>%
+  pull(donor)
+
+emb_ordered <- emb %>% mutate(donor_ord = factor(donor, levels = donor_order))
+
+bg <- emb %>% select(UMAP_1, UMAP_2)
+```
+
+# Aim
+
+Show every sample in the shared reference-projection space. Because all six runs were
+projected onto the same BoneMarrowMap reference upstream, these coordinates are directly
+comparable between samples without any integration step - unlike the de novo joint UMAP,
+where the embedding is recomputed and coordinates are specific to that run of the analysis.
+
+```{r cohort}
+emb %>%
+  count(run, donor, category, genotype, name = "n_cells") %>%
+  arrange(run, desc(n_cells)) %>%
+  datatable(rownames = FALSE, options = list(pageLength = 25),
+            caption = sprintf("%s cells from %d donors in the %s projection.",
+                              comma(nrow(emb)), n_distinct(emb$donor), params$reduction))
+```
+
+# 1. Projected UMAP per sample
+
+```{r fig1-per-sample, fig.height = 13, fig.width = 14}
+# One panel per sample, that sample's cells coloured by projected annotation
+# against a grey backdrop of the whole cohort - so both where a sample sits
+# and what it is made of can be read from the same panel.
+p1 <- ggplot(emb, aes(UMAP_1, UMAP_2)) +
+  geom_point(data = bg, colour = "grey88", size = 0.15) +
+  geom_point(colour = "#E31A1C", size = 0.25, alpha = 0.8) +
+  facet_wrap(~ donor, ncol = 5) +
+  labs(title = "Reference-projected UMAP, one panel per sample",
+       subtitle = "Grey = all cells in the cohort; red = that sample's cells") +
+  theme(strip.text = element_text(size = 8))
+p1
+ggsave(file.path(FIG_DIR, "projected_umap_per_sample.png"), p1, width = 14, height = 13, dpi = 300)
+```
+
+# 2. Collated by mutation
+
+```{r fig2-collated-mutation, fig.height = 10, fig.width = 12}
+# Cells pooled across every donor carrying each driver. Mutation status is a
+# donor-level property, so a highlighted cell means its donor carries that
+# mutation - not that the cell itself does.
+mut_long <- emb %>%
+  select(UMAP_1, UMAP_2, donor, all_of(MUT_COLS)) %>%
+  pivot_longer(all_of(MUT_COLS), names_to = "gene", values_to = "mutant") %>%
+  mutate(mutant = ifelse(is.na(mutant), FALSE, mutant))
+
+mut_counts <- mut_long %>% filter(mutant) %>%
+  group_by(gene) %>% summarise(n_donors = n_distinct(donor), n_cells = n(), .groups = "drop")
+
+mut_labels <- MUT_COLS %>% setNames(nm = .) %>%
+  vapply(function(g) {
+    r <- mut_counts %>% filter(gene == g)
+    if (nrow(r) == 0) paste0(g, " (0 donors)")
+    else sprintf("%s (%d donors, %s cells)", g, r$n_donors, comma(r$n_cells))
+  }, character(1))
+
+p2 <- mut_long %>%
+  arrange(mutant) %>%
+  ggplot(aes(UMAP_1, UMAP_2, colour = mutant)) +
+  geom_point(size = 0.2, alpha = 0.7) +
+  scale_colour_manual(values = c(`FALSE` = "grey88", `TRUE` = "#E31A1C"),
+                      labels = c(`FALSE` = "Wild type / not called", `TRUE` = "Mutant"), name = NULL) +
+  facet_wrap(~ gene, ncol = 3, labeller = labeller(gene = mut_labels)) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+  labs(title = "Reference-projected UMAP, collated by donor mutation status",
+       subtitle = "All cells from every donor carrying each driver")
+p2
+ggsave(file.path(FIG_DIR, "projected_umap_by_mutation.png"), p2, width = 12, height = 10, dpi = 300)
+```
+
+```{r fig2-table}
+mut_counts %>% arrange(desc(n_donors)) %>%
+  datatable(rownames = FALSE, options = list(dom = "t", pageLength = 15),
+            caption = "Donors and cells per driver mutation.")
+```
+
+# 3. Per sample, ordered by genotype
+
+```{r fig3-per-sample-ordered, fig.height = 13, fig.width = 14}
+# The same per-sample panels as figure 1, but ordered so that samples sharing
+# a driver are adjacent - the per-sample view of the grouping figure 2
+# collates. Strip labels carry the genotype so the grouping is visible
+# without cross-referencing the table.
+strip_labels <- emb %>%
+  distinct(donor, genotype) %>%
+  mutate(lab = sprintf("%s\n%s", donor, genotype)) %>%
+  select(donor, lab) %>% deframe()
+
+p3 <- ggplot(emb_ordered, aes(UMAP_1, UMAP_2)) +
+  geom_point(data = bg, colour = "grey88", size = 0.15) +
+  geom_point(colour = "#E31A1C", size = 0.25, alpha = 0.8) +
+  facet_wrap(~ donor_ord, ncol = 5, labeller = labeller(donor_ord = strip_labels)) +
+  labs(title = "Reference-projected UMAP per sample, ordered by genotype",
+       subtitle = "Same panels as figure 1, arranged so samples sharing a driver are adjacent") +
+  theme(strip.text = element_text(size = 7))
+p3
+ggsave(file.path(FIG_DIR, "projected_umap_per_sample_by_genotype.png"), p3, width = 14, height = 13, dpi = 300)
+```
+
+```{r fig3-order-table}
+emb %>%
+  distinct(donor, category, genotype) %>%
+  mutate(donor = factor(donor, levels = donor_order)) %>%
+  arrange(donor) %>%
+  datatable(rownames = FALSE, options = list(pageLength = 25),
+            caption = "Panel order used in figure 3. Donors carrying several drivers appear once, placed by their full genotype string.")
+```
+
+# Session info
+
+```{r session}
+sessionInfo()
+```

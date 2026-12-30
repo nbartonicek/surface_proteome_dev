@@ -1,0 +1,939 @@
+---
+title: "Biotin-high vs biotin-low cells in TP53 HSC and FLT3 HSC"
+subtitle: "Follow-up to script 50 (report_261009); LK1 and LK2 removed (biotin stain failed); quantile split compared with a mixture-model split"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  dsb_cache: "../../results/DSB_normalisation/cache"
+  # Script 44's Harmony/UMAP object: read for RNA (FindMarkers, heatmaps) and
+  # its uncorrected PCA (batch test), never modified.
+  sp_cache: "../../results/stem_progenitor_umap/cache"
+  # Script 50's output folder: UMAP coordinates and named groups come from
+  # here, so the cells are exactly those of script 50's TP53 HSC / FLT3 HSC.
+  r50_dir: "../../results/report_261009"
+  out_dir: "../../results/report_261009_biotin"
+  # Groups split by biotin: script 50's genotype-matched groups (pb_group),
+  # i.e. TP53 HSC cells from TP53 donors and FLT3 HSC cells from FLT3 donors.
+  groups: !r c("TP53 HSC", "FLT3 HSC")
+  # Runs where the biotin stain failed: every cell from them is removed.
+  biotin_failed_runs: !r c("LK1", "LK2")
+  # Quantile split: biotin-low = at or below q_low, biotin-high = at or above
+  # q_high; the cells in between ("middle") are not used in the DE. Quantiles
+  # are taken within each donor ("donor") or over the whole group ("group");
+  # "donor" is the default because it makes the split blind to donor and run
+  # shifts in staining (section 4 shows what "group" would have done).
+  q_low: 0.25
+  q_high: 0.75
+  split_within: "donor"
+  # A donor needs this many cells in a group to be split (a quartile of
+  # fewer cells is too noisy to call high/low).
+  min_cells_donor: 40
+  # FindMarkers settings (RNA): the same prefilter for Wilcoxon and MAST.
+  # 0.25 log2FC is lower than script 50's marker cut-off (1 for pseudobulk):
+  # biotin high vs low is a within-population difference, expected to be
+  # smaller than AML vs normal.
+  marker_min_pct: 0.1
+  marker_logfc: 0.25
+  fdr_cutoff: 0.05
+  # CITE-seq: an antibody differs at padj < fdr_cutoff AND an AUC at least
+  # this far from 0.5 (0.1 = AUC >= 0.6 or <= 0.4), in both the plain and the
+  # staining-load-adjusted test.
+  cite_auc_shift: 0.1
+  # Heatmaps: top n up and n down per group, and cells sampled per
+  # group x biotin status.
+  n_top: 15
+  heatmap_cells: 200
+  # Batch test: uncorrected PCs checked for run / donor / biotin status.
+  n_pcs: 10
+  # "Specific" = also low in normal HSC: RNA detected in < normal_pct_max of
+  # normal HSC cells; CITE median DSB below normal_dsb_max (script 50.1's
+  # normal_low_max).
+  normal_pct_max: 0.1
+  normal_dsb_max: 1
+  # Surface overlap: the same surfaceome source and cut-off as script 51
+  # (Bordeleau 2024 SPAT > spat_min), and script 51's AML-only novel isoform
+  # tables.
+  protein_db: "../../proteome/protein_db"
+  spat_min: 8
+  iso_all_table: "../../results/novel_isoforms_surface/tables/aml_only_novel_isoforms.csv"
+  iso_surface_table: "../../results/novel_isoforms_surface/tables/aml_only_novel_isoforms_surface.csv"
+  # Antibody -> gene mapping (as script 50.1).
+  annot_dir: "../../annotation"
+  gtf: "../../annotation/refdata-gex-GRCh38-2024-A/genes/genes.gtf.gz"
+  rebuild_de: FALSE
+---
+
+```{r setup, include=FALSE}
+# Same conventions as scripts 50 / 50.1: every figure is a PNG in the HTML
+# and a PDF in the shared figure folder, here with the prefix "50.2_".
+PDF_DIR <- "../../results/figures/pdfs"
+dir.create(PDF_DIR, recursive = TRUE, showWarnings = FALSE)
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 7, dev = c("png", "pdf"), dpi = 150,
+                      fig.path = file.path(PDF_DIR, "50.2_"))
+
+# Packages as in scripts 50 / 50.1, plus two new to this project:
+# - MAST: hurdle-model DE on single cells, called through Seurat's
+#   FindMarkers(test.use = "MAST") so donor can be given as a latent variable;
+# - mclust: Gaussian mixture model for the comparison split (section 3).
+# Both are checked up front so the render fails here, not an hour in.
+for (p in c("MAST", "mclust", "UpSetR")) if (!requireNamespace(p, quietly = TRUE)) stop("R package '", p, "' is not installed")
+suppressPackageStartupMessages({
+  # mclust is deliberately NOT attached (see the mixture chunk): attaching it
+  # makes library() read its bundled datasets, and that file is unreadable in
+  # r_env ("read failed on .../mclust/data/Rdata.rdb").
+  library(Seurat); library(SeuratObject)
+  library(dplyr); library(tidyr); library(tibble); library(stringr); library(purrr)
+  library(ggplot2); library(scales); library(patchwork)
+  library(ComplexHeatmap); library(DT); library(ggrepel); library(data.table); library(UpSetR)
+})
+# data.table is loaded after dplyr and masks dplyr's first(), last() and
+# between(); none of them is called in this report.
+set.seed(1234)
+theme_set(theme_bw(base_size = 12))
+
+# This report's own output folders (scripts 44 / 50 / 51 folders are only read).
+OUT_DIR <- params$out_dir; CACHE_DIR <- file.path(OUT_DIR, "cache"); TAB_DIR <- file.path(OUT_DIR, "tables")
+for (d in c(OUT_DIR, CACHE_DIR, TAB_DIR)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+# Shared bespoke cell type palette (Stromal = grey25) and check_palette(),
+# sourced as in scripts 50 / 50.1.
+source("../lab_archives/7.Benchmarking-cell_type_annotation/00.celltype_palette.R")
+
+# Colours: groups as in script 50, runs as in scripts 40 / 50, biotin status
+# as in script 27b (high red, low navy), middle grey.
+group_cols  <- c(`TP53 HSC` = "#B2182B", `FLT3 HSC` = "#E08214", `normal HSC` = "#2171B5")
+run_cols    <- setNames(RColorBrewer::brewer.pal(6, "Dark2"), paste0("LK", 1:6))
+status_cols <- c(high = "firebrick3", middle = "grey70", low = "navy")
+
+# Gene filters copied from script 50: ribosomal protein genes / bare Ensembl
+# IDs (DROP_GENES) and unannotated loci (UNANNOTATED). Applied before
+# FindMarkers here (features =), not after, so they cost no test time.
+DROP_GENES  <- "^ENSG|^RP[SL][0-9]+[AXYL]{0,2}[0-9]*(P[0-9]+)?$|^RP[SL]P[0-2]$|^RPSA[0-9]*$"
+UNANNOTATED <- "^(ENSG|AC[0-9]+[.]|AL[0-9]+[.]|AP[0-9]+[.]|LINC[0-9]|RP[0-9]+-|MIR[0-9]|SNOR[AD]|Z[0-9]{5}[.]|[A-Z]+[0-9]+[.][0-9]+$)"
+
+# Isotype controls (script 50's regex, accepts "-" or "_").
+ISOTYPE <- "^((Mouse|Rat|Armenian)[-_].*Ig.*|IgG[-_]Fc)$"
+
+# Draws points in random order so no group is systematically painted on top.
+shuffle_rows <- function(d) d[sample.int(nrow(d)), , drop = FALSE]
+```
+
+# Aim
+
+This report compares biotin-high and biotin-low cells within **TP53 HSC** and **FLT3 HSC**,
+the named groups from script 50 (`50.report_261009`). It asks which genes and surface
+proteins separate the two, and which of them are surface targets.
+
+1. Remove every cell from `r paste(params$biotin_failed_runs, collapse = " and ")`,
+   where the biotin stain did not work.
+2. Split each group into biotin-high and biotin-low by **quantiles** (bottom
+   `r params$q_low * 100`% vs top `r (1 - params$q_high) * 100`%, within
+   `r params$split_within`). Compare that split with a **Gaussian mixture model** split.
+3. **Test for a batch effect** (run and donor) in biotin and in the RNA before any DE.
+4. Run DE between biotin-high and biotin-low in each group: RNA with `FindMarkers`
+   (Wilcoxon and MAST), and CITE-seq with a Wilcoxon test on DSB. Mark the hits on
+   heatmaps.
+5. Find which genes and antibodies are **specific**: shared by the two genotypes or
+   unique to one, and low in normal HSC.
+6. Overlap the hits with the **surface proteins** used in script 51 (Bordeleau SPAT >
+   `r params$spat_min`) and with script 51's AML-only novel isoforms.
+
+# Conclusions
+
+*To be filled in once the figures have been reviewed.*
+
+# 1. Cells
+
+```{r load-cells}
+# Script 50's per-cell UMAP table and its exported groups (read, not
+# re-derived). pb_group is the genotype-matched group: TP53 HSC = cells of
+# clusters 4/5/12 from TP53 donors, FLT3 HSC = clusters 1/0/8/25 from FLT3
+# donors, normal HSC = cluster 3 from normal donors.
+g50 <- readRDS(file.path(params$r50_dir, "cache", "named_group_cells.rds"))
+um_all <- read.csv(file.path(params$r50_dir, "tables", "stem_progenitor_umap_cells.csv")) %>%
+  select(cell, UMAP1, UMAP2) %>%
+  inner_join(g50$cells %>% transmute(cell, donor = as.character(donor), run = as.character(run), category,
+                                     genotype_group = as.character(genotype_group), celltype = as.character(celltype),
+                                     pb_group = as.character(pb_group)), by = "cell")
+stopifnot(nrow(um_all) == nrow(g50$cells))
+
+# Before / after removing the failed-stain runs, per group and run, so the
+# loss is visible.
+knitr::kable(um_all %>% filter(pb_group %in% params$groups) %>% count(group = pb_group, run) %>%
+               pivot_wider(names_from = run, values_from = n, values_fill = 0) %>%
+               mutate(removed = rowSums(across(any_of(params$biotin_failed_runs))),
+                      kept = rowSums(across(starts_with("LK"))) - removed),
+             caption = sprintf("Cells per group and run; %s are removed", paste(params$biotin_failed_runs, collapse = " and ")))
+
+# The analysed cells: the two groups, failed-stain runs removed.
+cells <- um_all %>% filter(pb_group %in% params$groups, !run %in% params$biotin_failed_runs) %>%
+  mutate(group = factor(pb_group, levels = params$groups))
+# Normal HSC cells (any run) are kept separately: they are only the
+# reference for "specific" in section 8 and never enter the biotin split.
+normal_hsc <- um_all %>% filter(pb_group == "normal HSC")
+```
+
+# 2. Biotin values
+
+The biotin values are per-run DSB from script 36, **anchored** across runs with the same
+per-run linear correction as script 41 (`harmonised_donor_celltype_medians.rds`). Raw
+DSB is kept too, so section 4 can show the run effect with and without anchoring. Total
+ADT counts per cell (the "staining load") are kept as well. Script 41 showed that
+biotin-high cells bind more of every antibody, so the CITE-seq test in section 6 is
+also run after removing that load.
+
+```{r load-dsb}
+# Per-run caches from script 36: raw ADT counts and DSB. Only the analysed
+# cells and the normal HSC reference cells are kept. Anchoring as in script
+# 41: dsb_anchored = (dsb - a) / b per run and antibody.
+anchor <- readRDS(file.path(params$dsb_cache, "harmonised_donor_celltype_medians.rds"))$anchor
+keep_cells <- c(cells$cell, normal_hsc$cell)
+loaded <- map(paste0("LK", 1:6), function(r) {
+  x <- readRDS(file.path(params$dsb_cache, paste0("slim_", r, ".rds")))
+  k <- intersect(colnames(x$dsb), keep_cells)
+  dsb <- as.matrix(x$dsb[, k, drop = FALSE])
+  cf <- anchor %>% filter(run == r) %>% slice(match(rownames(dsb), protein))
+  # Anchor coefficients must exist for every antibody of the run, in the
+  # matrix's row order; a mismatch would silently mis-scale antibodies.
+  stopifnot(identical(cf$protein, rownames(dsb)))
+  list(raw = dsb, anch = (dsb - cf$a) / cf$b, adt_total = Matrix::colSums(x$adt[, k, drop = FALSE]))
+})
+stopifnot(length(unique(map(loaded, ~ rownames(.x$raw)))) == 1)
+dsb_raw  <- do.call(cbind, map(loaded, "raw"))
+dsb_anch <- do.call(cbind, map(loaded, "anch"))
+adt_total <- unlist(map(loaded, "adt_total"))
+rm(loaded); invisible(gc(verbose = FALSE))
+
+# Per-cell biotin (raw and anchored) and staining load. Cells without ADT
+# values cannot be split and are dropped here, with the count reported.
+n_before <- nrow(cells)
+cells <- cells %>% filter(cell %in% colnames(dsb_anch)) %>%
+  mutate(biotin_raw = dsb_raw["biotin", cell], biotin = dsb_anch["biotin", cell], log_adt_total = log1p(adt_total[cell]))
+cat(sprintf("%s of %s cells have ADT values\n", comma(nrow(cells)), comma(n_before)))
+```
+
+# 3. Biotin-high and biotin-low
+
+## Quantile split
+
+Within each `r params$split_within` and group, cells at or below the
+`r params$q_low * 100`th percentile of biotin are **low**, and cells at or above the
+`r params$q_high * 100`th percentile are **high**. The rest are **middle** and are not
+used in the DE. Splitting within donor means every donor contributes both high and low
+cells, so a donor or run that stains brighter overall cannot end up as "high". A donor
+needs at least `r params$min_cells_donor` cells in a group to be split.
+
+```{r quantile-split}
+# Quantile labels under both scopes: "donor" (within donor x group) and
+# "group" (pooled over the group's donors). The scope in params drives the
+# analysis; the other is kept for the batch comparison in section 4.
+q_label <- function(d) d %>% mutate(lo = quantile(biotin, params$q_low), hi = quantile(biotin, params$q_high),
+                                    s = case_when(biotin <= lo ~ "low", biotin >= hi ~ "high", TRUE ~ "middle")) %>% pull(s)
+small_donors <- cells %>% count(group, donor) %>% filter(n < params$min_cells_donor)
+cells <- cells %>% anti_join(small_donors, by = c("group", "donor")) %>%
+  group_by(group, donor) %>% mutate(status_donor = q_label(pick(biotin))) %>%
+  group_by(group) %>% mutate(status_group = q_label(pick(biotin))) %>% ungroup() %>%
+  mutate(status = factor(if (params$split_within == "donor") status_donor else status_group, levels = names(status_cols)),
+         across(c(status_donor, status_group), ~ factor(.x, levels = names(status_cols))))
+stopifnot(params$split_within %in% c("donor", "group"))
+# Donors below the cell floor, named so their absence is visible.
+cat(if (nrow(small_donors) == 0) "No donor left out.\n" else
+  sprintf("Left out (< %d cells in the group): %s\n", params$min_cells_donor,
+          paste(sprintf("%s in %s (%d cells)", small_donors$donor, small_donors$group, small_donors$n), collapse = "; ")))
+
+# Cells per donor and status: the DE rests on these.
+split_tab <- cells %>% count(group, donor, run, status) %>% pivot_wider(names_from = status, values_from = n, values_fill = 0)
+write.csv(cells %>% select(cell, group, donor, run, celltype, biotin_raw, biotin, log_adt_total, status, status_donor, status_group),
+          file.path(TAB_DIR, "biotin_status_per_cell.csv"), row.names = FALSE)
+knitr::kable(split_tab, caption = "Cells per donor and biotin status")
+```
+
+```{r quantile-violin, fig.height=6, fig.width=13}
+# Anchored biotin per donor (violin), with every cell coloured by its
+# status, so the per-donor cut points can be seen. Donors grouped by run.
+ggplot(cells, aes(interaction(donor, run, sep = "\n", lex.order = TRUE), biotin)) +
+  geom_violin(scale = "width", fill = "grey95", linewidth = 0.2) +
+  geom_jitter(aes(colour = status), width = 0.25, size = 0.25, alpha = 0.5) +
+  facet_wrap(~ group, scales = "free_x") + scale_colour_manual(values = status_cols) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+  labs(x = NULL, y = "biotin (anchored DSB)", colour = "biotin status", title = sprintf("Quantile split within %s", params$split_within)) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 7))
+```
+
+## Comparison with a mixture-model split
+
+For each group, a two-component Gaussian mixture is fitted to anchored biotin using
+mclust, with a separate variance per component (model "V"). Cells assigned to the
+component with the higher mean are **mixture-high**. The BIC for one, two and three
+components shows whether biotin is bimodal at all. If one component fits best, there are
+no natural "populations" and a mixture split is only a threshold, like the quantile
+split. The mixture is fitted on all of a group's cells together, because a per-donor fit
+is unstable with a few hundred cells. That is why the comparison uses anchored values.
+
+```{r mixture}
+# Per group: BIC for G = 1:3 (higher = better in mclust's convention), a
+# G = 2 fit, the class of each cell and the high/low boundary (the lowest
+# biotin assigned to the high component above the low component's mean).
+# Workaround: Mclust() (and summary.mclustBIC() inside it) rebuild their own
+# calls with bare names (mclustBIC, summaryMclustBIC) and evaluate them in
+# the caller's frame, so they only work with mclust attached - and attaching
+# mclust fails in r_env (setup). Evaluating the call in an environment whose
+# parent is mclust's namespace makes those bare names resolve without
+# attaching anything.
+mclust_fit <- function(x) eval(quote(Mclust(x, G = 2, modelNames = "V", verbose = FALSE)),
+                               envir = list2env(list(x = x), parent = asNamespace("mclust")))
+mix <- map(setNames(params$groups, params$groups), function(g) {
+  x <- cells$biotin[cells$group == g]
+  bic <- mclust::mclustBIC(x, G = 1:3, modelNames = "V", verbose = FALSE)
+  fit <- mclust_fit(x)
+  stopifnot(fit$G == 2, length(fit$classification) == length(x))
+  hi_comp <- which.max(fit$parameters$mean)
+  cls <- ifelse(fit$classification == hi_comp, "high", "low")
+  list(bic = as.numeric(bic[, "V"]), fit = fit, cls = cls, cell = cells$cell[cells$group == g],
+       threshold = min(x[cls == "high" & x > min(fit$parameters$mean)]))
+})
+cells <- cells %>% mutate(status_mix = factor(unlist(map(mix, "cls"))[match(cell, unlist(map(mix, "cell")))], levels = c("high", "low")))
+
+knitr::kable(imap_dfr(mix, ~ tibble(group = .y, BIC_G1 = .x$bic[1], BIC_G2 = .x$bic[2], BIC_G3 = .x$bic[3],
+                                    best_G = which.max(.x$bic), threshold_G2 = .x$threshold,
+                                    mixture_high_pct = 100 * mean(.x$cls == "high"))) %>%
+               mutate(across(where(is.numeric), ~ round(.x, 2))),
+             caption = "Mixture model per group: BIC by number of components (higher = better), and the 2-component split")
+```
+
+```{r mixture-density, fig.height=5, fig.width=12}
+# Biotin density per group with the two fitted components (scaled by their
+# mixing proportions), the mixture threshold (solid) and the group-level
+# quantile cuts (dashed). With split_within = "donor" the actual cuts differ
+# per donor (see the violins above); the dashed lines are a reference.
+dens <- imap_dfr(mix, function(m, g) {
+  p <- m$fit$parameters; xs <- seq(min(cells$biotin), max(cells$biotin), length.out = 400)
+  map_dfr(1:2, ~ tibble(group = g, x = xs, y = p$pro[.x] * dnorm(xs, p$mean[.x], sqrt(p$variance$sigmasq[.x])),
+                        component = ifelse(.x == which.max(p$mean), "high component", "low component")))
+})
+cuts <- cells %>% group_by(group) %>% summarise(q_lo = quantile(biotin, params$q_low), q_hi = quantile(biotin, params$q_high), .groups = "drop") %>%
+  mutate(mix = map_dbl(as.character(group), ~ mix[[.x]]$threshold))
+ggplot(cells, aes(biotin)) + geom_density(fill = "grey90", colour = "grey40") +
+  geom_line(data = dens %>% mutate(group = factor(group, levels = params$groups)), aes(x, y, colour = component), linewidth = 0.8) +
+  geom_vline(data = cuts, aes(xintercept = q_lo), linetype = 2, colour = "navy") +
+  geom_vline(data = cuts, aes(xintercept = q_hi), linetype = 2, colour = "firebrick3") +
+  geom_vline(data = cuts, aes(xintercept = mix), colour = "black") +
+  facet_wrap(~ group, scales = "free_y") +
+  scale_colour_manual(values = c(`high component` = "firebrick3", `low component` = "navy")) +
+  labs(x = "biotin (anchored DSB)", y = "density", colour = NULL,
+       title = "Mixture components; solid = mixture threshold, dashed = group-level quantile cuts")
+```
+
+```{r mixture-agreement}
+# Agreement between the two splits. Over all cells: the quantile status
+# (high / middle / low) against the mixture class. Over the extreme cells
+# only (quantile high or low): % agreement and Cohen's kappa, written out
+# here (kappa = (observed - chance agreement) / (1 - chance agreement)).
+knitr::kable(cells %>% count(group, quantile = status, mixture = status_mix) %>%
+               pivot_wider(names_from = mixture, values_from = n, values_fill = 0, names_prefix = "mixture_"),
+             caption = "Quantile status (rows) vs mixture class (columns)")
+kappa_tab <- cells %>% filter(status != "middle") %>% group_by(group) %>%
+  summarise(cells = n(), agree_pct = 100 * mean(as.character(status) == as.character(status_mix)),
+            pe = mean(status == "high") * mean(status_mix == "high") + mean(status == "low") * mean(status_mix == "low"),
+            kappa = (agree_pct / 100 - pe) / (1 - pe),
+            quantile_high_called_mix_high_pct = 100 * mean(status_mix[status == "high"] == "high"),
+            quantile_low_called_mix_low_pct = 100 * mean(status_mix[status == "low"] == "low"), .groups = "drop") %>%
+  select(-pe)
+knitr::kable(kappa_tab %>% mutate(across(where(is.double), ~ round(.x, 2))),
+             caption = "Agreement on the extreme (quantile high or low) cells")
+```
+
+# 4. Batch effect
+
+Biotin is a stain, so its level can shift with run and donor for technical reasons. This
+section tests that **before** any DE, at three levels:
+
+1. **Biotin itself:** how much of the variance in biotin is explained by run, and by donor
+   within run, for raw and anchored DSB.
+2. **The split:** whether biotin-high cells come mostly from some runs or donors. This is
+   compared between a split pooled over the group and the split within donor.
+3. **The RNA:** whether the main axes of RNA variation (uncorrected PCs) follow run or
+   donor more than biotin status. If they do, cell-level DE would pick up batch rather
+   than biotin.
+
+It also checks the staining load (total ADT counts) and cell type composition. Either
+could make "biotin-high" a proxy for something else.
+
+```{r batch-variance}
+# Variance in biotin explained by run, then by donor within run (sequential
+# sums of squares from lm(biotin ~ run + donor); donors are nested in runs,
+# so the donor term is what is left after run). Raw vs anchored DSB.
+# A group can come from a single run (or donor) once LK1/LK2 are removed;
+# lm() cannot take a one-level factor, so only terms with >= 2 levels enter
+# the model. A term left out is reported as NA (not estimable), not as 0,
+# and n_runs / n_donors are shown so it is clear why.
+var_part <- function(y, d) {
+  terms <- c("run", "donor")[c(n_distinct(d$run), n_distinct(d$donor)) > 1]
+  ss <- if (length(terms) == 0) c(Residuals = sum((y - mean(y))^2)) else {
+    a <- anova(lm(reformulate(terms, response = "y"), data = d %>% mutate(y = y)))
+    setNames(a$`Sum Sq`, trimws(rownames(a)))
+  }
+  tot <- sum(ss); get_ss <- function(t) if (t %in% names(ss)) 100 * ss[[t]] / tot else NA_real_
+  tibble(n_runs = n_distinct(d$run), n_donors = n_distinct(d$donor),
+         run_pct = get_ss("run"), donor_within_run_pct = get_ss("donor"), residual_pct = get_ss("Residuals"))
+}
+batch_var <- cells %>% group_by(group) %>% group_modify(~ bind_rows(
+  var_part(.x$biotin_raw, .x) %>% mutate(value = "raw DSB"),
+  var_part(.x$biotin, .x) %>% mutate(value = "anchored DSB"))) %>% ungroup()
+write.csv(batch_var, file.path(TAB_DIR, "batch_biotin_variance.csv"), row.names = FALSE)
+knitr::kable(batch_var %>% relocate(value, .after = group) %>% mutate(across(where(is.double), ~ round(.x, 1))),
+             caption = "Biotin variance (%) explained by run and by donor within run")
+```
+
+```{r batch-run-violin, fig.height=5, fig.width=12}
+# Biotin per run, raw vs anchored: a run that sits higher before anchoring
+# but not after is a staining batch the anchoring removes.
+cells %>% select(group, run, `raw DSB` = biotin_raw, `anchored DSB` = biotin) %>%
+  pivot_longer(c(`raw DSB`, `anchored DSB`), names_to = "value", values_to = "biotin") %>%
+  mutate(value = factor(value, levels = c("raw DSB", "anchored DSB"))) %>%
+  ggplot(aes(run, biotin, fill = run)) + geom_violin(scale = "width", linewidth = 0.2) +
+  geom_boxplot(width = 0.12, outlier.shape = NA, fill = "white", linewidth = 0.3) +
+  facet_grid(value ~ group, scales = "free_y") + scale_fill_manual(values = run_cols, guide = "none") +
+  labs(x = NULL, y = "biotin", title = "Biotin by run")
+```
+
+```{r batch-split-composition, fig.height=6, fig.width=12}
+# Share of each donor's cells called high / middle / low under the pooled
+# (group-level) split and the within-donor split. Under the within-donor
+# split every donor is 25 / 50 / 25 by construction; under the pooled split
+# a donor or run that is mostly "high" means the split would follow batch.
+comp <- cells %>% select(group, donor, run, `pooled over group` = status_group, `within donor` = status_donor) %>%
+  pivot_longer(c(`pooled over group`, `within donor`), names_to = "split", values_to = "status") %>%
+  count(group, split, donor, run, status) %>% group_by(group, split, donor) %>% mutate(pct = 100 * n / sum(n)) %>% ungroup()
+ggplot(comp, aes(interaction(donor, run, sep = "\n", lex.order = TRUE), pct, fill = status)) + geom_col() +
+  facet_grid(split ~ group, scales = "free_x", space = "free_x") + scale_fill_manual(values = status_cols) +
+  labs(x = NULL, y = "% of donor's cells", fill = "biotin status", title = "Biotin status per donor under each split") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 7))
+
+# Chi-squared test of status (high vs low) against run for each split. The
+# within-donor split is balanced by construction, so only the pooled one is
+# informative; both are shown to make that explicit.
+knitr::kable(cells %>% select(group, run, `pooled over group` = status_group, `within donor` = status_donor) %>%
+               pivot_longer(-c(group, run), names_to = "split", values_to = "status") %>% filter(status != "middle") %>%
+               group_by(group, split) %>%
+               summarise(p_status_vs_run = if (n_distinct(run) > 1) suppressWarnings(chisq.test(table(run, droplevels(status)))$p.value) else NA_real_,
+                         .groups = "drop") %>% mutate(p_status_vs_run = signif(p_status_vs_run, 3)),
+             caption = "Is biotin high / low associated with run? (chi-squared, high and low cells only)")
+```
+
+```{r batch-pcs, fig.height=5, fig.width=12}
+# RNA: R^2 of each of the first n_pcs uncorrected PCs (script 44's "pca"
+# reduction, computed before Harmony) explained by run, donor, cell type and
+# biotin status (high vs low cells only). If run / donor dominate the PCs
+# where biotin status is weak, the RNA difference between high and low is
+# small relative to batch; the within-donor split and MAST's donor term are
+# what protect the DE from that.
+obj <- readRDS(file.path(params$sp_cache, "stem_progenitor_harmony.rds"))
+if (!"pca" %in% Reductions(obj)) stop("Script 44's object has no 'pca' reduction; the batch PCs cannot be checked")
+stopifnot(all(cells$cell %in% colnames(obj)), all(normal_hsc$cell %in% colnames(obj)))
+pcs <- Embeddings(obj, "pca")[, seq_len(params$n_pcs)]
+pc_r2 <- cells %>% filter(status != "middle") %>% group_by(group) %>% group_modify(function(d, k) {
+  P <- pcs[d$cell, , drop = FALSE]
+  map_dfr(c("run", "donor", "celltype", "status"), function(v) {
+    f <- factor(d[[v]])
+    tibble(variable = v, PC = seq_len(ncol(P)),
+           r2 = if (nlevels(f) > 1) apply(P, 2, function(y) summary(lm(y ~ f))$r.squared) else NA_real_)
+  })
+}) %>% ungroup() %>% mutate(variable = factor(variable, levels = c("run", "donor", "celltype", "status"),
+                                              labels = c("run", "donor", "cell type", "biotin status")))
+write.csv(pc_r2, file.path(TAB_DIR, "batch_pc_r2.csv"), row.names = FALSE)
+ggplot(pc_r2, aes(factor(PC), variable, fill = r2)) + geom_tile(colour = "white") +
+  geom_text(aes(label = round(r2, 2)), size = 2.8) + facet_wrap(~ group) +
+  scale_fill_gradient(low = "white", high = "#B2182B", limits = c(0, 1), name = "R²") +
+  labs(x = "uncorrected PC", y = NULL, title = "RNA PCs explained by batch and by biotin status (high vs low cells)")
+```
+
+```{r batch-umap, fig.height=10, fig.width=13}
+# Script 50's (Harmony-corrected) UMAP of the analysed cells, by biotin
+# status and by run: high and low intermixed within the same region is what
+# a biotin difference without a gross batch or state shift looks like.
+ud <- shuffle_rows(cells)
+p_um <- function(v, cols, ttl) ggplot(ud, aes(UMAP1, UMAP2, colour = .data[[v]])) + geom_point(size = 0.3, alpha = 0.7) +
+  scale_colour_manual(values = cols) + guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+  facet_wrap(~ group) + theme_void(base_size = 11) + labs(title = ttl, colour = NULL)
+p_um("status", status_cols, "Biotin status") / p_um("run", run_cols, "Run")
+```
+
+```{r batch-load-celltype, fig.height=5, fig.width=13}
+# Staining load: per donor, Spearman correlation of biotin with total ADT
+# counts (script 41's caveat). Cell type: % of high and low cells per broad
+# cell type, so a high/low difference that is really a composition
+# difference shows up here.
+load_tab <- cells %>% group_by(group, donor, run) %>%
+  summarise(rho_biotin_vs_adt_total = cor(biotin, log_adt_total, method = "spearman"), cells = n(), .groups = "drop")
+write.csv(load_tab, file.path(TAB_DIR, "batch_staining_load.csv"), row.names = FALSE)
+p_load <- ggplot(load_tab, aes(group, rho_biotin_vs_adt_total, colour = run)) + geom_hline(yintercept = 0, linetype = 3) +
+  geom_point(size = 3, position = position_jitter(width = 0.1, seed = 1)) + scale_colour_manual(values = run_cols) +
+  labs(x = NULL, y = "Spearman rho, biotin vs total ADT", title = "Staining load (one dot per donor)")
+ct_cols <- check_palette(cells$celltype)
+p_ct <- cells %>% filter(status != "middle") %>% count(group, status, celltype) %>% group_by(group, status) %>%
+  mutate(pct = 100 * n / sum(n)) %>% ungroup() %>%
+  mutate(celltype = factor(celltype, levels = intersect(celltype_order, unique(celltype)))) %>%
+  ggplot(aes(status, pct, fill = celltype)) + geom_col() + facet_wrap(~ group) +
+  scale_fill_manual(values = ct_cols) + labs(x = NULL, y = "% of cells", fill = NULL, title = "Cell type composition")
+p_load + p_ct + plot_layout(widths = c(1, 1.6))
+```
+
+# 5. RNA: biotin-high vs biotin-low
+
+Biotin-high and biotin-low cells are compared within each group with Seurat
+`FindMarkers`, using two tests:
+
+- **Wilcoxon** rank-sum test on log-normalised expression, the same test as script 50's
+  markers.
+- **MAST**, a hurdle model fitted on the same data, with **donor as a latent variable**.
+  This absorbs per-donor shifts in expression that the Wilcoxon test cannot. A group
+  from a single donor cannot have a donor term and is fitted without one.
+
+With LK1 and LK2 removed, **TP53 HSC rests on a single donor (HBDN267, LK4)**. The other
+two TP53 HSC donors, HBDN206-MN-pCT (LK1) and HBDN376-TP53 (LK2), had no working biotin
+stain. So the TP53 results describe one patient, not TP53 AML. In FLT3 HSC, each of the
+three donors is in its own run, so donor and run cannot be separated there.
+
+Both use the same prefilter: detected in at least `r params$marker_min_pct * 100`% of
+either side, and |log2FC| >= `r params$marker_logfc`. Ribosomal protein genes, bare
+Ensembl IDs and unannotated loci are left out (script 50's filters). A gene is a **hit**
+when both tests give adjusted p < `r params$fdr_cutoff`.
+
+These are cell-level tests, so the p-values are over-confident because cells from the
+same donor are not independent. The within-donor split and MAST's donor term reduce
+this but do not remove it. The per-donor log2FC heatmap in section 7 shows whether a hit
+holds up across donors.
+
+```{r rna-de}
+# FindMarkers per group: biotin-high (ident.1) vs biotin-low (ident.2), on
+# the high/low cells only. Cached with the split it was computed from; any
+# change of the split (or the settings) recomputes it.
+DE_PATH <- file.path(CACHE_DIR, "rna_findmarkers_biotin.rds")
+de_cells <- cells %>% filter(status != "middle")
+de_key <- list(cells = sort(paste(de_cells$cell, de_cells$status)), min_pct = params$marker_min_pct, logfc = params$marker_logfc)
+de_stale <- !file.exists(DE_PATH) || params$rebuild_de || !identical(attr(readRDS(DE_PATH), "key"), de_key)
+if (de_stale) {
+  feats <- rownames(obj[["RNA"]]); feats <- feats[!grepl(DROP_GENES, feats) & !grepl(UNANNOTATED, feats)]
+  rna_de_raw <- map(setNames(params$groups, params$groups), function(g) {
+    d <- de_cells %>% filter(group == g)
+    sub <- subset(obj, cells = d$cell)
+    # Donor as cell metadata for MAST's latent.vars, and the status as idents.
+    sub$donor_b <- d$donor[match(colnames(sub), d$cell)]
+    Idents(sub) <- factor(as.character(d$status[match(colnames(sub), d$cell)]), levels = c("high", "low"))
+    # Donor can only be a MAST covariate with >= 2 donors (a one-level factor
+    # breaks model.matrix). After removing LK1/LK2, TP53 HSC is a single
+    # donor (HBDN267), so its MAST runs without the donor term.
+    use_donor <- n_distinct(d$donor) > 1
+    out <- map(c(wilcox = "wilcox", MAST = "MAST"), function(tst)
+      FindMarkers(sub, ident.1 = "high", ident.2 = "low", assay = "RNA", features = feats, test.use = tst,
+                  latent.vars = if (tst == "MAST" && use_donor) "donor_b" else NULL,
+                  min.pct = params$marker_min_pct, logfc.threshold = params$marker_logfc, verbose = FALSE) %>%
+        rownames_to_column("gene"))
+    rm(sub); invisible(gc(verbose = FALSE))
+    out
+  })
+  attr(rna_de_raw, "key") <- de_key
+  saveRDS(rna_de_raw, DE_PATH)
+}
+rna_de_raw <- readRDS(DE_PATH)
+# Which groups had MAST's donor term, stated in the report rather than only
+# in the code.
+donors_per_group <- de_cells %>% group_by(group) %>% summarise(donors = n_distinct(donor), .groups = "drop")
+cat(sprintf("%s: %d donor(s), MAST %s\n", donors_per_group$group, donors_per_group$donors,
+            ifelse(donors_per_group$donors > 1, "with donor as latent variable", "WITHOUT a donor term (single donor)")), sep = "")
+
+# One table per gene and group: both tests side by side (log2FC and
+# detection rates are the same in both, as Seurat computes them the same
+# way), hit = adjusted p < fdr_cutoff in both.
+rna_de <- imap_dfr(rna_de_raw, function(r, g) full_join(
+  r$wilcox %>% transmute(gene, log2FC = avg_log2FC, pct_high = pct.1, pct_low = pct.2, padj_wilcox = p_val_adj),
+  r$MAST %>% transmute(gene, log2FC_mast = avg_log2FC, padj_MAST = p_val_adj), by = "gene") %>%
+  mutate(group = g, log2FC = coalesce(log2FC, log2FC_mast))) %>% select(-log2FC_mast) %>%
+  mutate(group = factor(group, levels = params$groups),
+         hit = !is.na(padj_wilcox) & !is.na(padj_MAST) & padj_wilcox < params$fdr_cutoff & padj_MAST < params$fdr_cutoff,
+         direction = ifelse(log2FC > 0, "up in biotin-high", "down in biotin-high"))
+write.csv(rna_de, file.path(TAB_DIR, "rna_DE_biotin_high_vs_low.csv"), row.names = FALSE)
+
+knitr::kable(rna_de %>% group_by(group) %>%
+               summarise(genes_tested = n(), sig_wilcox = sum(padj_wilcox < params$fdr_cutoff, na.rm = TRUE),
+                         sig_MAST = sum(padj_MAST < params$fdr_cutoff, na.rm = TRUE),
+                         hits_up = sum(hit & log2FC > 0), hits_down = sum(hit & log2FC < 0), .groups = "drop") %>%
+               left_join(de_cells %>% count(group, status) %>% pivot_wider(names_from = status, values_from = n, names_prefix = "cells_"), by = "group"),
+             caption = sprintf("RNA DE, biotin-high vs biotin-low (hit = adjusted p < %g in both Wilcoxon and MAST)", params$fdr_cutoff))
+```
+
+```{r rna-test-agreement, fig.height=5, fig.width=12}
+# Wilcoxon vs MAST significance per gene: agreement between the tests is a
+# check on how much the donor term changes the result.
+ggplot(rna_de %>% filter(!is.na(padj_wilcox), !is.na(padj_MAST)),
+       aes(-log10(padj_wilcox + 1e-300), -log10(padj_MAST + 1e-300), colour = hit)) +
+  geom_point(size = 0.6, alpha = 0.6) + geom_abline(linetype = 3) + facet_wrap(~ group) +
+  scale_colour_manual(values = c(`TRUE` = "firebrick3", `FALSE` = "grey60")) +
+  labs(x = "-log10 adjusted p (Wilcoxon)", y = "-log10 adjusted p (MAST, donor latent)", colour = "hit",
+       title = "Wilcoxon vs MAST")
+```
+
+```{r rna-volcano, fig.height=6, fig.width=13}
+# Volcano per group (MAST adjusted p on y), hits coloured, the 12 strongest
+# each way labelled.
+vol <- function(d, title) {
+  d <- d %>% mutate(col = case_when(hit & log2FC > 0 ~ "up in biotin-high", hit & log2FC < 0 ~ "down in biotin-high", TRUE ~ "ns"))
+  ggplot(d, aes(log2FC, -log10(padj_MAST + 1e-300), colour = col)) + geom_point(size = 0.6, alpha = 0.7) +
+    geom_text_repel(data = d %>% filter(col != "ns") %>% group_by(col) %>% slice_min(padj_MAST, n = 12, with_ties = FALSE) %>% ungroup(),
+                    aes(label = gene), size = 2.8, max.overlaps = 60, colour = "black") +
+    scale_colour_manual(values = c(`up in biotin-high` = "firebrick3", `down in biotin-high` = "navy", ns = "grey75")) +
+    geom_hline(yintercept = -log10(params$fdr_cutoff), linetype = 3) +
+    labs(title = title, x = "log2FC (biotin-high / biotin-low)", y = "-log10 adjusted p (MAST)", colour = NULL)
+}
+wrap_plots(map(params$groups, ~ vol(rna_de %>% filter(group == .x, !is.na(padj_MAST)), .x)), ncol = 2) + plot_layout(guides = "collect")
+```
+
+```{r rna-table}
+DT::datatable(rna_de %>% filter(hit) %>% arrange(group, desc(log2FC)) %>%
+                mutate(across(c(log2FC, pct_high, pct_low), ~ round(.x, 2)), across(starts_with("padj"), ~ signif(.x, 3))) %>%
+                select(group, gene, direction, log2FC, pct_high, pct_low, padj_wilcox, padj_MAST),
+              rownames = FALSE, filter = "top", options = list(pageLength = 15), caption = "RNA hits, both groups")
+```
+
+# 6. CITE-seq: biotin-high vs biotin-low
+
+Every antibody except the isotype controls is compared between biotin-high and
+biotin-low cells in each group. The test is a Wilcoxon rank-sum on **anchored DSB**,
+the usual test for CITE-seq and the same one script 50 uses. Biotin itself is left out
+because it defines the split. It is shown once as a sanity check. The effect sizes
+are:
+
+- **AUC:** the probability that a random high cell has a higher value than a random low
+  cell. 0.5 means no difference.
+- **delta:** the difference in median DSB, high minus low.
+
+Script 41 showed that biotin-high cells bind more of **every** antibody. So the test is
+repeated on DSB with the staining load removed: per donor, each antibody's DSB is
+regressed on log total ADT counts and the residuals are tested. An antibody is a **hit**
+at adjusted p < `r params$fdr_cutoff` and |AUC - 0.5| >= `r params$cite_auc_shift` in
+**both** versions, in the same direction. This keeps only antibodies that differ beyond
+the overall staining load.
+
+```{r cite-de}
+# Two-sample Wilcoxon on each row of X (antibodies x cells), high vs low.
+# Same rank-based formulas as script 50's wilcox_ovr: AUC = U / (n1 n2),
+# normal approximation with tie correction for the p value.
+wilcox_2g <- function(X, is_high) {
+  n1 <- sum(is_high); n2 <- sum(!is_high); N <- n1 + n2
+  map_dfr(rownames(X), function(a) {
+    x <- X[a, ]; r <- rank(x); ties <- table(x)
+    U <- sum(r[is_high]) - n1 * (n1 + 1) / 2
+    sd_u <- sqrt(n1 * n2 / 12 * ((N + 1) - sum(ties^3 - ties) / (N * (N - 1))))
+    tibble(adt = a, auc = U / (n1 * n2), delta = median(x[is_high]) - median(x[!is_high]),
+           pval = 2 * pnorm(-abs((U - n1 * n2 / 2) / sd_u)))
+  })
+}
+# Residuals of every antibody on log total ADT within one donor: OLS per row
+# in matrix form, B = X D (D'D)^-1, residual = X - B D'.
+load_resid <- function(X, load) { D <- cbind(1, load); X - (X %*% D %*% solve(crossprod(D))) %*% t(D) }
+
+adt_keep <- setdiff(rownames(dsb_anch)[!grepl(ISOTYPE, rownames(dsb_anch))], "biotin")
+cite_de <- map_dfr(params$groups, function(g) {
+  d <- de_cells %>% filter(group == g)
+  X <- dsb_anch[adt_keep, d$cell, drop = FALSE]
+  # Load-adjusted matrix, built donor by donor.
+  Xr <- X
+  for (dn in unique(d$donor)) { j <- d$donor == dn; Xr[, j] <- load_resid(X[, j, drop = FALSE], d$log_adt_total[j]) }
+  hi <- d$status == "high"
+  # Per-donor direction: the share of donors whose median delta has the same
+  # sign as the overall one (consistency check, not a filter).
+  # cbind rather than sapply so a single-donor group still gives a matrix.
+  donor_delta <- do.call(cbind, lapply(unique(d$donor), function(dn) {
+    j <- d$donor == dn
+    apply(X[, j & hi, drop = FALSE], 1, median) - apply(X[, j & !hi, drop = FALSE], 1, median)
+  }))
+  wilcox_2g(X, hi) %>% mutate(padj = p.adjust(pval, "BH")) %>%
+    left_join(wilcox_2g(Xr, hi) %>% mutate(padj = p.adjust(pval, "BH")) %>% select(adt, auc_adj = auc, padj_adj = padj), by = "adt") %>%
+    mutate(group = g, donors = ncol(donor_delta),
+           donors_same_direction = rowSums(sign(donor_delta[adt, , drop = FALSE]) == sign(delta), na.rm = TRUE))
+}) %>% mutate(group = factor(group, levels = params$groups),
+              hit = padj < params$fdr_cutoff & padj_adj < params$fdr_cutoff &
+                abs(auc - 0.5) >= params$cite_auc_shift & abs(auc_adj - 0.5) >= params$cite_auc_shift &
+                sign(auc - 0.5) == sign(auc_adj - 0.5),
+              direction = ifelse(auc > 0.5, "up in biotin-high", "down in biotin-high"))
+write.csv(cite_de, file.path(TAB_DIR, "cite_DE_biotin_high_vs_low.csv"), row.names = FALSE)
+
+# Sanity check: biotin itself must separate the groups almost perfectly.
+knitr::kable(de_cells %>% group_by(group) %>%
+               summarise(biotin_auc = { r <- rank(biotin); n1 <- sum(status == "high"); (sum(r[status == "high"]) - n1 * (n1 + 1) / 2) / (n1 * sum(status == "low")) },
+                         .groups = "drop") %>% mutate(biotin_auc = round(biotin_auc, 3)),
+             caption = "Sanity check: AUC of biotin itself (should be ~1)")
+knitr::kable(cite_de %>% group_by(group) %>%
+               summarise(antibodies = n(), sig_plain = sum(padj < params$fdr_cutoff & abs(auc - 0.5) >= params$cite_auc_shift),
+                         sig_load_adjusted = sum(padj_adj < params$fdr_cutoff & abs(auc_adj - 0.5) >= params$cite_auc_shift),
+                         hits_up = sum(hit & auc > 0.5), hits_down = sum(hit & auc < 0.5), .groups = "drop"),
+             caption = "CITE-seq, biotin-high vs biotin-low (hit = significant with and without the staining load, same direction)")
+```
+
+```{r cite-load-plot, fig.height=6, fig.width=12}
+# Plain vs load-adjusted AUC per antibody: antibodies along the diagonal
+# differ beyond staining load; those that fall towards 0.5 on the y axis were
+# driven by load. Hits labelled.
+ggplot(cite_de, aes(auc, auc_adj, colour = hit)) + geom_hline(yintercept = 0.5, linetype = 3) + geom_vline(xintercept = 0.5, linetype = 3) +
+  geom_abline(linetype = 3) + geom_point(size = 1.2, alpha = 0.8) +
+  geom_text_repel(data = cite_de %>% filter(hit), aes(label = adt), size = 2.8, colour = "black", max.overlaps = 40) +
+  facet_wrap(~ group) + scale_colour_manual(values = c(`TRUE` = "firebrick3", `FALSE` = "grey60")) +
+  labs(x = "AUC (anchored DSB)", y = "AUC (staining load removed)", colour = "hit", title = "CITE-seq: effect of staining load")
+```
+
+```{r cite-table}
+DT::datatable(cite_de %>% filter(hit) %>% arrange(group, desc(auc)) %>%
+                mutate(across(c(auc, auc_adj, delta), ~ round(.x, 2)), across(c(padj, padj_adj), ~ signif(.x, 3))) %>%
+                select(group, adt, direction, auc, auc_adj, delta, padj, padj_adj, donors_same_direction, donors),
+              rownames = FALSE, filter = "top", options = list(pageLength = 15), caption = "CITE-seq hits, both groups")
+```
+
+# 7. Heatmaps
+
+The top `r params$n_top` hits up and down in biotin-high are taken per group, ranked by
+|log2FC| for RNA and |AUC - 0.5| for CITE-seq. A feature that is a top hit in both
+groups is listed once, under the group where its effect is larger. The cell heatmaps
+show `r params$heatmap_cells` random cells per group and biotin status. Columns are
+split by group and status, and the bar on top **marks the biotin status** of each cell.
+The left bar marks the group and direction each feature was picked from. The per-donor
+heatmap shows the log2FC of each RNA hit within every donor, so you can see whether one
+donor carries it.
+
+```{r hm-select}
+# Top features per group and direction; each kept once (largest effect).
+top_rna <- rna_de %>% filter(hit) %>% group_by(group, direction) %>% slice_max(abs(log2FC), n = params$n_top, with_ties = FALSE) %>% ungroup() %>%
+  group_by(gene) %>% slice_max(abs(log2FC), n = 1, with_ties = FALSE) %>% ungroup() %>%
+  arrange(group, desc(direction), desc(log2FC)) %>% mutate(row_group = paste(group, direction, sep = ": "))
+top_cite <- cite_de %>% filter(hit) %>% group_by(group, direction) %>% slice_max(abs(auc - 0.5), n = params$n_top, with_ties = FALSE) %>% ungroup() %>%
+  group_by(adt) %>% slice_max(abs(auc - 0.5), n = 1, with_ties = FALSE) %>% ungroup() %>%
+  arrange(group, desc(direction), desc(auc)) %>% mutate(row_group = paste(group, direction, sep = ": "))
+
+# Cells shown: up to heatmap_cells per group x status (high, low).
+set.seed(1234)
+hm_cells <- de_cells %>% group_by(group, status) %>% slice_sample(n = params$heatmap_cells) %>% ungroup() %>%
+  arrange(group, status) %>% mutate(col_split = factor(paste(group, status), levels = unique(paste(group, status))))
+row_cols <- setNames(rep(c("firebrick3", "navy"), length(params$groups)),
+                     as.vector(t(outer(params$groups, c("up in biotin-high", "down in biotin-high"), paste, sep = ": "))))
+
+# Shared cell heatmap: z-score per row across the shown cells, clipped at
+# +/-2.5; top bar = biotin status (the marking asked for), group and run.
+cell_heatmap <- function(M, top, value_name, title) {
+  if (nrow(top) == 0) { cat("\n\nNo hits to show.\n\n"); return(invisible()) }
+  z <- t(scale(t(M))); z[is.na(z)] <- 0; z <- pmin(pmax(z, -2.5), 2.5)
+  ha <- HeatmapAnnotation(`biotin status` = as.character(hm_cells$status), group = as.character(hm_cells$group), run = hm_cells$run,
+                          col = list(`biotin status` = status_cols[c("high", "low")], group = group_cols[params$groups], run = run_cols[unique(hm_cells$run)]),
+                          annotation_name_gp = grid::gpar(fontsize = 8))
+  ra <- rowAnnotation(picked = top$row_group, col = list(picked = row_cols[unique(top$row_group)]), show_annotation_name = FALSE)
+  draw(Heatmap(z, name = value_name, cluster_rows = FALSE, cluster_columns = FALSE, show_column_names = FALSE,
+               column_split = hm_cells$col_split, row_split = factor(top$row_group, levels = unique(top$row_group)),
+               top_annotation = ha, left_annotation = ra, row_title_rot = 0,
+               row_names_gp = grid::gpar(fontsize = 7), row_title_gp = grid::gpar(fontsize = 8), column_title_gp = grid::gpar(fontsize = 9),
+               col = circlize::colorRamp2(c(-2.5, 0, 2.5), c("#2166AC", "white", "#B2182B")),
+               # use_raster = FALSE: same magick crash as in script 50.
+               column_title = title, use_raster = FALSE))
+}
+```
+
+```{r hm-rna, fig.height=14, fig.width=13}
+cell_heatmap(as.matrix(LayerData(obj, assay = "RNA", layer = "data")[top_rna$gene, hm_cells$cell, drop = FALSE]),
+             top_rna, "z-score\n(RNA)", "RNA hits, biotin-high vs biotin-low")
+```
+
+```{r hm-cite, fig.height=10, fig.width=13}
+cell_heatmap(dsb_anch[top_cite$adt, hm_cells$cell, drop = FALSE], top_cite %>% rename(gene = adt),
+             "z-score\n(DSB)", "CITE-seq hits, biotin-high vs biotin-low")
+```
+
+```{r hm-donor, fig.height=14, fig.width=10}
+# Per-donor log2FC of the RNA hits: log2 of mean(expm1) + 1 in high over
+# low, the same formula Seurat uses for avg_log2FC, computed per donor and
+# group. Capped at +/-3. Columns grouped by group, top bar = run.
+if (nrow(top_rna) > 0) {
+  E <- expm1(LayerData(obj, assay = "RNA", layer = "data")[top_rna$gene, de_cells$cell, drop = FALSE])
+  keys <- de_cells %>% distinct(group, donor, run) %>% arrange(group, run, donor)
+  fc <- sapply(seq_len(nrow(keys)), function(i) {
+    j <- de_cells$group == keys$group[i] & de_cells$donor == keys$donor[i]
+    log2(Matrix::rowMeans(E[, j & de_cells$status == "high", drop = FALSE]) + 1) -
+      log2(Matrix::rowMeans(E[, j & de_cells$status == "low", drop = FALSE]) + 1)
+  })
+  colnames(fc) <- keys$donor
+  ha <- HeatmapAnnotation(group = as.character(keys$group), run = keys$run,
+                          col = list(group = group_cols[params$groups], run = run_cols[unique(keys$run)]), annotation_name_gp = grid::gpar(fontsize = 8))
+  ra <- rowAnnotation(picked = top_rna$row_group, col = list(picked = row_cols[unique(top_rna$row_group)]), show_annotation_name = FALSE)
+  draw(Heatmap(pmax(pmin(fc, 3), -3), name = "log2FC\nper donor", cluster_rows = FALSE, cluster_columns = FALSE,
+               column_split = keys$group, row_split = factor(top_rna$row_group, levels = unique(top_rna$row_group)), row_title_rot = 0,
+               top_annotation = ha, left_annotation = ra, row_names_gp = grid::gpar(fontsize = 7), row_title_gp = grid::gpar(fontsize = 8),
+               column_names_gp = grid::gpar(fontsize = 7),
+               col = circlize::colorRamp2(c(-3, 0, 3), c("#2166AC", "white", "#B2182B")),
+               column_title = "RNA hits: log2FC biotin-high / low within each donor", use_raster = FALSE))
+}
+```
+
+# 8. Which genes and antibodies are specific
+
+Every hit is classified in two ways:
+
+- **Across genotypes:** whether it is a hit in TP53 HSC only, FLT3 HSC only, both in the
+  same direction, or both in opposite directions.
+- **Against normal HSC:** whether the feature is low in normal HSC. For RNA, that means
+  detected in < `r params$normal_pct_max * 100`% of normal HSC cells. For CITE-seq, it
+  means median anchored DSB < `r params$normal_dsb_max`. Normal HSC cells come from any
+  run, because only the biotin stain failed in LK1 and LK2.
+
+The most useful targets are **up in biotin-high and low in normal HSC**.
+
+```{r specificity}
+# Normal HSC reference values for every hit: RNA detection rate and mean
+# log-normalised expression; CITE median anchored DSB.
+rna_hits <- unique(rna_de$gene[rna_de$hit]); cite_hits <- unique(cite_de$adt[cite_de$hit])
+nE <- LayerData(obj, assay = "RNA", layer = "data")[rna_hits, normal_hsc$cell, drop = FALSE]
+normal_rna <- tibble(gene = rna_hits, normal_HSC_pct = Matrix::rowMeans(nE > 0), normal_HSC_mean = Matrix::rowMeans(nE))
+normal_cells_adt <- intersect(normal_hsc$cell, colnames(dsb_anch))
+normal_cite <- tibble(adt = cite_hits, normal_HSC_median_dsb = apply(dsb_anch[cite_hits, normal_cells_adt, drop = FALSE], 1, median))
+
+# Genotype pattern per feature from the hit flags of both groups.
+spec_class <- function(d, id) d %>% group_by(.data[[id]]) %>%
+  summarise(hit_in = paste(group[hit], collapse = " + "),
+            pattern = case_when(sum(hit) == 2 & n_distinct(sign(effect[hit])) == 1 ~ "both, same direction",
+                                sum(hit) == 2 ~ "both, opposite directions",
+                                any(hit & group == "TP53 HSC") ~ "TP53 HSC only",
+                                any(hit & group == "FLT3 HSC") ~ "FLT3 HSC only", TRUE ~ "none"),
+            direction = paste(unique(ifelse(effect[hit] > 0, "up", "down")), collapse = "/"),
+            effect_TP53 = effect[group == "TP53 HSC"][1], effect_FLT3 = effect[group == "FLT3 HSC"][1], .groups = "drop") %>%
+  filter(pattern != "none")
+
+rna_spec <- spec_class(rna_de %>% mutate(effect = log2FC), "gene") %>% left_join(normal_rna, by = "gene") %>%
+  mutate(low_in_normal_HSC = normal_HSC_pct < params$normal_pct_max)
+cite_spec <- spec_class(cite_de %>% mutate(effect = auc - 0.5), "adt") %>% left_join(normal_cite, by = "adt") %>%
+  mutate(low_in_normal_HSC = normal_HSC_median_dsb < params$normal_dsb_max)
+write.csv(rna_spec, file.path(TAB_DIR, "rna_hits_specificity.csv"), row.names = FALSE)
+write.csv(cite_spec, file.path(TAB_DIR, "cite_hits_specificity.csv"), row.names = FALSE)
+
+knitr::kable(bind_rows(rna_spec %>% count(pattern, direction, low_in_normal_HSC) %>% mutate(modality = "RNA"),
+                       cite_spec %>% count(pattern, direction, low_in_normal_HSC) %>% mutate(modality = "CITE-seq")) %>%
+               relocate(modality) %>% pivot_wider(names_from = low_in_normal_HSC, values_from = n, values_fill = 0, names_prefix = "low_in_normal_HSC_"),
+             caption = "Hits by genotype pattern, direction and whether they are low in normal HSC")
+```
+
+```{r specificity-scatter, fig.height=6, fig.width=13}
+# Effect in TP53 HSC vs FLT3 HSC for every hit (RNA: log2FC; CITE: AUC -
+# 0.5), coloured by pattern; filled = low in normal HSC. Hits up in both and
+# low in normal HSC are labelled.
+pat_cols <- c(`both, same direction` = "#1B7837", `TP53 HSC only` = "#B2182B", `FLT3 HSC only` = "#E08214", `both, opposite directions` = "grey40")
+spec_plot <- function(d, id, xl, ttl) ggplot(d, aes(effect_TP53, effect_FLT3, colour = pattern, shape = low_in_normal_HSC)) +
+  geom_hline(yintercept = 0, linetype = 3) + geom_vline(xintercept = 0, linetype = 3) + geom_point(size = 1.8, alpha = 0.8) +
+  geom_text_repel(data = d %>% filter(pattern == "both, same direction", direction == "up", low_in_normal_HSC),
+                  aes(label = .data[[id]]), size = 2.8, colour = "black", max.overlaps = 40) +
+  scale_colour_manual(values = pat_cols) + scale_shape_manual(values = c(`TRUE` = 16, `FALSE` = 1)) +
+  labs(x = paste(xl, "TP53 HSC"), y = paste(xl, "FLT3 HSC"), title = ttl, colour = NULL, shape = "low in normal HSC")
+spec_plot(rna_spec, "gene", "log2FC,", "RNA hits") + spec_plot(cite_spec, "adt", "AUC - 0.5,", "CITE-seq hits") + plot_layout(guides = "collect")
+```
+
+```{r specificity-tables}
+DT::datatable(rna_spec %>% arrange(pattern != "both, same direction", desc(direction == "up"), desc(low_in_normal_HSC), desc(pmax(effect_TP53, effect_FLT3, na.rm = TRUE))) %>%
+                mutate(across(c(effect_TP53, effect_FLT3, normal_HSC_pct, normal_HSC_mean), ~ round(.x, 2))),
+              rownames = FALSE, filter = "top", options = list(pageLength = 15, scrollX = TRUE),
+              caption = "RNA hits: genotype pattern and normal HSC expression (effect = log2FC high / low)")
+DT::datatable(cite_spec %>% arrange(pattern != "both, same direction", desc(direction == "up"), desc(low_in_normal_HSC)) %>%
+                mutate(across(c(effect_TP53, effect_FLT3, normal_HSC_median_dsb), ~ round(.x, 2))),
+              rownames = FALSE, filter = "top", options = list(pageLength = 15, scrollX = TRUE),
+              caption = "CITE-seq hits: genotype pattern and normal HSC level (effect = AUC - 0.5)")
+```
+
+# 9. Overlap with surface proteins (script 51)
+
+RNA hits and CITE-seq hits are overlapped at gene level with:
+
+- **surface proteins:** genes with a Bordeleau 2024 SPAT score > `r params$spat_min`.
+  This is the same source and cut-off as script 51 (`51.novel_isoforms_surface`).
+- **script 51's AML-only novel isoforms:** genes with a novel isoform that is present
+  in an AML group and absent from normal cells. These are shown as all such genes and
+  as the surface subset.
+
+CITE-seq antibodies are linked to their gene through the antibody table and the 10x
+reference GTF, as in script 50.1. This also flags RNA hits that have an antibody in the
+panel.
+
+```{r ab-gene-map}
+# Antibody -> gene symbol (code as script 50.1): Ensembl IDs from the
+# antibody table, symbols from the GTF's gene lines (awk keeps the read
+# fast; gzip -dc because macOS zcat does not read .gz). "_" in the table vs
+# "-" in the DSB names is converted before matching.
+gtf_genes <- fread(cmd = paste("gzip -dc", shQuote(params$gtf), "| awk -F'\\t' '$3 == \"gene\"'"), header = FALSE, sep = "\t", quote = "")
+ens2sym <- tibble(ensembl = sub("\\..*$", "", str_match(gtf_genes$V9, 'gene_id "([^"]+)"')[, 2]),
+                  gene = str_match(gtf_genes$V9, 'gene_name "([^"]+)"')[, 2]) %>% filter(!is.na(gene)) %>% distinct()
+rm(gtf_genes)
+fr <- read.csv(file.path(params$annot_dir, "feature_ref.csv"), fileEncoding = "UTF-8-BOM", check.names = FALSE)
+ab_gene <- fr %>% filter(feature_type == "antibody_capture") %>% transmute(adt = gsub("_", "-", id), ensembl = ensembl_id) %>%
+  separate_rows(ensembl, sep = "[;|, ]+") %>% filter(!is.na(ensembl), ensembl != "") %>%
+  left_join(ens2sym, by = "ensembl") %>% filter(!is.na(gene), adt %in% rownames(dsb_anch))
+gene_to_adt <- ab_gene %>% group_by(gene) %>% summarise(cite_antibody = paste(unique(adt), collapse = ", "), .groups = "drop")
+```
+
+```{r overlap}
+# Surface set (script 51's definition) and script 51's isoform gene sets.
+surf <- fread(file.path(params$protein_db, "proteome_gene_summary.csv")) %>% as_tibble() %>%
+  transmute(gene, SPAT = Bordeleau_SPAT_score, bordeleau_pct_AML = Bordeleau_surface_pct_AML, bordeleau_class = Bordeleau_AML_surface_class)
+surface_genes <- surf$gene[!is.na(surf$SPAT) & surf$SPAT > params$spat_min]
+iso_all <- read.csv(params$iso_all_table); iso_surf <- read.csv(params$iso_surface_table)
+stopifnot("gene_name" %in% names(iso_all), "gene_name" %in% names(iso_surf))
+
+# One row per RNA hit with every overlap flag, plus the CITE result for the
+# gene's antibody when the panel has one.
+cite_gene <- cite_spec %>% inner_join(ab_gene %>% select(adt, gene), by = "adt") %>%
+  group_by(gene) %>% summarise(cite_hit = paste(sprintf("%s (%s, %s)", adt, pattern, direction), collapse = "; "), .groups = "drop")
+overlap <- rna_spec %>% left_join(surf, by = "gene") %>% left_join(gene_to_adt, by = "gene") %>% left_join(cite_gene, by = "gene") %>%
+  mutate(surface = gene %in% surface_genes, aml_only_isoform = gene %in% iso_all$gene_name,
+         aml_only_isoform_surface = gene %in% iso_surf$gene_name, in_cite_panel = !is.na(cite_antibody))
+write.csv(overlap, file.path(TAB_DIR, "rna_hits_surface_overlap.csv"), row.names = FALSE)
+
+knitr::kable(overlap %>% group_by(pattern, direction) %>%
+               summarise(hits = n(), surface = sum(surface), surface_low_in_normal_HSC = sum(surface & low_in_normal_HSC),
+                         aml_only_isoform = sum(aml_only_isoform), aml_only_isoform_surface = sum(aml_only_isoform_surface),
+                         in_cite_panel = sum(in_cite_panel), .groups = "drop"),
+             caption = sprintf("RNA hits overlapping surface proteins (SPAT > %g; %d genes) and script 51's AML-only isoforms", params$spat_min, length(surface_genes)))
+```
+
+```{r overlap-upset, fig.height=6, fig.width=11}
+# UpSet of the gene sets (UpSetR, as in script 51): RNA hits up and down in
+# biotin-high, CITE-seq hits up (as genes), surface genes and script 51's
+# surface isoform genes. Surface and isoform sets are restricted to genes
+# tested here, so their size reflects the overlap and not the whole genome.
+tested <- unique(rna_de$gene)
+sets <- list(`RNA up in biotin-high` = rna_spec$gene[grepl("up", rna_spec$direction)],
+             `RNA down in biotin-high` = rna_spec$gene[grepl("down", rna_spec$direction)],
+             `CITE up in biotin-high (gene)` = unique(ab_gene$gene[ab_gene$adt %in% cite_spec$adt[grepl("up", cite_spec$direction)]]),
+             `surface (SPAT)` = intersect(surface_genes, tested),
+             `51: AML-only isoform, surface` = intersect(iso_surf$gene_name, tested))
+sets <- sets[lengths(sets) > 0]
+if (length(sets) >= 2) upset(fromList(sets), nsets = length(sets), order.by = "freq", nintersects = 30, text.scale = 1.2)
+```
+
+```{r overlap-table}
+# The candidates: surface RNA hits, ranked up-in-both first, then low in
+# normal HSC, then by effect.
+DT::datatable(overlap %>% filter(surface | aml_only_isoform_surface) %>%
+                arrange(pattern != "both, same direction", desc(grepl("up", direction)), desc(low_in_normal_HSC), desc(pmax(effect_TP53, effect_FLT3, na.rm = TRUE))) %>%
+                mutate(across(c(effect_TP53, effect_FLT3, normal_HSC_pct), ~ round(.x, 2))) %>%
+                select(gene, pattern, direction, effect_TP53, effect_FLT3, normal_HSC_pct, low_in_normal_HSC, SPAT, bordeleau_class,
+                       aml_only_isoform, aml_only_isoform_surface, cite_antibody, cite_hit),
+              rownames = FALSE, filter = "top", extensions = "Buttons",
+              options = list(pageLength = 20, scrollX = TRUE, dom = "Bfrtip", buttons = "csv"),
+              caption = "Surface-protein RNA hits (biotin-high vs low), with script 51 isoform and CITE-seq flags")
+```
+
+```{r cleanup}
+# The 767 MB object is only needed up to here.
+rm(obj); invisible(gc(verbose = FALSE))
+```
+
+```{r session}
+sessionInfo()
+```

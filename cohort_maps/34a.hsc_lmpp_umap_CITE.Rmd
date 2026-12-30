@@ -1,0 +1,437 @@
+---
+title: "HSC/MPP and LMPP compartment: joint RNA + CITE (WNN) embedding"
+subtitle: "Weighted-nearest-neighbour clustering on RNA and DSB protein together"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+    self_contained: true
+params:
+  subset_cache: "../../results/hsc_lmpp_umap/cache"
+  out_dir: "../../results/hsc_lmpp_umap_CITE"
+  annot_dir: "../../annotation"
+  onco_dir: "../../results/oncoprint"
+  n_rna_dims: 30
+  n_cite_pcs: 20
+  harmonise_cite: TRUE
+  wnn_resolution: 0.6
+  rebuild: FALSE
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 7, dev = "png", dpi = 150)
+
+suppressPackageStartupMessages({
+  library(Seurat); library(SeuratObject); library(harmony)
+  library(dplyr); library(tidyr); library(tibble); library(stringr)
+  library(ggplot2); library(scales); library(readxl); library(DT); library(patchwork)
+})
+
+set.seed(1234)
+theme_set(theme_bw(base_size = 12))
+
+OUT_DIR   <- params$out_dir
+CACHE_DIR <- file.path(OUT_DIR, "cache")
+FIG_DIR   <- file.path(OUT_DIR, "figures")
+TAB_DIR   <- file.path(OUT_DIR, "tables")
+for (d in c(OUT_DIR, CACHE_DIR, FIG_DIR, TAB_DIR)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+WNN_PATH <- file.path(CACHE_DIR, "hsc_lmpp_wnn.rds")
+
+PALETTE_PATH <- file.path(params$annot_dir, "celltype_color_palette.rds")
+celltype_palette <- if (file.exists(PALETTE_PATH)) readRDS(PALETTE_PATH) else list()
+celltype_cols <- c(celltype_palette$celltype_cols, "Stromal" = "grey70")
+
+extend_palette <- function(base_cols, all_levels) {
+  all_levels <- all_levels[!is.na(all_levels)]
+  missing <- setdiff(all_levels, names(base_cols))
+  if (length(missing) > 0) base_cols <- c(base_cols, setNames(scales::hue_pal()(length(missing)), missing))
+  base_cols
+}
+shuffle_rows <- function(d) d[sample.int(nrow(d)), , drop = FALSE]
+```
+
+```{r load-inputs}
+# Starts from what 34.hsc_lmpp_umap.Rmd already built: the RNA-only subset
+# object (with its Harmony embedding) and the CITE_DSB matrix for the same
+# cells. Neither is recomputed here.
+SUB_PATH <- file.path(params$subset_cache, "hsc_lmpp_harmony.rds")
+DSB_PATH <- file.path(params$subset_cache, "hsc_lmpp_dsb_matrix.rds")
+CYC_PATH <- file.path(params$subset_cache, "cell_cycle_scores_fullobject.rds")
+
+for (p in c(SUB_PATH, DSB_PATH)) {
+  if (!file.exists(p)) stop("Missing ", p, " - render 34.hsc_lmpp_umap.Rmd first.")
+}
+```
+
+```{r build-wnn}
+# Joint RNA + protein graph, following the project's WNN construction
+# (12.data_integration.R, 22.patient_qc_report.Rmd): DSB PCA -> 
+# FindMultiModalNeighbors(RNA dims, CITE dims) -> wsnn -> SLM clusters at
+# resolution 0.6 -> UMAP on the weighted graph.
+#
+# One deliberate difference from 12.data_integration.R: that script feeds
+# UNCORRECTED RNA PCA into WNN, which was acceptable for a two-run merge.
+# Across six runs the batch structure would dominate the graph, so the RNA
+# side uses the Harmony embedding already on the object, and the DSB PCA is
+# Harmony-corrected on run as well (harmonise_cite = TRUE; set FALSE to use
+# the raw DSB PCA and see how much run structure it carries).
+if (!file.exists(WNN_PATH) || params$rebuild) {
+  obj <- readRDS(SUB_PATH)
+  dsb <- readRDS(DSB_PATH)
+  stopifnot(identical(colnames(dsb), colnames(obj)))
+
+  obj[["CITE_DSB"]] <- CreateAssayObject(data = as.matrix(dsb))
+  DefaultAssay(obj) <- "CITE_DSB"
+  obj <- ScaleData(obj, assay = "CITE_DSB", verbose = FALSE)
+  npcs <- min(params$n_cite_pcs, nrow(dsb) - 1)
+  obj <- RunPCA(obj, assay = "CITE_DSB", features = rownames(dsb),
+                reduction.name = "pca_cite", reduction.key = "citePC_",
+                npcs = npcs, verbose = FALSE)
+
+  cite_red <- "pca_cite"
+  if (params$harmonise_cite) {
+    obj <- RunHarmony(obj, group.by.vars = "run", reduction.use = "pca_cite",
+                      reduction.save = "harmony_cite", project.dim = FALSE,
+                      assay.use = "CITE_DSB", verbose = FALSE)
+    cite_red <- "harmony_cite"
+  }
+  DefaultAssay(obj) <- "RNA"
+
+  obj <- FindMultiModalNeighbors(
+    obj, reduction.list = list("harmony", cite_red),
+    dims.list = list(1:params$n_rna_dims, 1:npcs),
+    modality.weight.name = c("RNA.weight", "DSB.weight"), verbose = FALSE)
+
+  obj <- FindClusters(obj, graph.name = "wsnn", algorithm = 3,
+                      resolution = params$wnn_resolution,
+                      cluster.name = "wnn_clusters", verbose = FALSE)
+
+  obj <- RunUMAP(obj, nn.name = "weighted.nn", reduction.name = "umap_wnn",
+                 reduction.key = "wnnUMAP_", verbose = FALSE)
+
+  # A CITE-only UMAP as well, so the joint embedding can be read against
+  # what protein alone says.
+  obj <- RunUMAP(obj, reduction = cite_red, dims = 1:npcs,
+                 reduction.name = "umap_cite", reduction.key = "citeUMAP_", verbose = FALSE)
+
+  saveRDS(obj, WNN_PATH)
+} else {
+  obj <- readRDS(WNN_PATH)
+}
+```
+
+```{r annotation}
+# Same donor annotation as the other reports.
+onco_files <- sort(list.files(params$onco_dir, pattern = "^AML_cohort_oncoprint_table_.*\\.xlsx$", full.names = TRUE))
+onco <- as.data.frame(read_excel(tail(onco_files, 1), sheet = 1))
+annot <- as.data.frame(read_excel(file.path(params$annot_dir, "AMGEN_project_samples.xlsx"), sheet = "Sheet1"))
+annot_sheet <- annot %>% filter(!is.na(Sample)) %>%
+  transmute(Sample_Sheet_ID = Sample, timepoint = `Sample timepoint`) %>%
+  group_by(Sample_Sheet_ID) %>%
+  summarise(sheet_timepoint = paste(unique(na.omit(timepoint)), collapse = " / "),
+            sheet_healthy = any(grepl("healthy", timepoint, ignore.case = TRUE)), .groups = "drop")
+
+MUT_COLS <- c("TP53", "KRAS_NRAS", "FLT3", "DNMT3A", "NPM1", "Spliceosome", "KMT2A_translocation", "Complex_karyotype")
+onco_flags <- onco %>%
+  mutate(across(all_of(MUT_COLS), ~ !is.na(.x) & .x %in% c("Mutant", "Yes"))) %>%
+  left_join(annot_sheet, by = "Sample_Sheet_ID")
+mut_mat <- as.matrix(onco_flags[, MUT_COLS]); mode(mut_mat) <- "logical"
+onco_flags$mutated_genes <- apply(mut_mat, 1, function(v) paste(MUT_COLS[which(v)], collapse = ", "))
+
+donor_meta <- onco_flags %>%
+  mutate(sheet_healthy = ifelse(is.na(sheet_healthy), FALSE, sheet_healthy),
+         category = case_when(
+           !is.na(Sample_category) & Sample_category == "Cell line" ~ "Cell line",
+           sheet_healthy ~ "Normal",
+           !is.na(Sample_category) & Sample_category == "Normal" ~ "Normal",
+           TRUE ~ "Cancer"),
+         genotype = case_when(category == "Cell line" ~ "Cell line (MOLM13)",
+                              category == "Normal" ~ "Normal",
+                              mutated_genes == "" ~ "No driver called",
+                              TRUE ~ mutated_genes),
+         sheet_state = case_when(
+           grepl("healthy", sheet_timepoint, ignore.case = TRUE) ~ "Healthy",
+           grepl("refractory|relapse", sheet_timepoint, ignore.case = TRUE) ~ "Refractory",
+           grepl("^dx", sheet_timepoint, ignore.case = TRUE) ~ "Diagnosis",
+           TRUE ~ NA_character_),
+         disease_state = case_when(category == "Normal" ~ "Healthy",
+                                   category == "Cell line" ~ "Cell line",
+                                   !is.na(Disease_state) ~ Disease_state,
+                                   !is.na(sheet_state) ~ sheet_state,
+                                   TRUE ~ "Unknown")) %>%
+  select(donor = Donor_ID, category, genotype, disease_state, all_of(MUT_COLS))
+
+md <- obj@meta.data %>% rownames_to_column("cell") %>%
+  left_join(donor_meta, by = c("sample_name" = "donor")) %>% column_to_rownames("cell")
+obj@meta.data <- md[colnames(obj), ]
+obj$donor <- obj$sample_name
+
+# Cell-cycle calls from 34 (scored on the full object), if present.
+if (file.exists(CYC_PATH)) {
+  cyc <- readRDS(CYC_PATH)
+  idx <- match(colnames(obj), cyc$cell)
+  obj$Phase <- cyc$Phase[idx]
+  obj$cycling_status <- factor(ifelse(obj$Phase == "G1", "G1", "Cycling"), levels = c("G1", "Cycling"))
+}
+
+get_df <- function(red) {
+  e <- as.data.frame(Embeddings(obj, red)); colnames(e) <- c("UMAP_1", "UMAP_2")
+  bind_cols(e, obj@meta.data[, intersect(c("run", "donor", "category", "genotype", "disease_state",
+                                           "predicted_CellType", "wnn_clusters", "RNA.weight", "DSB.weight",
+                                           "Phase", "cycling_status", MUT_COLS), colnames(obj@meta.data))])
+}
+wnn_df  <- get_df("umap_wnn")
+rna_df  <- get_df("umap")
+cite_df <- get_df("umap_cite")
+pal_state <- extend_palette(celltype_cols, unique(wnn_df$predicted_CellType))
+cat_cols <- c(Cancer = "#E31A1C", Normal = "#2171B5", `Cell line` = "grey30")
+```
+
+# Aim
+
+Embed and cluster the HSC/MPP + LMPP compartment on **RNA and CITE protein together**, via
+Seurat's weighted-nearest-neighbour graph, and compare it with the RNA-only embedding from
+report 34 and a CITE-only embedding. `r comma(ncol(obj))` cells, `r n_distinct(obj$donor)`
+donors, `r nrow(obj[["CITE_DSB"]])` DSB markers.
+
+# Three embeddings side by side
+
+```{r three-embeddings, fig.height = 6, fig.width = 18}
+# RNA-only, CITE-only and joint, all coloured by patient, so the effect of
+# adding protein can be seen directly.
+mk <- function(d, ttl) ggplot(shuffle_rows(d), aes(UMAP_1, UMAP_2, colour = donor)) +
+  geom_point(size = 0.25, alpha = 0.6, show.legend = FALSE) + labs(title = ttl)
+p3 <- mk(rna_df, "RNA only (Harmony)") | mk(cite_df, "CITE only (DSB)") | mk(wnn_df, "RNA + CITE (WNN)")
+print(p3)
+ggsave(file.path(FIG_DIR, "wnn_three_embeddings_by_patient.png"), p3, width = 18, height = 6, dpi = 300)
+```
+
+```{r three-embeddings-state, fig.height = 6, fig.width = 18}
+mk2 <- function(d, ttl) ggplot(shuffle_rows(d), aes(UMAP_1, UMAP_2, colour = predicted_CellType)) +
+  geom_point(size = 0.25, alpha = 0.6) + scale_colour_manual(values = pal_state, name = "Cell state") +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) + labs(title = ttl)
+p3s <- (mk2(rna_df, "RNA only") + theme(legend.position = "none")) |
+       (mk2(cite_df, "CITE only") + theme(legend.position = "none")) |
+        mk2(wnn_df, "RNA + CITE (WNN)")
+print(p3s)
+ggsave(file.path(FIG_DIR, "wnn_three_embeddings_by_state.png"), p3s, width = 18, height = 6, dpi = 300)
+```
+
+# Modality weights
+
+```{r modality-weights, fig.height = 6}
+# WNN learns, per cell, how much each modality contributes. If protein is
+# adding information the DSB weight should be well away from zero; if the
+# weights all sit at ~0.5 the two modalities are redundant here.
+wdf <- wnn_df %>% select(donor, category, predicted_CellType, RNA.weight, DSB.weight)
+cat(sprintf("Median RNA weight %.3f, median DSB weight %.3f\n", median(wdf$RNA.weight), median(wdf$DSB.weight)))
+
+p_w <- ggplot(wdf, aes(DSB.weight, fill = category)) +
+  geom_histogram(bins = 60, alpha = 0.8, position = "identity") +
+  scale_fill_manual(values = cat_cols, name = "Category") +
+  geom_vline(xintercept = 0.5, linetype = 2, colour = "grey40") +
+  labs(title = "Per-cell protein (DSB) modality weight", x = "DSB weight (RNA weight = 1 - this)", y = "Cells")
+print(p_w)
+ggsave(file.path(FIG_DIR, "wnn_modality_weights.png"), p_w, width = 10, height = 6, dpi = 300)
+```
+
+```{r modality-weight-umap}
+p_wu <- ggplot(wnn_df, aes(UMAP_1, UMAP_2, colour = DSB.weight)) +
+  geom_point(size = 0.3, alpha = 0.7) +
+  scale_colour_viridis_c(option = "magma", name = "DSB\nweight") +
+  labs(title = "Where protein carries the most weight on the joint embedding")
+print(p_wu)
+ggsave(file.path(FIG_DIR, "wnn_modality_weight_umap.png"), p_wu, width = 11, height = 8, dpi = 300)
+```
+
+# Joint embedding
+
+```{r wnn-clusters, fig.height = 8, fig.width = 12}
+p_cl <- ggplot(shuffle_rows(wnn_df), aes(UMAP_1, UMAP_2, colour = wnn_clusters)) +
+  geom_point(size = 0.3, alpha = 0.7) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1), ncol = 2)) +
+  labs(title = sprintf("WNN clusters (SLM, resolution %s)", params$wnn_resolution), colour = "Cluster")
+print(p_cl)
+ggsave(file.path(FIG_DIR, "wnn_umap_clusters.png"), p_cl, width = 12, height = 8, dpi = 300)
+```
+
+```{r wnn-cluster-composition}
+wnn_df %>% count(wnn_clusters, category) %>%
+  group_by(wnn_clusters) %>% mutate(n_cluster = sum(n), pct = round(100 * n / n_cluster, 1)) %>% ungroup() %>%
+  select(wnn_clusters, category, n, pct, n_cluster) %>%
+  pivot_wider(names_from = category, values_from = c(n, pct), values_fill = 0) %>%
+  arrange(desc(n_cluster)) %>%
+  datatable(rownames = FALSE, options = list(pageLength = 30), caption = "WNN cluster composition by category.")
+```
+
+```{r wnn-patient, fig.height = 8, fig.width = 13}
+p_don <- ggplot(shuffle_rows(wnn_df), aes(UMAP_1, UMAP_2, colour = donor)) +
+  geom_point(size = 0.3, alpha = 0.7) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1), ncol = 1)) +
+  labs(title = "Joint RNA + CITE embedding, by patient", colour = "Donor")
+print(p_don)
+ggsave(file.path(FIG_DIR, "wnn_umap_patient.png"), p_don, width = 13, height = 8, dpi = 300)
+```
+
+```{r wnn-disease}
+p_dis <- ggplot(shuffle_rows(wnn_df), aes(UMAP_1, UMAP_2, colour = disease_state)) +
+  geom_point(size = 0.3, alpha = 0.7) + scale_colour_brewer(palette = "Set1", name = "Disease state") +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+  labs(title = "Joint embedding, by disease state")
+print(p_dis)
+ggsave(file.path(FIG_DIR, "wnn_umap_disease_state.png"), p_dis, width = 11, height = 8, dpi = 300)
+```
+
+```{r wnn-disease-facet, fig.height = 6, fig.width = 14}
+# Disease states separately against the grey backdrop, matching report 34.
+bg <- wnn_df %>% select(UMAP_1, UMAP_2)
+p_dis_f <- wnn_df %>%
+  ggplot(aes(UMAP_1, UMAP_2)) +
+  geom_point(data = bg, colour = "grey88", size = 0.2) +
+  geom_point(aes(colour = disease_state), size = 0.3, alpha = 0.8, show.legend = FALSE) +
+  scale_colour_brewer(palette = "Set1") +
+  facet_wrap(~ disease_state, nrow = 1) +
+  labs(title = "Disease states on the joint RNA + CITE embedding")
+print(p_dis_f)
+ggsave(file.path(FIG_DIR, "wnn_umap_disease_state_facets.png"), p_dis_f, width = 14, height = 6, dpi = 300)
+```
+
+```{r wnn-disease-composition}
+wnn_df %>% count(wnn_clusters, disease_state) %>%
+  group_by(wnn_clusters) %>% mutate(pct = round(100 * n / sum(n), 1)) %>% ungroup() %>%
+  select(-n) %>% pivot_wider(names_from = disease_state, values_from = pct, values_fill = 0) %>%
+  datatable(rownames = FALSE, options = list(pageLength = 30),
+            caption = "% of each WNN cluster by disease state.")
+```
+
+```{r wnn-state-facet, fig.height = 6, fig.width = 14}
+bg <- wnn_df %>% select(UMAP_1, UMAP_2)
+p_sf <- wnn_df %>% filter(!is.na(predicted_CellType)) %>%
+  ggplot(aes(UMAP_1, UMAP_2)) +
+  geom_point(data = bg, colour = "grey88", size = 0.2) +
+  geom_point(aes(colour = predicted_CellType), size = 0.3, alpha = 0.8, show.legend = FALSE) +
+  scale_colour_manual(values = pal_state) + facet_wrap(~ predicted_CellType, nrow = 1) +
+  labs(title = "Cell states on the joint embedding")
+print(p_sf)
+ggsave(file.path(FIG_DIR, "wnn_umap_cellstate_facets.png"), p_sf, width = 14, height = 6, dpi = 300)
+```
+
+```{r wnn-cycling, fig.height = 6, fig.width = 11}
+if ("cycling_status" %in% colnames(wnn_df)) {
+  p_cy <- wnn_df %>% ggplot(aes(UMAP_1, UMAP_2)) +
+    geom_point(data = bg, colour = "grey88", size = 0.2) +
+    geom_point(aes(colour = cycling_status), size = 0.3, alpha = 0.8, show.legend = FALSE) +
+    scale_colour_manual(values = c(G1 = "#2171B5", Cycling = "#E31A1C")) +
+    facet_wrap(~ cycling_status, nrow = 1) +
+    labs(title = "Cycling status on the joint embedding (calls from report 34, full-object scoring)")
+  print(p_cy)
+  ggsave(file.path(FIG_DIR, "wnn_umap_cycling_facets.png"), p_cy, width = 11, height = 6, dpi = 300)
+}
+```
+
+# Normal donors individually
+
+```{r normal-donors-umap, fig.height = 7, fig.width = 12}
+# Normal donors only, each in its own colour, everything else grey - to
+# check directly whether normal-dominated clusters are separate donors or
+# one donor split. Cancer donors and the cell line are deliberately not
+# coloured so the five normals are the only thing competing for attention.
+NORMAL_COLS <- c(HBDN557 = "#1B9E77", HBDN619 = "#D95F02", HBDN601 = "#7570B3",
+                 `normal-01` = "#E7298A", `normal-02` = "#66A61E")
+nd <- wnn_df %>%
+  mutate(normal_donor = ifelse(category == "Normal", donor, "Other"),
+         normal_donor = factor(normal_donor, levels = c("Other", names(NORMAL_COLS))))
+n_norm <- nd %>% filter(normal_donor != "Other") %>% count(normal_donor) %>% deframe()
+lab <- c(Other = "Other", setNames(sprintf("%s (n=%s)", names(n_norm), comma(n_norm)), names(n_norm)))
+
+p_nd <- nd %>% arrange(normal_donor != "Other") %>%
+  ggplot(aes(UMAP_1, UMAP_2, colour = normal_donor)) +
+  geom_point(size = 0.3, alpha = 0.8) +
+  scale_colour_manual(values = c(Other = "grey88", NORMAL_COLS), labels = lab, name = "Normal donor") +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+  labs(title = "Normal donors on the joint RNA + CITE (WNN) embedding", subtitle = "Each normal donor its own colour; all cancer donors and the cell line in grey")
+print(p_nd)
+ggsave(file.path(FIG_DIR, "wnn_umap_normal_donors.png"), p_nd, width = 12, height = 7, dpi = 300)
+```
+
+```{r normal-donors-facet, fig.height = 5, fig.width = 16}
+p_ndf <- nd %>% filter(normal_donor != "Other") %>%
+  ggplot(aes(UMAP_1, UMAP_2)) +
+  geom_point(data = nd %>% select(UMAP_1, UMAP_2), colour = "grey88", size = 0.2) +
+  geom_point(aes(colour = normal_donor), size = 0.4, alpha = 0.85, show.legend = FALSE) +
+  scale_colour_manual(values = NORMAL_COLS) +
+  facet_wrap(~ normal_donor, nrow = 1, labeller = labeller(normal_donor = lab)) +
+  labs(title = "Each normal donor separately")
+print(p_ndf)
+ggsave(file.path(FIG_DIR, "wnn_umap_normal_donors_facets.png"), p_ndf, width = 16, height = 5, dpi = 300)
+```
+
+```{r normal-donors-qc-umap, fig.height = 5.5, fig.width = 18}
+# Is the split just viability? Library size, gene count, mitochondrial and
+# ribosomal fractions painted onto the normal cells' positions. Damaged cells
+# read as low UMIs / low genes / high mito / low ribo in one place; a real
+# biological split would leave these metrics flat across both groups.
+qc_cols <- c("nCount_RNA", "nFeature_RNA", "percent.mt", "percent.ribo")
+nq <- wnn_df %>%
+  bind_cols(obj@meta.data[colnames(obj), qc_cols]) %>%
+  mutate(is_normal = category == "Normal")
+
+nq_long <- nq %>% filter(is_normal) %>%
+  mutate(`UMIs (log10)` = log10(nCount_RNA), `Genes (log10)` = log10(nFeature_RNA),
+         `% mito` = percent.mt, `% ribo` = percent.ribo) %>%
+  select(UMAP_1, UMAP_2, `UMIs (log10)`, `Genes (log10)`, `% mito`, `% ribo`) %>%
+  pivot_longer(-c(UMAP_1, UMAP_2), names_to = "metric", values_to = "value") %>%
+  mutate(metric = factor(metric, levels = c("UMIs (log10)", "Genes (log10)", "% mito", "% ribo")))
+
+# One colour scale per metric, so each panel uses its own range.
+p_nq <- lapply(levels(nq_long$metric), function(m) {
+  d <- nq_long %>% filter(metric == m) %>% arrange(value)
+  ggplot(d, aes(UMAP_1, UMAP_2)) +
+    geom_point(data = nq %>% select(UMAP_1, UMAP_2), colour = "grey90", size = 0.15) +
+    geom_point(aes(colour = value), size = 0.45, alpha = 0.9) +
+    scale_colour_viridis_c(option = "magma", name = NULL) +
+    labs(title = m) +
+    theme(legend.position = "bottom", legend.key.width = unit(1.2, "cm"))
+})
+p_nq <- patchwork::wrap_plots(p_nq, nrow = 1) +
+  patchwork::plot_annotation(title = "QC metrics on the normal cells only (joint RNA + CITE embedding)",
+                             subtitle = "Grey = all other cells")
+print(p_nq)
+ggsave(file.path(FIG_DIR, "wnn_umap_normal_donors_qc.png"), p_nq, width = 18, height = 5.5, dpi = 300)
+```
+
+# Mutations
+
+```{r wnn-mutations, fig.height = 10, fig.width = 12}
+mut_long <- wnn_df %>% select(UMAP_1, UMAP_2, donor, all_of(MUT_COLS)) %>%
+  pivot_longer(all_of(MUT_COLS), names_to = "gene", values_to = "mutant") %>%
+  mutate(mutant = ifelse(is.na(mutant), FALSE, mutant))
+mut_counts <- mut_long %>% filter(mutant) %>% group_by(gene) %>%
+  summarise(n_donors = n_distinct(donor), n_cells = n(), .groups = "drop")
+mut_labels <- MUT_COLS %>% setNames(nm = .) %>% vapply(function(g) {
+  r <- mut_counts %>% filter(gene == g)
+  if (nrow(r) == 0) paste0(g, " (0 donors)") else sprintf("%s (%d donors, %s cells)", g, r$n_donors, comma(r$n_cells))
+}, character(1))
+
+p_mut <- mut_long %>% arrange(mutant) %>%
+  ggplot(aes(UMAP_1, UMAP_2, colour = mutant)) +
+  geom_point(size = 0.25, alpha = 0.7) +
+  scale_colour_manual(values = c(`FALSE` = "grey86", `TRUE` = "#E31A1C"),
+                      labels = c(`FALSE` = "Wild type / not called", `TRUE` = "Mutant"), name = NULL) +
+  facet_wrap(~ gene, ncol = 3, labeller = labeller(gene = mut_labels)) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+  labs(title = "Joint embedding by donor mutation status", subtitle = "Donor-level genotype, not cell-level")
+print(p_mut)
+ggsave(file.path(FIG_DIR, "wnn_umap_mutations.png"), p_mut, width = 12, height = 10, dpi = 300)
+```
+
+# Session info
+
+```{r session}
+sessionInfo()
+```

@@ -1,0 +1,569 @@
+---
+title: "Genotype, donor, batch or cell type: influence on the stem/progenitor embedding without clusters"
+subtitle: "Follow-up to scripts 50 / 50.3 (report_261009); kNN neighbourhoods, donor-level permutation tests and order-free variance partitioning on script 44's Harmony embedding"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  # Script 44's Harmony/UMAP object: read for its "harmony" and "pca"
+  # embeddings and to re-call clusters for the resolution sweep (in memory
+  # only), never modified.
+  sp_cache: "../../results/stem_progenitor_umap/cache"
+  # Script 50's output folder: the cells, UMAP coordinates and metadata come
+  # from here, so this report uses exactly script 50's compartment.
+  r50_dir: "../../results/report_261009"
+  out_dir: "../../results/report_261009_factor_influence"
+  # Embedding dimensions: the same 30 Harmony dimensions script 50 clusters on.
+  n_dims: 30
+  # Neighbourhood sizes. k_main is the one used for the main figures and
+  # tests; the others show that the answer does not hinge on k.
+  # (Seurat's FindNeighbors default is k = 20.)
+  k_values: !r c(15, 30, 50, 100)
+  k_main: 30
+  # Permutations for the donor-level tests (section 3) and for the NMI
+  # chance level in the resolution sweep (section 6).
+  n_perm: 1000
+  n_perm_sweep: 50
+  # Variance partitioning (section 5): mixed models are fitted on a random
+  # subsample of this many cells, so 60 fits (30 dims x 2 embeddings) stay
+  # within minutes. Variance components are stable at this size.
+  vp_cells: 20000
+  # Resolution sweep (section 6): the resolutions compared. 0.8 is script
+  # 50's, 0.3 was script 40's. A cluster is "single-donor" when one donor
+  # makes up at least donor_dominant of it (same rule as script 50.3).
+  resolutions: !r c(0.1, 0.2, 0.3, 0.5, 0.8, 1.2, 1.6, 2.0)
+  donor_dominant: 0.5
+  # TRUE recomputes the cached resolution sweep and mixed models even when
+  # their settings have not changed.
+  rebuild: FALSE
+---
+
+```{r setup, include=FALSE}
+# Same conventions as scripts 50 / 50.x: every figure is a PNG in the HTML
+# and a PDF in the shared figure folder, here with the prefix "50.4_".
+PDF_DIR <- "../../results/figures/pdfs"
+dir.create(PDF_DIR, recursive = TRUE, showWarnings = FALSE)
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 7, dev = c("png", "pdf"), dpi = 150,
+                      fig.path = file.path(PDF_DIR, "50.4_"))
+
+# Packages: Seurat to read the cached object and re-call clusters, the
+# tidyverse pieces and patchwork for everything else. Two more, checked up
+# front so the render fails here rather than halfway:
+# - RANN: exact k-nearest-neighbour search (a Seurat dependency);
+# - lme4: the mixed models of the variance partitioning (section 5).
+for (p in c("RANN", "lme4")) if (!requireNamespace(p, quietly = TRUE)) stop("Package ", p, " is not installed")
+suppressPackageStartupMessages({
+  library(Seurat); library(SeuratObject)
+  library(dplyr); library(tidyr); library(tibble); library(purrr); library(stringr)
+  library(ggplot2); library(scales); library(patchwork); library(ggrepel)
+})
+set.seed(1234)
+theme_set(theme_bw(base_size = 12))
+
+# This report's own output folders (scripts 44 / 50 folders are only read).
+OUT_DIR <- params$out_dir; CACHE_DIR <- file.path(OUT_DIR, "cache"); TAB_DIR <- file.path(OUT_DIR, "tables")
+for (d in c(OUT_DIR, CACHE_DIR, TAB_DIR)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+# Shared bespoke cell type palette (Stromal = grey25) and check_palette(),
+# sourced as in scripts 50 / 50.x.
+source("../lab_archives/7.Benchmarking-cell_type_annotation/00.celltype_palette.R")
+
+# Genotype and run colours as in scripts 40 / 50; factor and embedding
+# colours as in script 50.3 so the two reports read alike.
+run_cols  <- setNames(RColorBrewer::brewer.pal(6, "Dark2"), paste0("LK", 1:6))
+geno_cols <- c(Normal = "#2171B5", TP53 = "#B2182B", FLT3 = "#E08214", `KRAS/NRAS` = "#7B3294", Other = "grey50")
+fac_cols  <- c(`cell type` = "#1B7837", donor = "#7B3294", genotype = "#B2182B", run = "#E08214", `AML vs normal` = "#2171B5")
+emb_cols  <- c(Harmony = "#08306B", `uncorrected PCA` = "#9ECAE1")
+
+# Draws points in random order so no group is systematically painted on top.
+shuffle_rows <- function(d) d[sample.int(nrow(d)), , drop = FALSE]
+```
+
+# Aim
+
+Script 50.3 asked whether the stem/progenitor clusters follow genotype, donor, batch or
+cell type. Its cluster-based answers (agreement with the cluster labels, single-donor
+clusters) change with the clustering resolution. This report answers the same question
+**without choosing a resolution**:
+
+1. **kNN neighbourhoods.** For every cell, take its k nearest neighbours in the Harmony
+   embedding (the space that both the clusters and the UMAP are built from). Then ask
+   how much more often those neighbours share the cell's donor, run, genotype or cell
+   type than chance. The only setting left is k, and the answer is shown for several.
+   The UMAP coordinates themselves are not used for any statistic, because UMAP
+   distorts distances.
+2. **Beyond donor.** Each donor has one genotype and one run, so neighbours from the
+   same patient share both automatically. Genotype, run and cell type are therefore
+   also scored on **neighbours from other donors only**: the direct test for states
+   shared between patients.
+3. **Donor-level tests.** 55,000 cells from 19 patients are not 55,000 replicates.
+   Genotype, AML-vs-normal and run are tested by shuffling the labels **between donors**.
+4. **Order-free variance partitioning.** A mixed model with cell type, genotype, run and
+   donor as random effects, in place of script 50.3's sequential decomposition, whose
+   result depends on the order the factors are added in.
+5. **Resolution sweep.** Script 50.3's cluster-based measures recomputed at
+   resolutions `r paste(params$resolutions, collapse = ", ")`, to show which of them
+   depend on the resolution and which do not.
+
+All of it is run on the Harmony embedding and on the uncorrected PCA. Script 44 ran
+Harmony on run, so batch can only be judged against the PCA.
+
+# Conclusions
+
+*To be filled in once the figures have been reviewed.*
+
+# 1. Cells and embeddings
+
+```{r load-cells}
+# Script 50's per-cell table: UMAP coordinates (for display only) and the
+# cohort metadata. Read, not re-derived, so the cells are exactly script 50's.
+um <- read.csv(file.path(params$r50_dir, "tables", "stem_progenitor_umap_cells.csv"), stringsAsFactors = FALSE)
+dm <- readRDS(file.path(params$r50_dir, "cache", "cohort_donor_meta.rds"))
+stopifnot(!any(is.na(um[, c("sp_cluster", "donor", "run", "genotype_group", "category", "celltype")])))
+
+# Factor levels: donors in script 50's oncoprint order, genotype and run in
+# the colour order, cell types in palette order. "AML vs normal" is the
+# donor's sample category.
+um <- um %>%
+  mutate(sp_cluster = as.character(sp_cluster),
+         donor = factor(donor, levels = intersect(dm$donor_order, unique(donor))),
+         genotype_group = factor(genotype_group, levels = intersect(names(geno_cols), unique(genotype_group))),
+         run = factor(run, levels = intersect(names(run_cols), unique(run))),
+         aml_vs_normal = factor(ifelse(category == "Normal", "Normal", "AML"), levels = c("Normal", "AML")),
+         celltype = factor(celltype, levels = intersect(celltype_order, unique(celltype))))
+celltype_cols <- check_palette(as.character(um$celltype))
+
+# Each donor must have one run and one genotype: the "beyond donor" scores
+# and the donor-level permutations below rely on it.
+nest <- um %>% group_by(donor) %>% summarise(runs = n_distinct(run), genotypes = n_distinct(genotype_group), .groups = "drop")
+if (any(nest$runs > 1 | nest$genotypes > 1)) stop("A donor spans more than one run or genotype group; the donor-level tests assume it does not")
+
+cat(sprintf("Stem/progenitor compartment (script 50): %s cells, %d donors (%d normal, %d AML), %d runs\n",
+            comma(nrow(um)), n_distinct(um$donor), sum(dm$donor_meta$category == "Normal"),
+            sum(dm$donor_meta$category == "Cancer"), n_distinct(um$run)))
+```
+
+```{r load-object}
+# Script 44's object: the Harmony embedding and the uncorrected PCA, and a
+# resolution sweep of clusters on the same graph script 50 used
+# (FindNeighbors on the first n_dims Harmony dimensions, then FindClusters
+# per resolution; in memory only, script 44's cache is not touched). The
+# sweep is cached in this report's folder with the settings it came from,
+# and recomputed when they change. The 767 MB object is freed straight after.
+obj <- readRDS(file.path(params$sp_cache, "stem_progenitor_harmony.rds"))
+missing_red <- setdiff(c("harmony", "pca"), Reductions(obj))
+if (length(missing_red) > 0) stop("Script 44's object lacks reduction(s): ", paste(missing_red, collapse = ", "))
+stopifnot(all(um$cell %in% colnames(obj)))
+EMB <- list(Harmony = Embeddings(obj, "harmony")[um$cell, seq_len(params$n_dims)],
+            `uncorrected PCA` = Embeddings(obj, "pca")[um$cell, seq_len(params$n_dims)])
+
+SWEEP_PATH <- file.path(CACHE_DIR, "resolution_sweep.rds")
+sweep_key <- list(resolutions = params$resolutions, n_dims = params$n_dims, n_cells = nrow(um))
+sweep_stale <- params$rebuild || !file.exists(SWEEP_PATH) || !identical(attr(readRDS(SWEEP_PATH), "key"), sweep_key)
+if (sweep_stale) {
+  obj <- FindNeighbors(obj, reduction = "harmony", dims = 1:params$n_dims, verbose = FALSE)
+  # A plain loop, so the object is modified in place rather than copied
+  # once per resolution.
+  sweep <- list()
+  for (r in params$resolutions) {
+    obj <- FindClusters(obj, resolution = r, verbose = FALSE)
+    sweep[[as.character(r)]] <- as.character(obj$seurat_clusters[um$cell])
+  }
+  sweep <- as_tibble(sweep)
+  attr(sweep, "key") <- sweep_key
+  saveRDS(sweep, SWEEP_PATH)
+}
+sweep <- readRDS(SWEEP_PATH)
+rm(obj); invisible(gc(verbose = FALSE))
+```
+
+# 2. kNN neighbourhoods
+
+How the score works: for a cell, *observed* is the fraction of its k neighbours that
+share its label, and *expected* is the same fraction under random labelling (the
+label's share of the cells). The **segregation score** is
+(observed − expected) / (1 − expected): **0 = neighbours are no more alike than
+chance, 1 = every neighbour shares the label**. Unlike a plain ratio, it does not grow
+with the number of labels, so donor (19 levels) and genotype (5) can be compared. Each
+donor gets one score, pooled over its cells, and the cohort score is the mean over
+donors, so the largest donors do not dominate.
+
+For the **other-donor** version, a cell's neighbours from its own donor are dropped.
+Expected is then the label's share among all cells of the other donors.
+
+```{r knn}
+# Exact kNN search in each embedding, k_max + 1 neighbours with the cell
+# itself dropped; every smaller k is the first k columns of the same result.
+k_max <- max(params$k_values)
+NN <- map(EMB, function(E) {
+  nn <- RANN::nn2(E, k = k_max + 1)$nn.idx
+  # The first neighbour is the cell itself, except for exact duplicates.
+  # Those are rare, so drop column 1 and say how often it was not the cell.
+  not_self <- sum(nn[, 1] != seq_len(nrow(nn)))
+  if (not_self > 0) message(not_self, " cells had a duplicate as their first neighbour")
+  nn[, -1, drop = FALSE]
+})
+
+# Integer codes used by the scoring functions: donor index per cell, and
+# cells per donor.
+d_idx <- as.integer(um$donor)
+n_donor <- tabulate(d_idx, nbins = nlevels(um$donor))
+
+# Per-cell counts for one label vector: n = neighbours considered, s = how
+# many of them share the cell's label. other_donor = TRUE drops neighbours
+# from the cell's own donor. (L == lab compares each row with its own cell's
+# label, because R recycles lab down the columns.)
+same_counts <- function(nn, lab, k, other_donor) {
+  idx <- nn[, seq_len(k), drop = FALSE]
+  same <- matrix(lab[idx], ncol = k) == lab
+  if (!other_donor) return(list(n = rep(k, nrow(idx)), s = rowSums(same)))
+  keep <- matrix(d_idx[idx], ncol = k) != d_idx
+  list(n = rowSums(keep), s = rowSums(same & keep))
+}
+# Per-cell expected fraction under random labelling. All neighbours: the
+# label's share of all cells. Other donors: the label's share among the
+# cells of every other donor.
+expected_frac <- function(lab, other_donor) {
+  lab <- as.character(lab); tab <- table(lab)
+  if (!other_donor) return(as.numeric(tab[lab]) / length(lab))
+  ndl <- as.matrix(table(factor(d_idx, levels = seq_along(n_donor)), lab))
+  (as.numeric(tab[lab]) - ndl[cbind(d_idx, match(lab, colnames(ndl)))]) / (length(lab) - n_donor[d_idx])
+}
+# Per-donor score: observed and expected pooled over the donor's cells
+# (weighted by the neighbours each cell contributes), then
+# (obs - exp) / (1 - exp).
+donor_scores <- function(cnt, ex) {
+  tibble(d = d_idx, n = cnt$n, s = cnt$s, ex = ex) %>% group_by(d) %>%
+    summarise(neighbours = sum(n), obs = sum(s) / sum(n), exp = sum(ex * n) / sum(n), .groups = "drop") %>%
+    mutate(score = (obs - exp) / (1 - exp), donor = levels(um$donor)[d]) %>% select(-d)
+}
+
+# Every combination: embedding x k x factor x scope. Donor has no
+# other-donor version (no neighbour from another donor shares the donor).
+FAC <- list(donor = um$donor, `cell type` = um$celltype, genotype = um$genotype_group,
+            run = um$run, `AML vs normal` = um$aml_vs_normal)
+combos <- expand_grid(embedding = names(EMB), k = params$k_values, factor = names(FAC), scope = c("all neighbours", "other donors only")) %>%
+  filter(!(factor == "donor" & scope == "other donors only"))
+knn_donor <- pmap_dfr(combos, function(embedding, k, factor, scope) {
+  od <- scope == "other donors only"
+  lab <- as.character(FAC[[factor]])
+  donor_scores(same_counts(NN[[embedding]], lab, k, od), expected_frac(lab, od)) %>%
+    mutate(embedding = embedding, k = k, factor = factor, scope = scope)
+}) %>% left_join(um %>% distinct(donor = as.character(donor), genotype_group, aml_vs_normal), by = "donor")
+knn_cohort <- knn_donor %>% group_by(embedding, k, factor, scope) %>%
+  summarise(sd = sd(score, na.rm = TRUE), donors = sum(!is.na(score)), score = mean(score, na.rm = TRUE), .groups = "drop")
+write.csv(knn_donor, file.path(TAB_DIR, "knn_segregation_per_donor.csv"), row.names = FALSE)
+write.csv(knn_cohort, file.path(TAB_DIR, "knn_segregation_cohort.csv"), row.names = FALSE)
+```
+
+```{r knn-main, fig.height=7, fig.width=13}
+# Main figure, Harmony, k = k_main: one bar per factor and scope (cohort
+# score = mean over donors), each donor as a point coloured by genotype, so
+# the spread between patients is visible. Factors sorted by the
+# all-neighbours score. Left: all neighbours (donor's own structure
+# included). Right: other donors only (shared between patients).
+main <- knn_donor %>% filter(embedding == "Harmony", k == params$k_main)
+fac_order <- knn_cohort %>% filter(embedding == "Harmony", k == params$k_main, scope == "all neighbours") %>% arrange(score) %>% pull(factor)
+main_cohort <- knn_cohort %>% filter(embedding == "Harmony", k == params$k_main)
+ggplot(main %>% mutate(factor = factor(factor, levels = fac_order)), aes(x = score, y = factor)) +
+  geom_col(data = main_cohort %>% mutate(factor = factor(factor, levels = fac_order)), aes(fill = factor), width = 0.7, alpha = 0.85) +
+  geom_jitter(aes(colour = genotype_group), height = 0.15, width = 0, size = 1.8, alpha = 0.9) +
+  geom_text(data = main_cohort %>% mutate(factor = factor(factor, levels = fac_order)), aes(label = sprintf("%.2f", score)),
+            x = 1.02, hjust = 0, size = 3.8) +
+  geom_vline(xintercept = 0, colour = "grey40") +
+  facet_wrap(~ scope) +
+  scale_fill_manual(values = fac_cols, guide = "none") + scale_colour_manual(values = geno_cols, name = "donor genotype") +
+  scale_x_continuous(limits = c(min(0, min(main$score, na.rm = TRUE)), 1.15), breaks = seq(0, 1, 0.25)) +
+  labs(x = "segregation score (0 = chance, 1 = every neighbour shares the label)", y = NULL,
+       title = sprintf("How much each factor organises a cell's %d nearest neighbours (Harmony)", params$k_main),
+       subtitle = "bar = mean over donors; points = donors. Right panel: neighbours from the cell's own donor removed") +
+  theme(panel.grid.major.y = element_blank(), legend.position = "top")
+```
+
+```{r knn-k, fig.height=5, fig.width=13}
+# Does the answer depend on k? Cohort score against k, one line per factor,
+# solid = Harmony, dashed = uncorrected PCA, one panel per scope.
+ggplot(knn_cohort, aes(k, score, colour = factor, linetype = embedding)) + geom_line(linewidth = 0.9) + geom_point(size = 1.8) +
+  facet_wrap(~ scope) + scale_colour_manual(values = fac_cols, name = NULL) +
+  scale_linetype_manual(values = c(Harmony = "solid", `uncorrected PCA` = "dashed"), name = NULL) +
+  scale_x_continuous(breaks = params$k_values) +
+  labs(x = "k (neighbours per cell)", y = "segregation score (mean over donors)",
+       title = "Robustness to the neighbourhood size") +
+  theme(legend.position = "top")
+```
+
+```{r knn-embeddings, fig.height=6, fig.width=12}
+# Harmony against uncorrected PCA at k_main, side by side per factor and
+# scope: a factor that drops after Harmony was (partly) batch-like
+# structure Harmony removed. Run should drop by construction.
+ggplot(knn_cohort %>% filter(k == params$k_main) %>% mutate(factor = factor(factor, levels = fac_order),
+                                                           embedding = factor(embedding, levels = names(emb_cols))),
+       aes(x = score, y = factor, fill = embedding)) +
+  geom_col(position = position_dodge2(width = 0.8, reverse = TRUE), width = 0.75) +
+  geom_text(aes(label = sprintf("%.2f", score)), position = position_dodge2(width = 0.75, reverse = TRUE), hjust = -0.15, size = 3.5) +
+  facet_wrap(~ scope) + scale_fill_manual(values = emb_cols, name = NULL) +
+  scale_x_continuous(limits = c(min(0, min(knn_cohort$score)), 1.1), breaks = seq(0, 1, 0.25)) +
+  labs(x = "segregation score", y = NULL, title = sprintf("Before and after Harmony (k = %d)", params$k_main)) +
+  theme(panel.grid.major.y = element_blank(), legend.position = "top")
+```
+
+## Per cell, on the UMAP
+
+```{r knn-umap, fig.height=7, fig.width=15}
+# Two per-cell maps (Harmony, k = k_main), drawn on script 50's UMAP for
+# display only. Left: fraction of a cell's neighbours from its own donor
+# (1 = a donor-private neighbourhood) - the resolution-free counterpart of
+# script 50.3's single-donor clusters. Right: genotype sharing between
+# patients - among neighbours from other donors, the fraction with the
+# cell's genotype minus the fraction expected by chance (> 0 = the cell
+# sits among other patients of its own genotype; grey = no neighbour from
+# another donor).
+k <- params$k_main
+cnt_donor <- same_counts(NN$Harmony, as.character(um$donor), k, other_donor = FALSE)
+cnt_geno  <- same_counts(NN$Harmony, as.character(um$genotype_group), k, other_donor = TRUE)
+exp_geno  <- expected_frac(um$genotype_group, other_donor = TRUE)
+cellmap <- um %>% transmute(UMAP1, UMAP2, own_donor = cnt_donor$s / k,
+                            geno_share = ifelse(cnt_geno$n > 0, cnt_geno$s / cnt_geno$n - exp_geno, NA_real_))
+write.csv(um %>% select(cell) %>% bind_cols(cellmap %>% select(own_donor, geno_share)),
+          file.path(TAB_DIR, "knn_per_cell_harmony.csv"), row.names = FALSE)
+cat(sprintf("Cells whose %d neighbours are all from their own donor: %.1f%%; median own-donor fraction %.2f\n",
+            k, 100 * mean(cellmap$own_donor == 1), median(cellmap$own_donor)))
+p_own <- ggplot(cellmap %>% arrange(own_donor), aes(UMAP1, UMAP2, colour = own_donor)) + geom_point(size = 0.15) +
+  scale_colour_viridis_c(option = "magma", direction = -1, labels = percent, name = "neighbours from\nown donor") +
+  theme_void(base_size = 12) + labs(title = "How donor-private each neighbourhood is")
+p_geno <- ggplot(cellmap %>% arrange(!is.na(geno_share), abs(geno_share)), aes(UMAP1, UMAP2, colour = geno_share)) + geom_point(size = 0.15) +
+  scale_colour_gradient2(low = "#2166AC", mid = "grey92", high = "#B2182B", midpoint = 0, na.value = "grey80",
+                         limits = c(-1, 1), oob = squish, name = "same genotype,\nother donors\n(minus chance)") +
+  theme_void(base_size = 12) + labs(title = "Genotype shared with other patients")
+p_own + p_geno
+```
+
+# 3. Donor-level tests
+
+The donor-level labels (genotype, AML vs normal, run) are shuffled **between donors**,
+keeping the number of donors per label, and the cohort other-donor score is recomputed
+each time (`r params$n_perm` shuffles, Harmony and PCA, k = `r params$k_main`). The p
+value is the share of shuffles that score at least as high as the real labels. With 19
+donors this is the honest test, and much weaker than any per-cell test.
+
+- **Genotype among AML:** genotype labels shuffled among the AML donors only (normals
+  stay normal), and scored over the AML donors. This asks whether patients with the same
+  mutation share neighbourhoods more than patients with different mutations.
+- **AML vs normal:** the category shuffled among all donors.
+- **Run:** run labels shuffled among all donors. Run is confounded with genotype here
+  (section 1 of 50.3), so a run effect and a genotype effect can mimic each other.
+
+```{r perm-tests}
+# Donor x donor neighbour counts: C[a, b] = how many of donor a's cells'
+# k_main neighbours are cells of donor b; the diagonal (own donor) is set to
+# 0 for the other-donor score. For a label that is constant within a donor,
+# a donor's pooled other-donor score depends only on this matrix and the
+# cells per donor, so each shuffle costs a 19 x 19 calculation. It gives the
+# same score as donor_scores() in section 2.
+nn_counts <- function(nn, k) {
+  idx <- nn[, seq_len(k), drop = FALSE]
+  lv <- seq_along(n_donor)
+  C <- unclass(table(factor(rep(d_idx, k), levels = lv), factor(d_idx[as.vector(idx)], levels = lv)))
+  diag(C) <- 0
+  C
+}
+# One test: donor-level label vector lab_d (one entry per donor, in donor
+# level order), the donors whose labels are shuffled (perm_set) and the
+# donors whose scores are averaged (score_set, indices).
+perm_test <- function(nn, lab_d, perm_set, score_set, k, n_perm) {
+  C <- nn_counts(nn, k); n_nb <- rowSums(C); N <- sum(n_donor)
+  stat <- function(ld) {
+    ld <- as.character(ld)
+    obs <- rowSums(C * outer(ld, ld, "==")) / n_nb
+    n_lab <- tapply(n_donor, ld, sum)[ld]
+    ex <- (n_lab - n_donor) / (N - n_donor)
+    mean(((obs - ex) / (1 - ex))[score_set], na.rm = TRUE)
+  }
+  obs <- stat(lab_d)
+  null <- replicate(n_perm, { ld <- lab_d; ld[perm_set] <- sample(ld[perm_set]); stat(ld) })
+  list(obs = obs, null = null, p = (1 + sum(null >= obs)) / (n_perm + 1))
+}
+donor_tbl <- um %>% distinct(donor, genotype_group, run, aml_vs_normal) %>% arrange(donor)
+stopifnot(identical(as.character(donor_tbl$donor), levels(um$donor)))
+aml <- which(donor_tbl$aml_vs_normal == "AML")
+TESTS <- list(`genotype among AML` = list(lab = donor_tbl$genotype_group, perm = aml, score = aml),
+              `AML vs normal`      = list(lab = donor_tbl$aml_vs_normal, perm = seq_len(nrow(donor_tbl)), score = seq_len(nrow(donor_tbl))),
+              run                  = list(lab = donor_tbl$run, perm = seq_len(nrow(donor_tbl)), score = seq_len(nrow(donor_tbl))))
+set.seed(1234)
+perm <- map(names(EMB), function(e) map(TESTS, function(t)
+  perm_test(NN[[e]], t$lab, t$perm, t$score, params$k_main, params$n_perm))) %>% setNames(names(EMB))
+perm_tbl <- map_dfr(names(perm), function(e) map_dfr(names(perm[[e]]), function(t)
+  tibble(embedding = e, test = t, observed = perm[[e]][[t]]$obs, null_mean = mean(perm[[e]][[t]]$null),
+         null_95 = quantile(perm[[e]][[t]]$null, 0.95), p = perm[[e]][[t]]$p)))
+# Check: with the real labels, the fast matrix version must reproduce the
+# section 2 score (genotype, other donors only, averaged over AML donors).
+sec2 <- knn_donor %>% filter(embedding == "Harmony", k == params$k_main, factor == "genotype", scope == "other donors only", aml_vs_normal == "AML")
+stopifnot(isTRUE(all.equal(perm$Harmony$`genotype among AML`$obs, mean(sec2$score, na.rm = TRUE))))
+write.csv(perm_tbl, file.path(TAB_DIR, "donor_level_permutation_tests.csv"), row.names = FALSE)
+knitr::kable(perm_tbl %>% mutate(across(c(observed, null_mean, null_95), ~ round(.x, 3)), p = signif(p, 2)),
+             caption = sprintf("Donor-level permutation tests on the other-donor segregation score (k = %d, %d shuffles)", params$k_main, params$n_perm))
+```
+
+```{r perm-plot, fig.height=6, fig.width=13}
+# Null distributions (shuffled labels) with the real score as a red line,
+# one panel per test and embedding.
+null_df <- map_dfr(names(perm), function(e) map_dfr(names(perm[[e]]), function(t)
+  tibble(embedding = e, test = t, null = perm[[e]][[t]]$null)))
+ggplot(null_df, aes(null)) + geom_histogram(bins = 40, fill = "grey70", colour = "white") +
+  geom_vline(data = perm_tbl, aes(xintercept = observed), colour = "#B2182B", linewidth = 1) +
+  geom_text(data = perm_tbl, aes(x = observed, y = Inf, label = sprintf("p = %s", signif(p, 2))), vjust = 1.5, hjust = -0.1, colour = "#B2182B") +
+  facet_grid(embedding ~ test, scales = "free_x") +
+  labs(x = "other-donor segregation score under shuffled donor labels", y = "shuffles",
+       title = "Is the real labelling more organised than a random assignment of labels to donors?")
+```
+
+```{r perm-donors, fig.height=5, fig.width=11}
+# The genotype test per donor (Harmony, k = k_main): each AML donor's
+# other-donor genotype score, grouped by genotype. A genotype whose donors
+# all sit above 0 shares neighbourhoods across patients; one with donors
+# around 0 does not.
+ggplot(knn_donor %>% filter(embedding == "Harmony", k == params$k_main, factor == "genotype", scope == "other donors only"),
+       aes(x = genotype_group, y = score, colour = genotype_group)) +
+  geom_hline(yintercept = 0, colour = "grey40") +
+  geom_point(size = 3) + geom_text_repel(aes(label = donor), size = 3, colour = "grey20") +
+  scale_colour_manual(values = geno_cols, guide = "none") +
+  labs(x = NULL, y = "other-donor genotype score", title = "Genotype sharing with other patients, per donor (Harmony)",
+       subtitle = "0 = the donor's cells have no more neighbours of their own genotype among other patients than chance")
+```
+
+# 4. What drives the donor-private neighbourhoods?
+
+```{r own-donor-celltype, fig.height=5, fig.width=11}
+# Fraction of neighbours from the cell's own donor (Harmony, k = k_main),
+# per broad cell type: are some progenitor states more patient-specific
+# than others? Box = cells; dots = donor medians.
+ct_own <- um %>% transmute(celltype, donor, own_donor = cellmap$own_donor)
+ggplot(ct_own, aes(x = celltype, y = own_donor, fill = celltype)) +
+  geom_boxplot(outlier.shape = NA, alpha = 0.6) +
+  geom_point(data = ct_own %>% group_by(celltype, donor) %>% summarise(own_donor = median(own_donor), n = n(), .groups = "drop") %>% filter(n >= 20),
+             position = position_jitter(width = 0.15, height = 0), size = 1.2, colour = "grey20") +
+  scale_fill_manual(values = celltype_cols, guide = "none") + scale_y_continuous(labels = percent) +
+  labs(x = NULL, y = "neighbours from own donor", title = "Donor-privacy of neighbourhoods by cell type (Harmony)",
+       subtitle = "box = cells; points = donor medians (donors with >= 20 cells of that type)") +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+```
+
+# 5. Order-free variance partitioning
+
+```{r variance-partition}
+# One linear mixed model per embedding dimension, on a random subsample of
+# vp_cells cells: dim ~ (1|cell type) + (1|genotype) + (1|run) + (1|donor).
+# Donor labels are unique, so lme4 treats donor as nested in genotype and
+# run automatically. Each factor's share = its variance component / total
+# (including the residual), averaged over dimensions weighted by each
+# dimension's variance - the same weighting as script 50.3. All terms are
+# fitted together, so the result does not depend on an order. Genotype rests
+# on 5 levels and run on 6, so those two components are imprecise. Cached.
+VP_PATH <- file.path(CACHE_DIR, "variance_partition.rds")
+vp_key <- list(vp_cells = params$vp_cells, n_dims = params$n_dims, n_cells = nrow(um))
+vp_stale <- params$rebuild || !file.exists(VP_PATH) || !identical(attr(readRDS(VP_PATH), "key"), vp_key)
+if (vp_stale) {
+  set.seed(1234)
+  sub <- sort(sample.int(nrow(um), min(params$vp_cells, nrow(um))))
+  md_sub <- um[sub, c("celltype", "genotype_group", "run", "donor")]
+  vp <- map_dfr(names(EMB), function(e) map_dfr(seq_len(params$n_dims), function(j) {
+    d <- md_sub %>% mutate(y = EMB[[e]][sub, j])
+    fit <- suppressMessages(suppressWarnings(lme4::lmer(y ~ 1 + (1 | celltype) + (1 | genotype_group) + (1 | run) + (1 | donor),
+                                                        data = d, REML = TRUE, control = lme4::lmerControl(calc.derivs = FALSE))))
+    vc <- as.data.frame(lme4::VarCorr(fit))
+    tibble(embedding = e, dim = j, dim_var = var(EMB[[e]][, j]), term = vc$grp, vcov = vc$vcov, singular = lme4::isSingular(fit))
+  }))
+  attr(vp, "key") <- vp_key
+  saveRDS(vp, VP_PATH)
+}
+vp <- readRDS(VP_PATH)
+vp_sum <- vp %>% group_by(embedding, dim) %>% mutate(share = vcov / sum(vcov)) %>% ungroup() %>%
+  mutate(term = recode(term, celltype = "cell type", genotype_group = "genotype", Residual = "residual")) %>%
+  group_by(embedding, term) %>% summarise(share = sum(share * dim_var) / sum(dim_var), .groups = "drop")
+write.csv(vp_sum, file.path(TAB_DIR, "variance_partition_mixed_model.csv"), row.names = FALSE)
+cat(sprintf("Singular fits (a component estimated at 0): %d of %d\n", sum(distinct(vp, embedding, dim, singular)$singular), n_distinct(paste(vp$embedding, vp$dim))))
+knitr::kable(vp_sum %>% pivot_wider(names_from = embedding, values_from = share) %>% mutate(across(where(is.numeric), ~ percent(.x, accuracy = 0.1))),
+             caption = sprintf("Share of embedding variance per factor, all factors fitted together (%s cells)", comma(params$vp_cells)))
+```
+
+```{r variance-partition-plot, fig.height=5, fig.width=11}
+# Same layout as script 50.3's "which factors matter most": one row per
+# factor sorted by the Harmony value, Harmony (dark) and PCA (light) side by
+# side. The residual is left out of the bars (it is in the table above).
+vp_plot <- vp_sum %>% filter(term != "residual") %>% mutate(embedding = factor(embedding, levels = names(emb_cols)))
+vp_order <- vp_plot %>% filter(embedding == "Harmony") %>% arrange(share) %>% pull(term)
+ggplot(vp_plot %>% mutate(term = factor(term, levels = vp_order)), aes(x = share, y = term, fill = embedding)) +
+  geom_col(position = position_dodge2(width = 0.8, reverse = TRUE), width = 0.75) +
+  geom_text(aes(label = percent(share, accuracy = 0.1)), position = position_dodge2(width = 0.75, reverse = TRUE), hjust = -0.1, size = 3.8) +
+  scale_fill_manual(values = emb_cols, name = NULL) +
+  scale_x_continuous(labels = percent, limits = c(0, max(vp_plot$share) * 1.2), expand = c(0, 0)) +
+  labs(x = "share of embedding variance (all factors fitted together)", y = NULL,
+       title = "Which factors matter most: mixed-model variance partitioning",
+       subtitle = "donor = patient identity beyond its genotype and run; genotype and run rest on 5 and 6 levels") +
+  theme(legend.position = "top", panel.grid.major.y = element_blank())
+```
+
+# 6. Resolution sweep
+
+```{r resolution-sweep}
+# Script 50.3's cluster-based measures at every resolution: number of
+# clusters, NMI with each factor minus its permutation chance level, and
+# the share of cells in single-donor clusters (top donor >= donor_dominant).
+ent <- function(x) { p <- table(x) / length(x); -sum(p * log(p)) }
+nmi <- function(a, b) {
+  t <- table(a, b); pab <- t / sum(t); pa <- rowSums(pab); pb <- colSums(pab)
+  mi <- sum(pab * log(pab / outer(pa, pb)), na.rm = TRUE)
+  mi / sqrt(ent(a) * ent(b))
+}
+set.seed(1234)
+sweep_tbl <- map_dfr(names(sweep), function(r) {
+  cl <- sweep[[r]]
+  single <- tibble(cl = cl, donor = um$donor) %>% count(cl, donor) %>% group_by(cl) %>%
+    summarise(top = max(n) / sum(n), n = sum(n), .groups = "drop")
+  map_dfr(setdiff(names(FAC), "AML vs normal"), function(f) {
+    lab <- as.character(FAC[[f]])
+    tibble(factor = f, NMI_above_chance = nmi(cl, lab) - mean(replicate(params$n_perm_sweep, nmi(cl, sample(lab)))))
+  }) %>% mutate(resolution = as.numeric(r), clusters = n_distinct(cl),
+                pct_single_donor = 100 * sum(single$n[single$top >= params$donor_dominant]) / length(cl))
+})
+write.csv(sweep_tbl, file.path(TAB_DIR, "resolution_sweep.csv"), row.names = FALSE)
+
+# Check that the sweep reproduces script 50's clusters at 0.8 (adjusted Rand
+# index; 1 = identical partitions). A value well below 1 means the graph
+# here differs from the one script 50 clustered on.
+ari <- function(a, b) {
+  t <- table(a, b); c2 <- function(x) sum(choose(x, 2))
+  idx <- c2(t); ea <- c2(rowSums(t)); eb <- c2(colSums(t)); N <- choose(sum(t), 2)
+  (idx - ea * eb / N) / ((ea + eb) / 2 - ea * eb / N)
+}
+if ("0.8" %in% names(sweep)) cat(sprintf("Agreement with script 50's resolution-0.8 clusters: ARI = %.3f\n", ari(sweep[["0.8"]], um$sp_cluster)))
+knitr::kable(sweep_tbl %>% select(resolution, clusters, factor, NMI_above_chance, pct_single_donor) %>%
+               pivot_wider(names_from = factor, values_from = NMI_above_chance) %>% mutate(across(where(is.double), ~ round(.x, 3))),
+             caption = "Resolution sweep: clusters, NMI above chance per factor, and % of cells in single-donor clusters")
+```
+
+```{r resolution-sweep-plot, fig.height=5, fig.width=14}
+# Left: NMI above chance against resolution, one line per factor. If the
+# lines do not cross, the ranking of the factors does not depend on the
+# resolution. Right: % of cells in single-donor clusters against
+# resolution, with the number of clusters at each point. Dashed lines mark
+# script 40's 0.3 and script 50's 0.8.
+p_nmi <- ggplot(sweep_tbl, aes(resolution, NMI_above_chance, colour = factor)) + geom_line(linewidth = 0.9) + geom_point(size = 2) +
+  geom_vline(xintercept = c(0.3, 0.8), linetype = "dashed", colour = "grey50") +
+  scale_colour_manual(values = fac_cols, name = NULL) +
+  labs(x = "clustering resolution", y = "NMI with the clusters, above chance", title = "Agreement of each factor with the clusters") +
+  theme(legend.position = "top")
+p_single <- sweep_tbl %>% distinct(resolution, clusters, pct_single_donor) %>%
+  ggplot(aes(resolution, pct_single_donor)) + geom_line(linewidth = 0.9, colour = "grey30") + geom_point(size = 2, colour = "grey30") +
+  geom_text(aes(label = clusters), vjust = -1, size = 3.5) +
+  geom_vline(xintercept = c(0.3, 0.8), linetype = "dashed", colour = "grey50") +
+  scale_y_continuous(limits = c(0, 100)) +
+  labs(x = "clustering resolution", y = "% of cells in single-donor clusters",
+       title = "Single-donor clusters depend on resolution", subtitle = "numbers = clusters at that resolution")
+p_nmi + p_single
+```

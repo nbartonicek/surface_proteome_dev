@@ -1,0 +1,686 @@
+---
+title: "Naming vireo donors from clinical NGS genotype VCFs"
+subtitle: "`r params$sample_name` - filtered vs unfiltered call sets"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  run_id: "260528_VH01624_464_222K7VKNX"
+  sample_name: "LK2-GEX"
+  sample_short: "LK2"
+  out_dir: "../../results/vcf_demux_validation"
+  results_nf: "../../results_nf"
+  existing_geno: "../../results/genotype_demux"
+  donors_in_pool: !r c("HBDN498-TP53", "APOP576-TP53", "HBDN376-TP53", "normal-01")
+  donor_no_vcf: "normal-01"
+  min_dp_cells: 10
+  min_shared_sites: 20
+  # Metric driving the headline heatmap and the donor assignment. Either
+  # "concordance" (share of shared sites called identically - bounded 0-1 and
+  # the more intuitive of the two) or "correlation" (Pearson r on alt-allele
+  # dosage). Whichever is not chosen is still plotted, as a cross-check.
+  match_metric: "concordance"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 9, dpi = 130)
+
+suppressPackageStartupMessages({
+  library(data.table)
+  library(ggplot2)
+  library(knitr)
+  library(Matrix)
+  library(scales)
+})
+
+# Locate bcftools once, up front. This report shells out to it for every VCF
+# it reads, and r_env does not ship it - so relying on the caller's PATH makes
+# rendering die deep inside a chunk with an opaque "error in running command"
+# rather than saying what is actually wrong.
+BCFTOOLS <- unname(Sys.which("bcftools"))
+if (!nzchar(BCFTOOLS)) {
+  for (cand in c("/home/nbartonicek/miniconda3/envs/mamba/envs/cellsnp_env/bin/bcftools",
+                 "/home/nbartonicek/miniconda3/envs/crossmap/bin/bcftools")) {
+    if (file.exists(cand)) { BCFTOOLS <- cand; break }
+  }
+}
+if (!nzchar(BCFTOOLS)) {
+  stop("bcftools not found on PATH or in the usual conda envs.\n",
+       "Render with cellsnp_env's bin prepended, e.g.\n",
+       "  PATH=/home/nbartonicek/miniconda3/envs/mamba/envs/cellsnp_env/bin:$PATH \\\n",
+       "    Rscript -e 'rmarkdown::render(\"31d.vcf_demux_report.Rmd\")'")
+}
+
+OUT        <- params$out_dir
+PREP_DIR   <- file.path(OUT, "01_vcf_prep")
+DONOR_DIR  <- file.path(OUT, "02_donor_vcf")
+VIREO_DIR  <- file.path(OUT, "04_vireo")
+TABLES     <- file.path(OUT, "tables")
+FIGURES    <- file.path(OUT, "figures")
+dir.create(FIGURES, recursive = TRUE, showWarnings = FALSE)
+
+GENO_DIR   <- file.path(params$existing_geno, params$run_id, params$sample_name)
+CELLSNP    <- file.path(GENO_DIR, "cellsnp")
+# 31c2, if it was run, supersedes the original cellSNP output.
+if (file.exists(file.path(OUT, "03_cellsnp", "cellSNP.base.vcf.gz"))) {
+  CELLSNP <- file.path(OUT, "03_cellsnp")
+}
+GT_DONORS  <- file.path(GENO_DIR, "vireo", "GT_donors.vireo.vcf.gz")
+VIREO_FREE <- file.path(GENO_DIR, "vireo", "donor_ids.tsv")
+
+TRUTH_CELLS <- file.path(
+  params$results_nf, params$run_id, "06_demux_comparison", params$sample_name,
+  "tables",
+  "cell_metadata_HTO_vireo_combined_positive_quantile_0.99_with_sample_name_unfiltered.csv")
+
+# Bespoke palette is for cell types; donors here get a plain qualitative set.
+DONOR_COLS <- c("#4C72B0", "#DD8452", "#55A868", "#C44E52", "#8172B3", "#937860")
+
+# Read a VCF's genotypes as a long table via bcftools.
+read_gt <- function(path, fmt = "%CHROM\t%POS\t%REF\t%ALT[\t%GT]\n") {
+  if (!file.exists(path)) return(NULL)
+  txt <- suppressWarnings(system2(BCFTOOLS, c("query", "-f", shQuote(fmt), shQuote(path)),
+                                  stdout = TRUE, stderr = FALSE))
+  if (!length(txt)) return(NULL)
+  samples <- system2(BCFTOOLS, c("query", "-l", shQuote(path)), stdout = TRUE)
+  dt <- fread(text = paste(txt, collapse = "\n"), sep = "\t", header = FALSE,
+              colClasses = "character")
+  setnames(dt, c("chrom", "pos", "ref", "alt", samples))
+  dt[, pos := as.integer(pos)]
+  # variable.factor = FALSE matters: melt returns a factor by default, and a
+  # factor's integer storage makes fifelse() further down refuse to combine
+  # the donor id with character labels.
+  melt(dt, id.vars = c("chrom", "pos", "ref", "alt"),
+       variable.name = "donor", value.name = "gt", variable.factor = FALSE)
+}
+
+# Genotype string -> alt-allele dosage. Anything unparseable becomes NA, so
+# it drops out of the comparison rather than being scored as a mismatch.
+gt_to_dosage <- function(gt) {
+  gt <- gsub("\\|", "/", gt)
+  fcase(
+    gt %in% c("0/0", "0"),        0L,
+    gt %in% c("0/1", "1/0"),      1L,
+    gt %in% c("1/1", "1"),        2L,
+    default = NA_integer_
+  )
+}
+
+site_key <- function(dt) paste0(dt$chrom, ":", dt$pos, "_", dt$ref, "_", dt$alt)
+
+# Patient VCFs need more care than vireo's GT_donors, because these somatic
+# callers emit a FORMAT/GT that is frequently useless: HBDN498's call sets
+# stamp 0/0 on every single record, and APOP576 uses haploid notation (1,
+# ./1). A GT that never varies carries no information and yields a zero
+# variance - and therefore an NA correlation - so fall back to the variant
+# allele fraction from AD, which is where the germline signal actually lives.
+# Same rule as 31b, kept deliberately identical.
+read_patient_dosage <- function(path) {
+  # Ask only for FORMAT tags this file actually declares. bcftools query
+  # errors out on an undeclared tag, and these call sets differ in what they
+  # carry (HBDN376 ships a dozen PMC* fields, the others just GT/AD/DP).
+  hdr <- suppressWarnings(system2(BCFTOOLS, c("view", "-h", shQuote(path)),
+                                  stdout = TRUE, stderr = FALSE))
+  has_ad <- any(grepl("^##FORMAT=<ID=AD,", hdr))
+  fmt <- if (has_ad) "%CHROM\t%POS\t%REF\t%ALT[\t%GT\t%AD]\n"
+         else        "%CHROM\t%POS\t%REF\t%ALT[\t%GT]\n"
+
+  txt <- suppressWarnings(system2(BCFTOOLS,
+                                  c("query", "-f", shQuote(fmt), shQuote(path)),
+                                  stdout = TRUE, stderr = FALSE))
+  if (!length(txt)) return(NULL)
+  dt <- fread(text = paste(txt, collapse = "\n"), sep = "\t", header = FALSE,
+              colClasses = "character", fill = TRUE)
+  setnames(dt, 1:4, c("chrom", "pos", "ref", "alt"))
+  dt[, pos := as.integer(pos)]
+  dt[, gt := if (ncol(dt) >= 5) dt[[5]] else NA_character_]
+  dt[, ad := if (has_ad && ncol(dt) >= 6) dt[[6]] else NA_character_]
+
+  dos_gt <- gt_to_dosage(dt$gt)
+  gt_informative <- length(unique(na.omit(dos_gt))) > 1L
+
+  vaf <- vapply(strsplit(dt$ad, ","), function(x) {
+    x <- suppressWarnings(as.numeric(x))
+    if (length(x) < 2L || any(is.na(x[1:2])) || sum(x[1:2]) == 0) return(NA_real_)
+    x[2] / sum(x[1:2])
+  }, numeric(1))
+  dos_vaf <- fcase(
+    is.na(vaf),                 NA_integer_,
+    vaf <= 0.10,                0L,
+    vaf >= 0.90,                2L,
+    vaf >= 0.25 & vaf <= 0.75,  1L,
+    default = NA_integer_
+  )
+
+  dt[, dos := if (gt_informative) dos_gt else dos_vaf]
+  dt[, gt_source := if (gt_informative) "FORMAT/GT" else "derived_from_VAF"]
+  dt[, key := site_key(dt)]
+  dt[!is.na(dos), .(key, dos, gt_source)]
+}
+
+fig_path <- function(name) file.path(FIGURES, name)
+```
+
+# Aim
+
+Test whether the clinical/research NGS genotype VCFs can be used to put real
+patient names onto cellSNP/vireo donor clusters, removing the dependency on
+HTO hashing - and quantify how much the answer depends on whether the VCF is
+the **filtered** (somatic-filter-passing) or the **unfiltered** call set.
+
+`r params$sample_short` is the right test case because its donor identities
+are already known independently, from HTOs. Three of its four donors have a
+VCF; the fourth (`r params$donor_no_vcf`) has none and must be resolved by
+elimination. So every VCF-derived assignment can be scored against a known
+answer rather than merely inspected for plausibility.
+
+Patients whose VCFs are present but who are **not** in this pool act as a
+negative control: matching a donor cluster to them should be indistinguishable
+from noise. Without that baseline, a concordance number has no scale.
+
+```{r inputs}
+inputs <- data.table(
+  input = c("cellSNP allele counts", "vireo consensus genotypes",
+            "vireo genotype-free calls", "HTO ground truth", "prepared patient VCFs"),
+  path  = c(CELLSNP, GT_DONORS, VIREO_FREE, TRUTH_CELLS, PREP_DIR)
+)
+inputs[, exists := file.exists(path)]
+kable(inputs, caption = "Inputs. Anything FALSE means an earlier step has not been run.")
+stopifnot(all(inputs$exists[1:4]))
+```
+
+```{r truth-derive, include=FALSE}
+# Ground truth is derived up front, so every figure below can be labelled with
+# the donor identities the HTOs already established. It is presented, with its
+# purity numbers, in the scoring section further down - deriving it here only
+# makes the labels available earlier.
+free <- fread(VIREO_FREE)
+setnames(free, 1, "cell")
+truth <- fread(TRUTH_CELLS)
+bc_col  <- intersect(c("barcode", "cell", "V1"), names(truth))[1]
+hto_col <- intersect(c("sample_name", "hto_donor", "HTO_classification"), names(truth))[1]
+stopifnot(!is.na(bc_col), !is.na(hto_col))
+truth <- truth[, .(cell = get(bc_col), hto = get(hto_col))]
+
+j  <- merge(free[, .(cell, vireo_donor = donor_id)], truth, by = "cell")
+xt <- j[!hto %in% c("Doublet", "Negative", "") & !is.na(hto) &
+        !vireo_donor %in% c("doublet", "unassigned"),
+        .N, by = .(vireo_donor, hto)][order(vireo_donor, -N)]
+truth_map <- xt[, .(hto_truth = hto[1], n_cells = N[1],
+                    purity = N[1] / sum(N)), by = vireo_donor]
+
+# "donor0 / HBDN376-TP53" axis labels for the figures.
+donor_label <- setNames(paste0(truth_map$vireo_donor, "\n", truth_map$hto_truth),
+                        truth_map$vireo_donor)
+```
+
+# What is actually in the VCFs
+
+```{r vcf-characterisation}
+char_f <- file.path(TABLES, "31a_vcf_characterisation.tsv")
+have_char <- file.exists(char_f)
+if (have_char) {
+  char <- fread(char_f)
+  kable(char[, .(study_id, in_LK2, vcf_set, ref_build, has_GT, n_records,
+                 n_snv, n_snv_norm, n_in_1000G_panel, pct_in_1000G_panel)],
+        caption = "Per-VCF characterisation from 31a.")
+} else {
+  cat("31a has not been run - no characterisation table.\n")
+}
+```
+
+The column that matters is `n_in_1000G_panel`: the number of variants that are
+also common germline SNPs. Somatic callers are built to *remove* germline
+variation, which is precisely the signal that separates donors, so a filtered
+somatic call set can be large and still carry almost no donor-discriminating
+information.
+
+```{r fig-vcf-content, fig.height=4}
+if (have_char) {
+  d <- melt(char[!is.na(n_snv_norm)],
+            id.vars = c("study_id", "vcf_set", "in_LK2"),
+            measure.vars = c("n_snv_norm", "n_in_1000G_panel"),
+            variable.name = "metric", value.name = "n")
+  d[, metric := factor(metric, levels = c("n_snv_norm", "n_in_1000G_panel"),
+                       labels = c("SNVs after normalisation", "of which common germline SNPs"))]
+  p <- ggplot(d, aes(x = paste(study_id, vcf_set, sep = "\n"), y = pmax(n, 1), fill = metric)) +
+    geom_col(position = position_dodge(width = 0.8), width = 0.7) +
+    scale_y_log10(labels = comma) +
+    scale_fill_manual(values = c("#B0B0B0", "#4C72B0"), name = NULL) +
+    labs(x = NULL, y = "variants (log scale)",
+         title = "Usable donor-discriminating content per VCF") +
+    theme_minimal(base_size = 11) +
+    theme(legend.position = "top",
+          axis.text.x = element_text(size = 8))
+  print(p)
+  ggsave(fig_path("01_vcf_content.pdf"), p, width = 9, height = 4)
+}
+```
+
+# Are these sites even visible in the scRNA data?
+
+A variant is only useful if it is (a) genotyped in the patient, (b) covered by
+reads in this library, and (c) different between donors. This is the funnel
+that decides feasibility.
+
+```{r site-funnel}
+base_vcf <- fread(cmd = paste("gzip -cd", shQuote(file.path(CELLSNP, "cellSNP.base.vcf.gz")),
+                              "| grep -v '^##'"), sep = "\t")
+setnames(base_vcf, 1:5, c("chrom", "pos", "id", "ref", "alt"))
+base_vcf[, chrom := as.character(chrom)]
+base_vcf[, key := site_key(base_vcf)]
+
+DP <- readMM(file.path(CELLSNP, "cellSNP.tag.DP.mtx"))
+stopifnot(nrow(DP) == nrow(base_vcf))
+base_vcf[, n_cells_covered := Matrix::rowSums(DP > 0)]
+
+prepped <- list.files(PREP_DIR, pattern = "\\.norm\\.vcf\\.gz$", full.names = TRUE)
+funnel <- rbindlist(lapply(prepped, function(p) {
+  b   <- sub("\\.norm\\.vcf\\.gz$", "", basename(p))
+  sid <- sub("\\..*$", "", b); vset <- sub("^[^.]+\\.", "", b)
+  g   <- read_patient_dosage(p)
+  if (is.null(g)) return(NULL)
+  m <- base_vcf[key %in% g$key]
+  data.table(study_id = sid, vcf_set = vset,
+             gt_source     = g$gt_source[1],
+             n_genotyped   = nrow(g),
+             n_in_cellsnp  = nrow(m),
+             n_covered     = sum(m$n_cells_covered >= params$min_dp_cells))
+}), fill = TRUE)
+
+if (nrow(funnel)) {
+  kable(funnel, caption = sprintf(
+    "Site funnel. n_covered = sites with reads in at least %d cells.",
+    params$min_dp_cells))
+}
+```
+
+```{r fig-funnel, fig.height=4}
+if (nrow(funnel)) {
+  # Name the measure columns explicitly. Melting by id.vars alone sweeps any
+  # new descriptive column (gt_source) into the value column and turns it
+  # character, which then blows up on the log scale.
+  f <- melt(funnel, id.vars = c("study_id", "vcf_set"),
+            measure.vars = c("n_genotyped", "n_in_cellsnp", "n_covered"),
+            variable.name = "stage", value.name = "n")
+  f[, stage := factor(stage, levels = c("n_genotyped", "n_in_cellsnp", "n_covered"),
+                      labels = c("genotyped in patient", "present in cellSNP",
+                                 sprintf("covered in >=%d cells", params$min_dp_cells)))]
+  p <- ggplot(f, aes(x = stage, y = pmax(n, 0.5), group = paste(study_id, vcf_set),
+                     colour = study_id, linetype = vcf_set)) +
+    geom_line(linewidth = 0.8) + geom_point(size = 2) +
+    scale_y_log10(labels = comma) +
+    scale_colour_manual(values = DONOR_COLS, name = NULL) +
+    labs(x = NULL, y = "sites (log scale)", linetype = NULL,
+         title = "How many patient variants survive to be usable") +
+    theme_minimal(base_size = 11) +
+    theme(legend.position = "right")
+  print(p)
+  ggsave(fig_path("02_site_funnel.pdf"), p, width = 9, height = 4)
+}
+```
+
+# Matching vireo's consensus genotypes to the patients
+
+The pipeline already runs vireo genotype-free, which produces a consensus
+genotype per donor cluster. Naming those clusters afterwards is the cheapest
+possible use of the patient VCFs: no re-run, no change to the pipeline.
+
+```{r matching}
+gtd <- read_gt(GT_DONORS)
+gtd[, key := site_key(gtd)]
+gtd[, dos := gt_to_dosage(gt)]
+gtd <- gtd[!is.na(dos)]
+
+pat <- rbindlist(lapply(prepped, function(p) {
+  b   <- sub("\\.norm\\.vcf\\.gz$", "", basename(p))
+  g   <- read_patient_dosage(p)
+  if (is.null(g)) return(NULL)
+  g[, `:=`(study_id = sub("\\..*$", "", b), vcf_set = sub("^[^.]+\\.", "", b))]
+  g[, .(study_id, vcf_set, key, dos, gt_source)]
+}), fill = TRUE)
+
+pairs <- CJ(vireo_donor = unique(gtd$donor),
+            patient = unique(paste(pat$study_id, pat$vcf_set, sep = "|")),
+            sorted = FALSE)
+match_res <- rbindlist(lapply(seq_len(nrow(pairs)), function(i) {
+  vd <- pairs$vireo_donor[i]
+  ps <- strsplit(pairs$patient[i], "|", fixed = TRUE)[[1]]
+  a <- gtd[donor == vd, .(key, dos_v = dos)]
+  b <- pat[study_id == ps[1] & vcf_set == ps[2], .(key, dos_p = dos)]
+  m <- merge(a, b, by = "key")
+  if (!nrow(m)) return(NULL)
+  data.table(
+    vireo_donor  = vd,
+    study_id     = ps[1],
+    vcf_set      = ps[2],
+    n_shared     = nrow(m),
+    concordance  = mean(m$dos_v == m$dos_p),
+    # Dosage correlation is the more robust statistic: it tolerates
+    # het/hom miscalls in low-coverage scRNA consensus genotypes, which
+    # exact concordance punishes heavily.
+    correlation  = if (sd(m$dos_v) > 0 && sd(m$dos_p) > 0)
+                     cor(m$dos_v, m$dos_p) else NA_real_
+  )
+}), fill = TRUE)
+
+# Keep under-powered pairs in the table rather than dropping them silently.
+# APOP576 and the AWE21 control contribute only ~19 panel-overlapping SNVs, so
+# they fall out here - and "too few sites to test" is a finding in its own
+# right, not something that should vanish from the report.
+match_res[, status := fifelse(n_shared >= params$min_shared_sites,
+                              "compared", "too_few_sites")]
+if (have_char) {
+  match_res <- merge(match_res, unique(char[, .(study_id, in_LK2)]), by = "study_id", all.x = TRUE)
+} else {
+  match_res[, in_LK2 := "unknown"]
+}
+fwrite(match_res, file.path(TABLES, "31d_genotype_matching.tsv"), sep = "\t")
+
+if (nrow(match_res)) {
+  kable(match_res[order(vireo_donor, -correlation)],
+        digits = 3,
+        caption = sprintf("Genotype concordance, restricted to pairs sharing at least %d sites.",
+                          params$min_shared_sites))
+} else {
+  cat("No vireo donor / patient pair shared enough sites to be compared.\n",
+      "That is itself the answer: these VCFs do not overlap the scRNA-visible\n",
+      "SNPs enough to name donors. Consider running 31c2.\n")
+}
+```
+
+```{r fig-match-heatmap, fig.height=5}
+if (nrow(match_res)) {
+  mr <- copy(match_res)
+  # Space-separated: this is a y-axis label now, so it does not need wrapping.
+  mr[, patient := paste(study_id, vcf_set, sep = " ")]
+
+  # Build the COMPLETE donor x patient grid. Plotting only the pairs that
+  # could be compared is what made APOP576 and the AWE21 control vanish from
+  # the earlier version of this figure - "could not be tested" is a result,
+  # and it has to be visible as a cell rather than as an absence.
+  pat_meta <- unique(mr[, .(patient, study_id, in_LK2)])
+  g <- merge(
+    CJ(vireo_donor = sort(unique(mr$vireo_donor)),
+       patient     = unique(mr$patient), unique = TRUE),
+    mr[, .(vireo_donor, patient, n_shared, concordance, correlation, status)],
+    by = c("vireo_donor", "patient"), all.x = TRUE)
+  g <- merge(g, pat_meta, by = "patient", all.x = TRUE)
+
+  g[is.na(status), status := "too_few_sites"]
+  g[is.na(n_shared), n_shared := 0L]
+  g[, testable := status == "compared" & !is.na(concordance)]
+  # Untestable cells must not carry a fill value, or grey "no data" would read
+  # as a real score of zero.
+  g[testable == FALSE, `:=`(concordance = NA_real_, correlation = NA_real_)]
+
+  # Carry the true identity on the x axis, so a correct result reads as a
+  # diagonal - the same way the pipeline's HTO-vs-vireo cross-tab does.
+  # as.character() belt-and-braces: donor ids must never arrive here as a
+  # factor, or fifelse() sees integer storage on one branch and character on
+  # the other and refuses to combine them.
+  g[, vireo_donor := as.character(vireo_donor)]
+  g[, xlab := fifelse(vireo_donor %in% names(donor_label),
+                      donor_label[vireo_donor], as.character(vireo_donor))]
+  g[, ylab := patient]
+
+  # Same figure, either metric. Concordance is the share of shared sites where
+  # the two genotype calls are identical, so it is bounded 0-1 and reads on a
+  # plain white-to-red ramp like the pipeline's cross-tab. Correlation can go
+  # negative and needs a diverging scale.
+  plot_match <- function(metric) {
+    d <- copy(g)
+    d[, value := get(metric)]
+    d[, assigned := FALSE]
+    d[testable & in_LK2 == "yes", assigned := value == max(value),
+      by = vireo_donor]
+    d[, lab := fifelse(testable, sprintf("%.2f\n(n=%d)", value, n_shared),
+                       "not\ntestable")]
+
+    fill_scale <- if (metric == "concordance") {
+      scale_fill_gradient(low = "white", high = "#C44E52", limits = c(0, 1),
+                          na.value = "grey88", name = "concordance")
+    } else {
+      scale_fill_gradient2(low = "#4C72B0", mid = "white", high = "#C44E52",
+                           midpoint = 0, limits = c(-1, 1),
+                           na.value = "grey88", name = "dosage r")
+    }
+
+    ggplot(d, aes(x = xlab, y = ylab)) +
+      geom_tile(aes(fill = value), colour = "white", linewidth = 0.6) +
+      geom_tile(data = d[assigned == TRUE], fill = NA, colour = "black",
+                linewidth = 1.2) +
+      geom_text(aes(label = lab), size = 2.7, lineheight = 0.95) +
+      fill_scale +
+      facet_grid(in_LK2 ~ ., scales = "free_y", space = "free_y",
+                 labeller = labeller(in_LK2 = c(yes = "in this pool",
+                                                no_control = "control",
+                                                unknown = "unknown"))) +
+      labs(x = "vireo donor / true identity from HTOs", y = "patient VCF",
+           title = sprintf("%s - patient VCF vs vireo donor, by %s",
+                           params$sample_name, metric),
+           subtitle = paste0("Black outline = assigned on best ", metric,
+                             ". Grey = too few shared sites to test.")) +
+      theme_minimal(base_size = 11) +
+      theme(axis.text.x = element_text(size = 8),
+            axis.text.y = element_text(size = 8),
+            panel.grid = element_blank())
+  }
+
+  p_main <- plot_match(params$match_metric)
+  print(p_main)
+  ggsave(fig_path("03_genotype_match_heatmap.pdf"), p_main, width = 10, height = 5)
+}
+```
+
+Concordance is the fraction of shared sites at which vireo's consensus genotype
+and the patient's genotype are the *same call* - hom-ref, het or hom-alt. It is
+bounded 0-1 and needs no explanation, which is why it is the headline metric.
+
+Read it like the pipeline's HTO-vs-vireo cross-tab: each column is a vireo
+cluster labelled with the identity the HTOs already gave it, so a correct
+assignment is an outlined cell on the diagonal. `normal-01` has no VCF, so the
+correct outcome for that column is that nothing convincingly claims it - and
+the control row shows what an unrelated patient looks like.
+
+```{r fig-match-heatmap-alt, fig.height=5}
+# The same comparison scored by dosage correlation, as a cross-check. The two
+# can disagree when one side's genotypes are heavily skewed: a donor that is
+# ~75% hom-alt scores high concordance against anything else that is mostly
+# hom-alt, while correlation - which ignores the marginal distribution and
+# asks only whether the two vary together - does not reward that.
+if (nrow(match_res)) {
+  alt_metric <- setdiff(c("concordance", "correlation"), params$match_metric)
+  p_alt <- plot_match(alt_metric)
+  print(p_alt)
+  ggsave(fig_path(sprintf("03b_genotype_match_heatmap_%s.pdf", alt_metric)),
+         p_alt, width = 10, height = 5)
+}
+```
+
+Read it like the pipeline's HTO-vs-vireo cross-tab: each column is a vireo
+cluster labelled with the identity the HTOs already gave it, so a correct
+assignment is an outlined cell on the diagonal. `normal-01` has no VCF, so the
+correct outcome for that column is that nothing convincingly claims it - and
+the control row shows what an unrelated patient looks like.
+
+```{r assignment}
+if (nrow(match_res)) {
+  # Assign on the same metric the headline heatmap draws, so the outlined cell
+  # and this table can never tell different stories.
+  MET <- params$match_metric
+  best <- match_res[in_LK2 == "yes" & status == "compared" &
+                    !is.na(get(MET))][order(vireo_donor, -get(MET))]
+  assign_dt <- best[, {
+    r <- get(MET)
+    .(best_match = study_id[1], best_set = vcf_set[1], best_r = r[1],
+      runner_up  = if (.N > 1) study_id[2] else NA_character_,
+      runner_r   = if (.N > 1) r[2] else NA_real_,
+      margin     = if (.N > 1) r[1] - r[2] else NA_real_)
+  }, by = vireo_donor]
+
+  noise <- match_res[in_LK2 == "no_control" & status == "compared", get(MET)]
+  noise_max <- if (length(noise)) max(noise, na.rm = TRUE) else NA_real_
+  assign_dt[, above_noise := if (is.na(noise_max)) NA else best_r > noise_max]
+
+  kable(assign_dt, digits = 3,
+        caption = sprintf(
+          paste0("Best match per vireo donor, scored on ", MET,
+                 " (best_r/runner_r are that metric). Noise floor",
+                 " (best score against a patient not in this pool) = %s."),
+          ifelse(is.na(noise_max), "not available", sprintf("%.3f", noise_max))))
+}
+```
+
+# Scoring against the HTO ground truth
+
+The donor labels in the retained standalone genotype run are permuted relative
+to the published pipeline run, so the published vireo-to-HTO map cannot be
+applied directly. Ground truth is re-derived here by joining HTO calls to that
+run's own per-cell assignments on cell barcode.
+
+```{r truth}
+# truth_map was derived in the hidden truth-derive chunk near the top.
+kable(truth_map, digits = 3,
+      caption = "Ground truth re-derived by barcode join. Purity = share of that cluster's HTO-labelled singlets carrying the winning label.")
+fwrite(truth_map, file.path(TABLES, "31d_truth_map_rederived.tsv"), sep = "\t")
+```
+
+```{r scoring}
+if (exists("assign_dt")) {
+  score <- merge(truth_map[, .(vireo_donor, hto_truth)], assign_dt, by = "vireo_donor", all = TRUE)
+  # The VCF study IDs are bare (HBDN498); the HTO labels carry a suffix
+  # (HBDN498-TP53). Match on the study ID prefix.
+  score[, vcf_says := ifelse(is.na(best_match), NA_character_, best_match)]
+  score[, correct := !is.na(vcf_says) & !is.na(hto_truth) &
+                     startsWith(hto_truth, vcf_says)]
+  # The donor with no VCF is correct if it is the one left unclaimed.
+  claimed <- na.omit(score$vcf_says)
+  score[startsWith(fifelse(is.na(hto_truth), "", hto_truth), params$donor_no_vcf),
+        correct := is.na(vcf_says) | !(vcf_says %in% claimed[duplicated(claimed)])]
+  kable(score[, .(vireo_donor, hto_truth, vcf_says, best_r, margin, above_noise, correct)],
+        digits = 3, caption = "Does the VCF-based assignment recover the HTO answer?")
+  fwrite(score, file.path(TABLES, "31d_scoring.tsv"), sep = "\t")
+
+  n_ok <- sum(score$correct, na.rm = TRUE)
+  cat(sprintf("\n**%d of %d donors correctly named from genotype alone.**\n",
+              n_ok, nrow(score)))
+}
+```
+
+# Running vireo with the patient genotypes directly
+
+The alternative to post-hoc matching is giving vireo the donor VCF up front
+(`vireo -d`), so it names donors as it assigns cells.
+
+```{r vireo-modes}
+mode_summ <- file.path(TABLES, "31c_vireo_mode_summary.tsv")
+if (file.exists(mode_summ)) {
+  ms <- fread(mode_summ)
+  kable(dcast(ms[status == "OK"], mode ~ donor_label, value.var = "n_cells"),
+        caption = "Cells per donor label, by vireo mode (31c).")
+  if (any(ms$status == "FAILED")) {
+    cat("\nFailed modes:", paste(unique(ms[status == "FAILED", mode]), collapse = ", "), "\n")
+  }
+} else {
+  cat("31c has not been run - no genotype-aware vireo results yet.\n")
+}
+```
+
+```{r vireo-mode-accuracy}
+mode_dirs <- list.dirs(VIREO_DIR, recursive = FALSE)
+acc <- rbindlist(lapply(mode_dirs, function(d) {
+  f <- file.path(d, "donor_ids.tsv")
+  if (!file.exists(f)) return(NULL)
+  x <- fread(f); setnames(x, 1, "cell")
+  m <- merge(x[, .(cell, called = donor_id)], truth, by = "cell")
+  m <- m[!called %in% c("doublet", "unassigned") &
+         !hto %in% c("Doublet", "Negative", "") & !is.na(hto)]
+  if (!nrow(m)) return(NULL)
+  # A call is correct when the label vireo used is a prefix of the HTO label.
+  m[, correct := mapply(function(a, b) startsWith(b, a), called, hto)]
+  data.table(mode = basename(d), n_scored = nrow(m),
+             pct_correct = 100 * mean(m$correct))
+}), fill = TRUE)
+
+if (nrow(acc) && any(acc$pct_correct > 0)) {
+  kable(acc[order(-pct_correct)], digits = 2,
+        caption = "Per-cell agreement with HTO labels. Only genotype-aware modes can score above zero here - the genotype-free mode emits donor0..donor3, which never match an HTO label by name.")
+  fwrite(acc, file.path(TABLES, "31d_mode_accuracy.tsv"), sep = "\t")
+}
+```
+
+# Filtered vs unfiltered
+
+```{r filtered-vs-unfiltered}
+if (nrow(match_res)) {
+  cmp <- dcast(match_res[in_LK2 == "yes"], vireo_donor + study_id ~ vcf_set,
+               value.var = c("correlation", "n_shared"))
+  kable(cmp, digits = 3,
+        caption = "Same donor, same cluster, filtered vs unfiltered call set.")
+  if ("correlation_unfiltered" %in% names(cmp) &&
+      any(!is.na(cmp$correlation_unfiltered))) {
+    p <- ggplot(cmp[!is.na(correlation_unfiltered)],
+                aes(x = correlation_filtered, y = correlation_unfiltered,
+                    colour = study_id)) +
+      geom_abline(slope = 1, intercept = 0, linetype = 2, colour = "grey60") +
+      geom_point(size = 3) +
+      scale_colour_manual(values = DONOR_COLS, name = NULL) +
+      coord_equal(xlim = c(-0.2, 1), ylim = c(-0.2, 1)) +
+      labs(x = "filtered call set", y = "unfiltered call set",
+           title = "Dosage correlation to the vireo cluster") +
+      theme_minimal(base_size = 11)
+    print(p)
+    ggsave(fig_path("04_filtered_vs_unfiltered.pdf"), p, width = 6, height = 6)
+  }
+}
+```
+
+Only `16436319` (HBDN498) ships an unfiltered VCF, so this comparison rests on
+a single patient. `13262677`'s unfiltered call set exists only as an xlsx and
+would need converting before it could be included. If the unfiltered set is
+clearly better here, obtaining unfiltered VCFs for the remaining patients is
+the highest-value next step.
+
+# Conclusions
+
+```{r conclusions, results='asis'}
+bullets <- c()
+if (nrow(funnel)) {
+  worst <- funnel[order(n_covered)][1]
+  bullets <- c(bullets, sprintf(
+    "- Site availability: between %d and %d patient variants per VCF survive to be covered in at least %d cells.",
+    min(funnel$n_covered), max(funnel$n_covered), params$min_dp_cells))
+}
+if (exists("assign_dt") && nrow(assign_dt)) {
+  bullets <- c(bullets, sprintf(
+    "- Post-hoc matching assigned %d of %d clusters above the negative-control noise floor.",
+    sum(assign_dt$above_noise, na.rm = TRUE), nrow(assign_dt)))
+}
+if (exists("score")) {
+  bullets <- c(bullets, sprintf(
+    "- Scored against HTOs, %d of %d donors were named correctly.",
+    sum(score$correct, na.rm = TRUE), nrow(score)))
+}
+if (nrow(acc)) {
+  bullets <- c(bullets, sprintf(
+    "- Best genotype-aware vireo mode: %s at %.1f%% per-cell agreement.",
+    acc[which.max(pct_correct), mode], max(acc$pct_correct)))
+}
+cat(paste(bullets, collapse = "\n"), "\n")
+```
+
+Interpretation is deliberately left to the numbers above rather than asserted
+here: the decision this report supports is whether genotype VCFs can replace
+HTO hashing for donor naming, and that turns on whether the correct assignment
+clears the negative-control noise floor by a comfortable margin - not merely on
+whether the top match happens to be right.
+
+```{r session}
+sessionInfo()
+```

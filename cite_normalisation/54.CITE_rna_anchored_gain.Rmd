@@ -1,0 +1,488 @@
+---
+title: "RNA-anchored correction of the CITE run gain"
+subtitle: "Can each protein's RNA serve as the cross-run ruler for its DSB gain? Fitted on AML donors, tested on held-out healthy donors"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  dsb_cache: "../../results/DSB_normalisation/cache"
+  rna_cache: "../../results/joint_umap/cache"
+  feature_ref: "../../annotation/feature_ref.csv"
+  gtf: "../../annotation/refdata-gex-GRCh38-2024-A/genes/genes.gtf.gz"
+  dynamic_range: "../../results/joint_dsb_qc/tables/dynamic_range.csv"
+  out_dir: "../../results/CITE_rna_anchored"
+  # Same exclusions as reports 38, 44 and 53.
+  exclude_donors: !r c("HBDN498-TP53", "normal-CD34-01", "MOLM13")
+  # A donor x cell-type unit is used from this many cells with both RNA and ADT.
+  min_cells: 20
+  # Eligibility of a protein for correction (see "Fitting the gains").
+  min_r2: 0.5
+  min_units_per_run: 5
+  min_span: 1
+  # Iterations of the alternating fit, bootstrap resamples, permutations.
+  n_iter: 25
+  n_boot: 100
+  n_perm: 200
+  # Positive threshold for the scale-free validation metric (DSB units).
+  min_pos: 1
+  rebuild: FALSE
+---
+
+<!--
+# ------------------------------------------------------------------
+# 54.CITE_rna_anchored_gain.Rmd
+#
+# Prototype, follows report 53. Report 53 settled per-run DSB as the
+# canonical CITE layer and showed that the run gain on positive signal
+# cannot be estimated from negative controls. This report tests whether
+# each protein's own RNA can estimate it instead. Nothing here changes
+# the _CITE_v1 objects; a v2 layer is only built if the pre-stated test
+# below is passed.
+# ------------------------------------------------------------------
+-->
+
+```{r setup, include=FALSE}
+# Chunk defaults: code folded, figures embedded as PNG.
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 6, dev = "png", dpi = 150)
+
+# Packages: Seurat only to read the RNA caches; the rest is tables and plots.
+suppressPackageStartupMessages({
+  library(SeuratObject); library(Matrix)
+  library(dplyr); library(tidyr); library(tibble); library(readr); library(purrr)
+  library(ggplot2); library(scales); library(knitr); library(forcats)
+})
+theme_set(theme_bw(base_size = 12))
+set.seed(54)
+
+# Output folders.
+CACHE_DIR <- file.path(params$out_dir, "cache")
+TAB_DIR   <- file.path(params$out_dir, "tables")
+for (d in c(CACHE_DIR, TAB_DIR)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+RUNS <- paste0("LK", 1:6)
+run_cols <- setNames(RColorBrewer::brewer.pal(6, "Dark2"), RUNS)
+
+# Fail fast on inputs.
+needed <- c(file.path(params$dsb_cache, paste0("slim_", RUNS, ".rds")),
+            file.path(params$rna_cache, paste0("slim_", RUNS, ".rds")),
+            params$feature_ref, params$gtf, params$dynamic_range)
+if (!all(file.exists(needed))) stop("Missing inputs:\n", paste(needed[!file.exists(needed)], collapse = "\n"))
+```
+
+**Runs:** LK1-LK6, per-run DSB as verified in report 53.<br>
+**Status:** prototype, **not adopted**. The decision in report 53 stands (see Conclusions).<br>
+**Report generated:** `r Sys.Date()` by `54.CITE_rna_anchored_gain.Rmd`.
+
+Report 53 showed that per-run DSB calibrates each run's **zero point** (empty droplets,
+isotypes, non-binders) but not its **gain**: how high a truly positive cell reaches. No
+sample is shared between runs, so there is no bridge to measure the gain from. This
+report tries to use each protein's **RNA** as the ruler. The staining problems that set
+the gain (antibody lot, titre, ADT depth) do not affect the RNA library. So if a protein's
+DSB tracks its RNA across cell types and donors, the ratio between the two should be
+the same in every run, and any run-to-run difference in that ratio is the gain.
+
+# Aim
+
+- for which proteins does the RNA track the DSB closely enough to estimate a run gain
+- are the gains run-wide (one factor per run) or protein-specific
+- **the test:** with gains fitted on AML donors only, do the **healthy donors**, who took no
+  part in the fit, agree better across runs after correction than before?
+
+# Conclusions
+
+- **not adopted.** RNA-anchored gains do not go into the objects; the per-run DSB
+  decision of report 53 stands unchanged
+- **the RNA ruler is too coarse.** About half of the panel (90-96 of 164 proteins) has an
+  RNA-protein relationship good enough to fit, and roughly 50 of those can be estimated in
+  at least four runs
+- **the gains are real but tiny in effect.** Fitted on AML donors and tested on the held-out
+  healthy donors, the all-cell-type version does not reduce their cross-run disagreement
+  at all. The mature-only version reduces it by 0.014 log2 and beats every shuffled
+  assignment of the gains. That is about 3% of the cross-run disagreement, and about 5% of
+  the part a gain correction could remove (cross-run minus the same-run floor of
+  0.22-0.34 log2). It points the right way, but is far too small to use
+- **the pre-stated test was too lenient.** It asked only for *a* reduction beating the
+  shuffles, with no minimum size, so the mature-only version formally passes. The ~5% effect
+  does not justify a second normalisation layer, and that is the reason for not adopting it.
+  A future test should fix a minimum effect in advance
+- **the gain is protein-specific here too.** Even with RNA as the ruler, only 23-25% of the
+  gain variation is shared across proteins within a run (report 53: 14%)
+- **the way forward is a bridge sample.** The same reference cells in every future run is
+  the only design that makes the gain measurable
+
+# The test, fixed in advance
+
+The healthy donors are the closest thing the cohort has to a bridge sample: five
+donors in four runs (normal-01 LK2, normal-02 LK3, HBDN557 and HBDN619 LK4, HBDN601
+LK5). They are **held out of every fit**. For each eligible protein and cell type
+where two healthy donors from **different** runs are both positive (mean DSB >
+`r params$min_pos`), the disagreement is |log2(DSB donor i / DSB donor j)|. It is
+scale-free, so a gain shows up in it directly.
+
+The correction **passes** if both of these hold:
+
+1. the median cross-run disagreement falls after correction
+2. the fall is larger than in at least 95% of `r params$n_perm` corrections that use the
+   same gains with the runs shuffled. This rules out any gain-sized rescaling helping by chance
+
+The within-run pair (HBDN557 vs HBDN619, both LK4) is unaffected by any per-run gain.
+It gives the donor-to-donor floor that no correction should be expected to beat.
+
+LK1 and LK6 contain no healthy donor, so their gains are estimated but **cannot be
+validated** here.
+
+# Data
+
+## Antibody to gene
+
+```{r ab-gene}
+# Each antibody's target gene comes from the 10x feature reference, which
+# gives an Ensembl ID per antibody. The RNA caches are indexed by gene
+# SYMBOL (Seurat falls back to the Ensembl ID only for genes without one),
+# so Ensembl IDs are translated with the 10x reference GTF - the same
+# annotation as the RNA, as in script 50.1. Only the GTF's "gene" lines are
+# read (awk); gzip -dc because macOS zcat does not read .gz.
+# The reference writes "_" where the DSB matrices use "-" (HLA-DR_DP_DQ, as
+# in script 50). Antibodies against several genes (e.g. pan-HLA class II)
+# and those without a gene (biotin, isotypes) are left out: there is no
+# single RNA ruler for them.
+gtf_genes <- data.table::fread(cmd = paste("gzip -dc", shQuote(params$gtf), "| awk -F'\\t' '$3 == \"gene\"'"),
+                               header = FALSE, sep = "\t", quote = "")
+ens2sym <- tibble(ensembl = sub("\\..*$", "", stringr::str_match(gtf_genes$V9, 'gene_id "([^"]+)"')[, 2]),
+                  symbol  = stringr::str_match(gtf_genes$V9, 'gene_name "([^"]+)"')[, 2]) %>% distinct()
+rm(gtf_genes)
+fr <- read.csv(params$feature_ref, fileEncoding = "UTF-8-BOM", check.names = FALSE)
+ab_gene <- fr %>% filter(feature_type == "antibody_capture") %>%
+  transmute(protein = gsub("_", "-", id), ensembl = trimws(ensembl_id)) %>%
+  filter(!is.na(ensembl), ensembl != "", !grepl("[;|, ]", ensembl)) %>%
+  left_join(ens2sym, by = "ensembl") %>%
+  # RNA row name: the symbol where the GTF has one, else the Ensembl ID
+  # (which is what Seurat uses for symbol-less genes).
+  mutate(gene = coalesce(symbol, ensembl))
+cat(sprintf("%d of %d antibodies map to exactly one gene\n", nrow(ab_gene), sum(fr$feature_type == "antibody_capture")))
+```
+
+## Donor x cell-type pseudobulk
+
+```{r pseudobulk}
+# For every run: cells present in both the DSB cache (report 36, verified in
+# 53) and the joint RNA cache (report 32), from included donors with a cell
+# type. Per donor x broad cell type with >= min_cells cells:
+#   protein = mean DSB (mean, not median, so a multiplicative gain carries
+#             straight through)
+#   rna     = log2(CPM + 1) of the summed counts of the antibody's gene
+# The RNA cache cells are unprefixed barcodes; the DSB caches prefix the run.
+# Each run is summarised and its objects dropped, so only one RNA cache is in
+# memory at a time. Cached because reading six RNA objects takes minutes.
+PB_PATH <- file.path(CACHE_DIR, "pseudobulk_units.rds")
+if (!file.exists(PB_PATH) || params$rebuild) {
+  pb <- map_dfr(RUNS, function(r) {
+    x   <- readRDS(file.path(params$dsb_cache, paste0("slim_", r, ".rds")))
+    rna <- readRDS(file.path(params$rna_cache, paste0("slim_", r, ".rds")))
+    cts <- LayerData(rna, assay = "RNA", layer = "counts")
+    colnames(cts) <- paste0(r, "_", colnames(cts))
+    md <- x$md %>% filter(!sample_name %in% params$exclude_donors, !is.na(predicted_CellType_Broad),
+                          cell %in% colnames(cts)) %>%
+      transmute(cell, run = r, donor = sample_name, celltype = predicted_CellType_Broad) %>%
+      add_count(donor, celltype, name = "n_cells") %>% filter(n_cells >= params$min_cells)
+    unit <- paste(md$donor, md$celltype, sep = "||")
+    # Sparse indicator matrix cells x units, so sums are a single product.
+    ind <- sparseMatrix(i = seq_len(nrow(md)), j = as.integer(factor(unit)), x = 1,
+                        dimnames = list(md$cell, levels(factor(unit))))
+    prots <- intersect(ab_gene$protein, rownames(x$dsb))
+    genes <- ab_gene$gene[match(prots, ab_gene$protein)]
+    keep  <- genes %in% rownames(cts)
+    prots <- prots[keep]; genes <- genes[keep]
+    # Fail fast: an empty match means the antibody-gene key is wrong, and an
+    # empty table must never be cached (the first render of this report did).
+    if (length(prots) < 20) stop(r, ": only ", length(prots), " antibodies matched an RNA gene")
+    dsb_mean <- (x$dsb[prots, md$cell, drop = FALSE] %*% ind) / rep(colSums(ind), each = length(prots))
+    lib  <- colSums(cts[, md$cell]) %*% ind
+    gsum <- cts[genes, md$cell, drop = FALSE] %*% ind
+    cpm  <- log2(1 + 1e6 * as.matrix(gsum) / rep(as.numeric(lib), each = length(genes)))
+    rm(x, rna, cts); gc(verbose = FALSE)
+    units <- tibble(unit = colnames(ind)) %>% separate(unit, c("donor", "celltype"), sep = "\\|\\|", remove = FALSE) %>%
+      left_join(md %>% distinct(donor, celltype, n_cells), by = c("donor", "celltype"))
+    tibble(run = r, protein = rep(prots, times = ncol(ind)), unit = rep(colnames(ind), each = length(prots)),
+           dsb = as.numeric(as.matrix(dsb_mean)), rna = as.numeric(cpm)) %>%
+      left_join(units, by = "unit")
+  })
+  saveRDS(pb, PB_PATH)
+}
+pb <- readRDS(PB_PATH)
+
+# Donor category: the healthy donors are named in the test above; every other
+# included donor is AML. Checked against the run inventory of report 36.
+NORMALS <- c("normal-01", "normal-02", "HBDN557", "HBDN619", "HBDN601")
+pb <- pb %>% mutate(category = ifelse(donor %in% NORMALS, "Normal", "AML"))
+stopifnot(all(NORMALS %in% pb$donor))
+pb %>% distinct(run, donor, category, celltype) %>% count(run, category, name = "units") %>%
+  pivot_wider(names_from = category, values_from = units, values_fill = 0) %>%
+  kable(caption = "Donor x cell-type units per run")
+```
+
+# Fitting the gains
+
+For each protein *p* the model is
+
+$$\overline{DSB}_{u} = g_{p,run(u)} \cdot (\alpha_p + \beta_p \cdot RNA_{u})$$
+
+That is one RNA-to-protein line per protein, shared by all runs, scaled by a gain per
+run. The negatives already sit at zero, so a multiplicative gain is the right form;
+report 53 showed the positive peaks differ by a factor while the negatives do not move.
+The fit alternates two steps: fit the line on DSB / g, then set each run's g by least
+squares against the line. The gains are normalised to a geometric mean of 1, so the
+overall level is unchanged. It is fitted on **AML donors only** and in two versions: all
+cell types, and mature cell types only (no HSC/MPP, LMPP, GMP, MEP or cycling
+progenitors, where the RNA-protein ratio of blasts could differ by patient).
+
+A protein's gain in a run is used only if:
+
+- the fitted model explains at least `r params$min_r2` of the variance of its unit means (R²)
+- the run has at least `r params$min_units_per_run` fitting units
+- the fitted line spans at least `r params$min_span` DSB unit across that run's units.
+  Without spread from low to high expression, the gain is not identified
+
+```{r fit-functions}
+# One protein, one fitting set: alternating least squares for the line
+# (alpha, beta) and the per-run gains g. Returns gains, R^2 and per-run
+# span/size so eligibility can be judged. .lm.fit is used for speed because
+# this runs inside the bootstrap.
+fit_gain <- function(d, n_iter = params$n_iter) {
+  runs <- sort(unique(d$run)); g <- setNames(rep(1, length(runs)), runs)
+  X <- cbind(1, d$rna)
+  for (it in seq_len(n_iter)) {
+    # A run whose gain came out non-positive (set to NA below) has no usable
+    # scale; its units sit out of the line fit instead of feeding NA into
+    # .lm.fit. Happens in bootstrap resamples with little spread in a run.
+    y <- d$dsb / g[d$run]; ok <- is.finite(y)
+    if (sum(ok) < 3) break
+    coef <- .lm.fit(X[ok, , drop = FALSE], y[ok])$coefficients
+    f <- drop(X %*% coef)
+    g <- tapply(d$dsb * f, d$run, sum) / tapply(f^2, d$run, sum)
+    g[!is.finite(g) | g <= 0] <- NA
+    g <- g / exp(mean(log(g), na.rm = TRUE))
+  }
+  fit <- g[d$run] * f
+  r2 <- 1 - sum((d$dsb - fit)^2, na.rm = TRUE) / sum((d$dsb - mean(d$dsb))^2)
+  span <- tapply(f, d$run, function(v) diff(range(v)))
+  n <- table(d$run)[runs]
+  tibble(run = runs, gain = as.numeric(g[runs]), r2 = r2, beta = coef[2],
+         span = as.numeric(span[runs]), n_units = as.integer(n))
+}
+
+# Bootstrap over units within each run: 90% interval of each gain, so a
+# gain that is just noise is visible as one whose interval spans 1.
+boot_gain <- function(d) {
+  map_dfr(seq_len(params$n_boot), function(b) {
+    db <- d %>% group_by(run) %>% slice_sample(prop = 1, replace = TRUE) %>% ungroup()
+    fit_gain(db) %>% select(run, gain) %>% mutate(b = b)
+  }) %>% group_by(run) %>%
+    summarise(lo = quantile(gain, 0.05, na.rm = TRUE), hi = quantile(gain, 0.95, na.rm = TRUE), .groups = "drop")
+}
+
+BLAST <- c("HSC MPP", "LMPP", "Early GMP", "Late GMP", "MEP", "Cycling Progenitor")
+```
+
+```{r fit}
+# Fit every protein in both versions on AML units only, then mark eligibility.
+# Cached because the bootstrap is the slow part.
+FIT_PATH <- file.path(CACHE_DIR, "gains.rds")
+if (!file.exists(FIT_PATH) || params$rebuild) {
+  fit_set <- list(all_celltypes = pb %>% filter(category == "AML"),
+                  mature_only   = pb %>% filter(category == "AML", !celltype %in% BLAST))
+  gains <- imap_dfr(fit_set, function(d, v) {
+    d %>% group_split(protein) %>% map_dfr(function(dp) {
+      fg <- fit_gain(dp)
+      if (fg$r2[1] < params$min_r2) return(fg %>% mutate(protein = dp$protein[1], lo = NA, hi = NA))
+      fg %>% left_join(boot_gain(dp), by = "run") %>% mutate(protein = dp$protein[1])
+    }) %>% mutate(version = v)
+  })
+  saveRDS(gains, FIT_PATH)
+}
+gains <- readRDS(FIT_PATH) %>%
+  mutate(eligible = r2 >= params$min_r2 & beta > 0 & n_units >= params$min_units_per_run &
+           span >= params$min_span & !is.na(gain))
+write_csv(gains, file.path(TAB_DIR, "rna_anchored_gains.csv"))
+
+gains %>% group_by(version) %>%
+  summarise(proteins = n_distinct(protein),
+            `R² >= threshold` = n_distinct(protein[r2 >= params$min_r2 & beta > 0]),
+            `eligible in >= 4 runs` = sum(tapply(eligible, protein, sum) >= 4), .groups = "drop") %>%
+  kable(caption = "How many proteins have an RNA ruler good enough to estimate a gain")
+```
+
+```{r eligible-r2, fig.height=5}
+# Distribution of the RNA-protein fit quality across the panel: most of the
+# panel is expected to sit low (surface protein vs mRNA is weak for many
+# targets, and many tags are near-negative everywhere).
+gains %>% distinct(version, protein, r2) %>%
+  ggplot(aes(r2, fill = version)) + geom_histogram(bins = 30, position = "identity", alpha = 0.6) +
+  geom_vline(xintercept = params$min_r2, linetype = 2) +
+  labs(x = "R² of DSB on gain x RNA line (unit means)", y = "proteins",
+       title = "Few proteins have an RNA ruler; the gain is only estimable for those")
+```
+
+## The gains
+
+```{r gain-heatmap, fig.height=9, fig.width=9}
+# Eligible gains, all-cell-type version: rows = proteins, columns = runs.
+# Red = the run reads this protein higher than its RNA predicts, blue =
+# lower. Blank = not eligible in that run.
+gm <- gains %>% filter(version == "all_celltypes", eligible) %>% group_by(protein) %>% filter(n() >= 4) %>% ungroup()
+ord <- gm %>% group_by(protein) %>% summarise(s = sd(log2(gain))) %>% arrange(s) %>% pull(protein)
+ggplot(gm, aes(run, factor(protein, levels = ord), fill = log2(gain))) + geom_tile() +
+  geom_text(aes(label = sprintf("%.2f", gain)), size = 2.6) +
+  scale_fill_gradient2(low = "#2166AC", high = "#B2182B", mid = "white", limits = c(-1.5, 1.5), oob = squish) +
+  labs(x = NULL, y = NULL, fill = "log2 gain", title = "RNA-anchored run gains (fitted on AML donors)")
+```
+
+```{r gain-runwide}
+# Run-wide or protein-specific? Share of the variance of log2 gain explained
+# by run alone, across eligible proteins. Report 53 found 14% from the
+# positive-peak heights; a high share here would allow one factor per run.
+gw <- gains %>% filter(eligible) %>% group_by(version) %>%
+  group_modify(~ {
+    a <- anova(lm(log2(gain) ~ run, data = .x))
+    tibble(proteins = n_distinct(.x$protein), `share run-wide` = a["run", "Sum Sq"] / sum(a[, "Sum Sq"]))
+  })
+kable(gw %>% mutate(across(where(is.double), ~ round(.x, 2))), caption = "Run-wide share of the gain variation")
+```
+
+```{r gain-vs-peaks, fig.height=5}
+# Cross-check with report 44: for the lineage markers, does the RNA-anchored
+# gain agree with how high each run's positive peak sits (log2 gap to
+# background, centred per marker)? Agreement means the peak differences are
+# mostly gain; disagreement means they are mostly donor composition.
+dr <- read_csv(params$dynamic_range, show_col_types = FALSE) %>% filter(version == "per-run DSB", gap > 0) %>%
+  group_by(marker) %>% mutate(peak = log2(gap) - mean(log2(gap))) %>% ungroup() %>% select(protein = marker, run, peak)
+cmp <- gains %>% filter(version == "all_celltypes", eligible) %>% inner_join(dr, by = c("protein", "run"))
+if (nrow(cmp) >= 5) {
+  ct <- cor.test(log2(cmp$gain), cmp$peak, method = "spearman", exact = FALSE)
+  ggplot(cmp, aes(peak, log2(gain), colour = run, label = protein)) + geom_point(size = 2.5) +
+    geom_text(size = 2.8, vjust = -0.7, show.legend = FALSE) + scale_colour_manual(values = run_cols) +
+    geom_abline(linetype = 2, colour = "grey60") +
+    labs(x = "Positive-peak height vs marker average (log2, report 44)", y = "RNA-anchored log2 gain",
+         title = sprintf("Gain vs peak height: Spearman rho = %.2f (p = %.2g, n = %d)", ct$estimate, ct$p.value, nrow(cmp)))
+} else cat("Fewer than 5 lineage markers are eligible - comparison skipped.\n")
+```
+
+# The test: held-out healthy donors
+
+
+```{r validation-pairs}
+# All pairs of healthy-donor units with the same protein and cell type where
+# both are positive (mean DSB > min_pos). The signed log2 ratio is kept so a
+# correction (or a shuffled one) can be applied by subtracting log2 of the
+# gain ratio. Only eligible gains are used; a pair with an ineligible gain on
+# either side is dropped from before and after alike, so both columns cover
+# identical pairs.
+val_pairs <- function(g) {
+  nd <- pb %>% filter(category == "Normal", dsb > params$min_pos) %>%
+    inner_join(g %>% filter(eligible) %>% select(protein, run, gain), by = c("protein", "run"))
+  nd %>% inner_join(nd, by = c("protein", "celltype"), suffix = c("_i", "_j"), relationship = "many-to-many") %>%
+    filter(donor_i < donor_j) %>%
+    transmute(protein, celltype, donor_i, donor_j, run_i, run_j, same_run = run_i == run_j,
+              s_before = log2(dsb_i / dsb_j),
+              s_after  = s_before - log2(gain_i / gain_j),
+              before = abs(s_before), after = abs(s_after))
+}
+pairs <- map_dfr(c("all_celltypes", "mature_only"), function(v)
+  val_pairs(gains %>% filter(version == v)) %>% mutate(version = v))
+write_csv(pairs, file.path(TAB_DIR, "normal_pair_disagreement.csv"))
+
+pairs %>% group_by(version, pair = ifelse(same_run, "same run (LK4 floor)", "different runs")) %>%
+  summarise(pairs = n(), proteins = n_distinct(protein),
+            `median before` = median(before), `median after` = median(after), .groups = "drop") %>%
+  mutate(across(where(is.double), ~ round(.x, 3))) %>%
+  kable(caption = "Healthy-donor disagreement, |log2 ratio|, before and after RNA-anchored correction")
+```
+
+```{r validation-permutation, fig.height=4.5}
+# Null distribution for criterion 2: for each protein, its own eligible gains
+# are randomly reassigned to runs, and the cross-run pairs are corrected with
+# those. Improvement = median |log2 ratio| before minus after. The real
+# correction passes if it beats at least 95% of the shuffles.
+perm_null <- function(v) {
+  x <- pairs %>% filter(version == v, !same_run)
+  g <- gains %>% filter(version == v, eligible) %>% select(protein, run, gain)
+  obs <- median(x$before) - median(x$after)
+  null <- replicate(params$n_perm, {
+    # gain[sample.int(n())], not sample(gain): for a protein with a single
+    # eligible gain, sample(x) on one number draws from 1:x instead.
+    sh <- g %>% group_by(protein) %>% mutate(gain = gain[sample.int(n())]) %>% ungroup()
+    y <- x %>% left_join(sh %>% rename(run_i = run, gi = gain), by = c("protein", "run_i")) %>%
+      left_join(sh %>% rename(run_j = run, gj = gain), by = c("protein", "run_j"))
+    median(x$before) - median(abs(y$s_before - log2(y$gi / y$gj)))
+  })
+  # p computed first: inside tibble() a later column would see `null` as the
+  # list column just created, not the numeric vector.
+  p_perm <- mean(null >= obs)
+  tibble(version = v, n_pairs = nrow(x), improvement = obs, p_perm = p_perm, null = list(null))
+}
+perm <- map_dfr(c("all_celltypes", "mature_only"), perm_null)
+perm %>% select(version, null) %>% unnest(null) %>%
+  ggplot(aes(null)) + geom_histogram(bins = 30, fill = "grey70") +
+  geom_vline(data = perm, aes(xintercept = improvement), colour = "#D95F02", linewidth = 1) +
+  facet_wrap(~ version) +
+  labs(x = "Fall in median cross-run |log2 ratio| (healthy donors)", y = "shuffles",
+       title = "Real gains (orange) vs the same gains assigned to the wrong runs")
+```
+
+```{r validation-per-protein, fig.height=7}
+# Per protein, cross-run healthy pairs only: median disagreement before vs
+# after. Points below the diagonal improved.
+pairs %>% filter(!same_run, version == "all_celltypes") %>% group_by(protein) %>%
+  summarise(before = median(before), after = median(after), n = n(), .groups = "drop") %>%
+  ggplot(aes(before, after, label = protein, size = n)) +
+  geom_abline(linetype = 2, colour = "grey60") + geom_point(alpha = 0.6, colour = "#1B9E77") +
+  geom_text(size = 2.8, vjust = -0.9) + scale_size_area(max_size = 5) +
+  labs(x = "median |log2 ratio| before", y = "after", size = "pairs",
+       title = "Cross-run healthy-donor disagreement per protein (all-cell-type gains)")
+```
+
+# Verdict
+
+```{r verdict}
+# The pre-stated criterion, evaluated per version: (1) the median cross-run
+# disagreement falls, (2) by more than in 95% of the shuffles.
+verdict <- perm %>% select(-null) %>%
+  mutate(`1. disagreement falls` = improvement > 0,
+         `2. beats 95% of shuffles` = p_perm <= 0.05,
+         verdict = ifelse(`1. disagreement falls` & `2. beats 95% of shuffles`, "PASS", "FAIL")) %>%
+  mutate(across(where(is.double), ~ round(.x, 3)))
+write_csv(verdict, file.path(TAB_DIR, "verdict.csv"))
+kable(verdict, caption = "Pre-stated test on held-out healthy donors")
+```
+
+```{r effect-size}
+# How big is the improvement in context? The cross-run disagreement minus
+# the same-run floor is the part a per-run gain could in principle remove;
+# the share of it the correction removes is the effect that matters.
+pairs %>% group_by(version) %>%
+  summarise(cross_before = median(before[!same_run]), cross_after = median(after[!same_run]),
+            floor = median(before[same_run]), .groups = "drop") %>%
+  mutate(`removable (cross - floor)` = cross_before - floor,
+         `removed` = cross_before - cross_after,
+         `share removed` = percent(removed / `removable (cross - floor)`, accuracy = 1)) %>%
+  mutate(across(where(is.double), ~ round(.x, 3))) %>%
+  kable(caption = "Improvement in context: healthy-donor cross-run disagreement vs the same-run floor (median |log2 ratio|)")
+```
+
+The pre-stated test asked only for *a* reduction beating the shuffles, and set no
+minimum size. The mature-only version passes it formally, but the reduction is a small
+share of what a gain correction could remove. **It is not adopted**: no `_CITE_v2` layer
+is built, and report 53's decision stands. The same-run floor comes from a single pair
+of LK4 donors, so the share is approximate.
+
+# Session info
+
+```{r session}
+# Package versions used for this render.
+sessionInfo()
+```

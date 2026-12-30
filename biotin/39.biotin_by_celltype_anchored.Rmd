@@ -1,0 +1,321 @@
+---
+title: "Biotin (surface glycosylation) across cell types, DSB anchored"
+subtitle: "All donors of LK1-LK6 except normal-CD34-01; per-run DSB with the report-36 reference-anchored rescale"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  dsb_cache: "../../results/DSB_normalisation/cache"
+  out_dir: "../../results/biotin_anchored"
+  annot_dir: "../../annotation"
+  onco_dir: "../../results/oncoprint"
+  exclude_donors: !r c("normal-CD34-01")
+  marker: "biotin"
+  min_cells: 20
+  # "Positive" gate on the DSB scale (units of empty-droplet SD above the
+  # background mean): 3 is the conventional conservative cut.
+  positive_gate: 3
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 7, dev = "png", dpi = 150)
+suppressPackageStartupMessages({
+  library(dplyr); library(tidyr); library(tibble); library(stringr); library(purrr)
+  library(ggplot2); library(scales); library(readxl); library(DT); library(patchwork); library(Matrix)
+})
+set.seed(1234)
+theme_set(theme_bw(base_size = 12))
+OUT_DIR <- params$out_dir; FIG_DIR <- file.path(OUT_DIR, "figures"); TAB_DIR <- file.path(OUT_DIR, "tables")
+for (d in c(OUT_DIR, FIG_DIR, TAB_DIR)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+# Bespoke palette; Stromal grey, B green as in reports 36-38.
+PALETTE_PATH <- file.path(params$annot_dir, "celltype_color_palette.rds")
+celltype_palette <- if (file.exists(PALETTE_PATH)) readRDS(PALETTE_PATH) else list()
+celltype_cols  <- c(celltype_palette$celltype_cols, "Stromal" = "grey25"); celltype_cols["B"] <- "#33A02C"
+celltype_order <- unique(c(celltype_palette$celltype_order, "Stromal"))
+run_cols <- setNames(RColorBrewer::brewer.pal(6, "Dark2"), paste0("LK", 1:6))
+cat_cols <- c(Cancer = "#E31A1C", Normal = "#2171B5", `Cell line` = "grey30")
+```
+
+# Aim
+
+Biotin here is the surface-glycosylation label read out as an ADT tag. This
+report shows how it is distributed across the broad cell types of the cohort
+after the reference-anchored rescale of report 36 ("DSB anchored"), with the
+uncorrected per-run DSB alongside so the effect of the correction is visible.
+
+# Conclusions
+
+*To be filled in once the analysis is complete.*
+
+# Inputs and anchoring
+
+```{r inputs}
+# Per-run DSB values and metadata from report 36's caches; every donor
+# except normal-CD34-01 (CD34-enriched, not whole marrow) is kept, so the
+# B-ALL sample and the MOLM13 cell line are included and labelled.
+RUNS <- paste0("LK", 1:6)
+slim <- lapply(RUNS, function(r) readRDS(file.path(params$dsb_cache, paste0("slim_", r, ".rds"))))
+md  <- bind_rows(lapply(slim, `[[`, "md"))
+dsb <- do.call(cbind, lapply(slim, `[[`, "dsb")); rm(slim); gc(verbose = FALSE)
+colnames(dsb) <- md$cell
+onco_files <- sort(list.files(params$onco_dir, pattern = "^AML_cohort_oncoprint_table_.*\\.xlsx$", full.names = TRUE))
+donor_meta <- as.data.frame(read_excel(tail(onco_files, 1), sheet = 1)) %>% transmute(donor = Donor_ID, category = Sample_category)
+md <- md %>% left_join(donor_meta, by = c("sample_name" = "donor")) %>%
+  filter(!sample_name %in% params$exclude_donors, !is.na(predicted_CellType_Broad)) %>%
+  mutate(donor = sample_name, run = factor(run, levels = RUNS),
+         category = factor(category, levels = c("Cancer", "Normal", "Cell line")),
+         celltype = factor(predicted_CellType_Broad, levels = intersect(celltype_order, unique(predicted_CellType_Broad))))
+stopifnot(!any(is.na(md$category)))
+
+# The anchor coefficients fitted in report 36 (per run and protein, on the
+# six reference populations of the 20 modelling donors); applied here to
+# every cell of each run, including the two donors that were not in the
+# fit. Corrected = (DSB - a) / b.
+anchor <- readRDS(file.path(params$dsb_cache, "harmonised_donor_celltype_medians.rds"))$anchor
+cf <- anchor %>% filter(protein == params$marker)
+raw_v <- as.numeric(dsb[params$marker, md$cell])
+anch_v <- (raw_v - cf$a[match(as.character(md$run), cf$run)]) / cf$b[match(as.character(md$run), cf$run)]
+cells <- md %>% select(cell, run, donor, category, celltype) %>% mutate(`DSB` = raw_v, `DSB anchored` = anch_v)
+cat(sprintf("%d cells, %d donors, 6 runs\n", nrow(cells), n_distinct(cells$donor)))
+knitr::kable(cf %>% select(run, mode, offset_a = a, gain_b = b, ref_range), digits = 2,
+             caption = "Anchor coefficients for biotin. The reference populations span only 1.34 DSB units, so the gain is weakly determined; LK1's gain sits at the clip floor (0.2), i.e. LK1 biotin is multiplied by 5.")
+knitr::kable(cells %>% count(run, donor, category, name = "n_cells") %>% arrange(run, category, donor), caption = "Donors included")
+```
+
+# Biotin across cell types
+
+```{r by-celltype, fig.height=6, fig.width=13}
+# All cells: distribution per broad cell type, DSB and DSB anchored side
+# by side. Bar = median.
+long <- cells %>% pivot_longer(c(`DSB`, `DSB anchored`), names_to = "version", values_to = "value") %>%
+  mutate(version = factor(version, levels = c("DSB", "DSB anchored")))
+ggplot(long, aes(x = celltype, y = value, fill = celltype)) +
+  geom_violin(scale = "width", linewidth = 0.2) +
+  stat_summary(fun = median, geom = "point", size = 1.5, colour = "black") +
+  facet_wrap(~ version, ncol = 1) + scale_fill_manual(values = celltype_cols, guide = "none") +
+  geom_hline(yintercept = 0, linetype = 3, colour = "grey50") +
+  labs(x = NULL, y = "biotin", title = "Biotin by broad cell type, all donors") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r celltype-table}
+# Median and positive fraction per cell type, both versions.
+ct_tab <- long %>% group_by(version, celltype) %>%
+  summarise(n_cells = n(), median = median(value), q25 = quantile(value, 0.25), q75 = quantile(value, 0.75),
+            frac_positive = mean(value > params$positive_gate), .groups = "drop")
+write.csv(ct_tab, file.path(TAB_DIR, "biotin_by_celltype.csv"), row.names = FALSE)
+knitr::kable(ct_tab %>% select(version, celltype, n_cells, median, frac_positive) %>%
+               pivot_wider(names_from = version, values_from = c(median, frac_positive)),
+             digits = 2, caption = sprintf("Median biotin and fraction of cells above %g, per cell type", params$positive_gate))
+```
+
+```{r by-celltype-run, fig.height=7, fig.width=13}
+# Per-run medians per cell type: does the anchoring bring the runs
+# together? Cell types with fewer than min_cells cells in a run are skipped.
+run_med <- long %>% group_by(version, celltype, run) %>% summarise(n = n(), median = median(value), .groups = "drop") %>% filter(n >= params$min_cells)
+write.csv(run_med, file.path(TAB_DIR, "biotin_celltype_run_medians.csv"), row.names = FALSE)
+ggplot(run_med, aes(x = celltype, y = median, colour = run)) +
+  geom_point(position = position_dodge(width = 0.6), size = 2) +
+  facet_wrap(~ version, ncol = 1, scales = "free_y") + scale_colour_manual(values = run_cols) +
+  labs(x = NULL, y = "median biotin", title = "Per-run medians per cell type") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r by-celltype-run-violin, fig.height=14, fig.width=14}
+# Full distributions per cell type and run, anchored values.
+ggplot(cells, aes(x = run, y = `DSB anchored`, fill = run)) +
+  geom_violin(scale = "width", linewidth = 0.2) + stat_summary(fun = median, geom = "point", size = 1, colour = "black") +
+  facet_wrap(~ celltype, ncol = 5, scales = "free_y") + scale_fill_manual(values = run_cols, guide = "none") +
+  geom_hline(yintercept = 0, linetype = 3, colour = "grey50") +
+  labs(x = NULL, y = "biotin, DSB anchored", title = "Biotin per cell type and run (anchored)")
+```
+
+# Donors
+
+```{r donor-heatmap, fig.height=8, fig.width=12}
+# Donor x cell type medians of anchored biotin (>= min_cells cells),
+# donors ordered by run then category.
+dm <- cells %>% group_by(run, donor, category, celltype) %>% summarise(n = n(), median = median(`DSB anchored`), .groups = "drop") %>%
+  filter(n >= params$min_cells)
+write.csv(dm, file.path(TAB_DIR, "biotin_donor_celltype_medians_anchored.csv"), row.names = FALSE)
+donor_order <- dm %>% distinct(run, category, donor) %>% arrange(run, category, donor) %>% pull(donor)
+m <- dm %>% select(donor, celltype, median) %>% pivot_wider(names_from = donor, values_from = median) %>% column_to_rownames("celltype") %>% as.matrix()
+m <- m[intersect(celltype_order, rownames(m)), donor_order]
+ann <- dm %>% distinct(donor, run, category) %>% column_to_rownames("donor") %>% mutate(run = as.character(run), category = as.character(category)) %>% .[donor_order, ]
+pheatmap::pheatmap(m, cluster_rows = FALSE, cluster_cols = FALSE, annotation_col = ann,
+                   annotation_colors = list(run = run_cols, category = cat_cols[unique(ann$category)]),
+                   color = colorRampPalette(c("white", "#FEE391", "#EC7014", "#662506"))(51), na_col = "grey90",
+                   display_numbers = FALSE, fontsize = 9, main = "Median anchored biotin per donor and cell type (grey = < 20 cells)")
+```
+
+```{r by-category, fig.height=7, fig.width=14}
+# Cancer and normal side by side per cell type, anchored values: split
+# violins (the cell line and the B-ALL sample are left out of this panel;
+# both are in the donor plots below). Bar = median.
+cn <- cells %>% filter(category %in% c("Cancer", "Normal"), donor != "HBDN498-TP53") %>% mutate(category = droplevels(category))
+ggplot(cn, aes(x = celltype, y = `DSB anchored`, fill = category)) +
+  geom_violin(scale = "width", linewidth = 0.2, position = position_dodge(width = 0.85)) +
+  stat_summary(fun = median, geom = "point", size = 1, colour = "black", position = position_dodge(width = 0.85)) +
+  scale_fill_manual(values = cat_cols[c("Cancer", "Normal")]) + geom_hline(yintercept = 0, linetype = 3, colour = "grey50") +
+  labs(x = NULL, y = "biotin, DSB anchored", title = "Biotin per cell type, AML vs normal donors") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r by-category-table}
+# Medians per cell type and category, with the number of donors behind
+# each, and a donor-level Wilcoxon test (donor medians, >= min_cells cells)
+# where at least two normals are available.
+cn_donor <- cn %>% group_by(celltype, category, donor) %>% summarise(n = n(), median = median(`DSB anchored`), .groups = "drop") %>% filter(n >= params$min_cells)
+cn_tab <- cn_donor %>% group_by(celltype) %>%
+  summarise(n_cancer_donors = sum(category == "Cancer"), n_normal_donors = sum(category == "Normal"),
+            median_cancer = median(median[category == "Cancer"]), median_normal = median(median[category == "Normal"]),
+            p_wilcox_donor = if (sum(category == "Cancer") >= 2 && sum(category == "Normal") >= 2)
+              wilcox.test(median[category == "Cancer"], median[category == "Normal"])$p.value else NA_real_, .groups = "drop")
+write.csv(cn_tab, file.path(TAB_DIR, "biotin_cancer_vs_normal_by_celltype.csv"), row.names = FALSE)
+knitr::kable(cn_tab, digits = 3, caption = "Anchored biotin, AML vs normal: median of donor medians per cell type, and a donor-level Wilcoxon test")
+```
+
+```{r donor-medians-plot, fig.height=7, fig.width=13}
+# Donor medians per cell type, coloured by category, shaped by run - the
+# donor-level view.
+ggplot(dm, aes(x = celltype, y = median, colour = category)) +
+  geom_jitter(width = 0.2, size = 1.8, alpha = 0.8) + scale_colour_manual(values = cat_cols) +
+  geom_hline(yintercept = 0, linetype = 3, colour = "grey50") +
+  labs(x = NULL, y = "median anchored biotin per donor", title = "Donor medians per cell type") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r positive-fraction, fig.height=6, fig.width=13}
+# Fraction of biotin-positive cells (anchored > gate) per donor and cell type.
+pf <- cells %>% group_by(run, donor, category, celltype) %>%
+  summarise(n = n(), frac_positive = mean(`DSB anchored` > params$positive_gate), .groups = "drop") %>% filter(n >= params$min_cells)
+write.csv(pf, file.path(TAB_DIR, "biotin_positive_fraction_donor_celltype.csv"), row.names = FALSE)
+ggplot(pf, aes(x = celltype, y = frac_positive, colour = category)) +
+  geom_jitter(width = 0.2, size = 1.8, alpha = 0.8) + scale_colour_manual(values = cat_cols) + ylim(0, 1) +
+  labs(x = NULL, y = sprintf("fraction of cells with anchored biotin > %g", params$positive_gate), title = "Biotin-positive fraction per donor and cell type") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+# HSC/MPP-LMPP: biotin-high vs biotin-low, pathway activity by AUCell
+
+```{r hsc-groups}
+# The compartment cells (HSC MPP + LMPP) with RNA from report 34's object.
+# High/low is defined WITHIN each donor - above or below that donor's
+# median anchored biotin in the compartment - so the comparison is not a
+# donor or run comparison in disguise. Donors with fewer than 2 x
+# min_cells compartment cells are left out.
+suppressPackageStartupMessages({ library(Seurat); library(AUCell) })
+hsc <- readRDS("../../results/hsc_lmpp_umap/cache/hsc_lmpp_harmony.rds")
+comp <- cells %>% filter(celltype %in% c("HSC MPP", "LMPP"), cell %in% colnames(hsc)) %>%
+  group_by(donor) %>% filter(n() >= 2 * params$min_cells) %>%
+  mutate(biotin_group = ifelse(`DSB anchored` > median(`DSB anchored`), "biotin_high", "biotin_low")) %>% ungroup() %>%
+  mutate(biotin_group = factor(biotin_group, levels = c("biotin_low", "biotin_high")))
+hsc <- subset(hsc, cells = comp$cell)
+cat(sprintf("%d compartment cells from %d donors; %d high / %d low\n", nrow(comp), n_distinct(comp$donor),
+            sum(comp$biotin_group == "biotin_high"), sum(comp$biotin_group == "biotin_low")))
+knitr::kable(comp %>% group_by(run, donor, category) %>%
+               summarise(n_cells = n(), donor_median = median(`DSB anchored`), high_mean = mean(`DSB anchored`[biotin_group == "biotin_high"]),
+                         low_mean = mean(`DSB anchored`[biotin_group == "biotin_low"]), .groups = "drop"),
+             digits = 2, caption = "Compartment cells per donor and the within-donor split")
+```
+
+```{r hsc-biotin-plot, fig.height=5, fig.width=12}
+# Anchored biotin in the compartment per donor, with the split shown.
+ggplot(comp, aes(x = donor, y = `DSB anchored`, fill = category)) +
+  geom_violin(scale = "width", linewidth = 0.2) + stat_summary(fun = median, geom = "point", size = 1) +
+  scale_fill_manual(values = cat_cols) + facet_grid(. ~ run, scales = "free_x", space = "free_x") +
+  labs(x = NULL, y = "biotin, DSB anchored", title = "HSC/MPP-LMPP: anchored biotin per donor (dot = median = the high/low split)") +
+  theme(axis.text.x = element_text(angle = 60, hjust = 1))
+```
+
+```{r aucell}
+# AUCell on the log-normalised RNA of the compartment cells: per cell, the
+# area under the recovery curve of each gene set within the top 5% of the
+# cell's expression ranking. Gene sets: MSigDB Hallmark (50) and KEGG
+# legacy (C2 CP:KEGG_LEGACY), as in 27a. Cached.
+AUC_PATH <- file.path(OUT_DIR, "hsc_lmpp_aucell.rds")
+if (!file.exists(AUC_PATH)) {
+  # msigdbr renamed category/subcategory to collection/subcollection in
+  # recent versions; try the new names first.
+  get_sets <- function(...) tryCatch(msigdbr::msigdbr(species = "Homo sapiens", ...), error = function(e) NULL)
+  h <- get_sets(collection = "H"); if (is.null(h)) h <- get_sets(category = "H")
+  k <- get_sets(collection = "C2", subcollection = "CP:KEGG_LEGACY"); if (is.null(k)) k <- get_sets(category = "C2", subcategory = "CP:KEGG")
+  sets <- bind_rows(h %>% mutate(source = "HALLMARK"), k %>% mutate(source = "KEGG"))
+  gene_sets <- split(sets$gene_symbol, sets$gs_name)
+  expr <- LayerData(hsc, assay = "RNA", layer = "data")
+  rankings <- AUCell_buildRankings(expr, plotStats = FALSE, verbose = FALSE)
+  auc <- AUCell_calcAUC(gene_sets, rankings, aucMaxRank = ceiling(0.05 * nrow(expr)), verbose = FALSE)
+  saveRDS(list(auc = getAUC(auc), source = sets %>% distinct(gs_name, source)), AUC_PATH)
+}
+aucl <- readRDS(AUC_PATH); auc_mat <- aucl$auc[, comp$cell]
+cat(sprintf("%d gene sets scored on %d cells\n", nrow(auc_mat), ncol(auc_mat)))
+```
+
+```{r aucell-test}
+# Per gene set: cell-level difference in median AUC (high - low) with a
+# Wilcoxon p (cells are not independent, so this is descriptive), and the
+# donor-level test - the high - low difference in median AUC within each
+# donor, tested across donors with a paired t-test. That is the result to
+# trust. FDR over all gene sets.
+auc_long <- as.data.frame(t(auc_mat)) %>% rownames_to_column("cell") %>%
+  pivot_longer(-cell, names_to = "gs_name", values_to = "AUC") %>%
+  left_join(comp %>% select(cell, donor, category, biotin_group), by = "cell")
+cell_lvl <- auc_long %>% group_by(gs_name) %>%
+  summarise(median_high = median(AUC[biotin_group == "biotin_high"]), median_low = median(AUC[biotin_group == "biotin_low"]),
+            p_cell = wilcox.test(AUC[biotin_group == "biotin_high"], AUC[biotin_group == "biotin_low"])$p.value, .groups = "drop")
+donor_lvl <- auc_long %>% group_by(gs_name, donor) %>%
+  summarise(diff = median(AUC[biotin_group == "biotin_high"]) - median(AUC[biotin_group == "biotin_low"]), .groups = "drop") %>%
+  group_by(gs_name) %>%
+  summarise(n_donors = n(), mean_donor_diff = mean(diff), n_donors_positive = sum(diff > 0),
+            p_donor = if (n() >= 3) t.test(diff)$p.value else NA_real_, .groups = "drop")
+path_res <- cell_lvl %>% inner_join(donor_lvl, by = "gs_name") %>% left_join(aucl$source, by = "gs_name") %>%
+  mutate(diff_cell = median_high - median_low, fdr_cell = p.adjust(p_cell, "BH"), fdr_donor = p.adjust(p_donor, "BH")) %>%
+  arrange(p_donor)
+write.csv(path_res, file.path(TAB_DIR, "hsc_lmpp_aucell_biotin_high_vs_low.csv"), row.names = FALSE)
+DT::datatable(path_res %>% mutate(across(where(is.numeric), ~ signif(.x, 3))) %>%
+                select(gs_name, source, diff_cell, fdr_cell, n_donors, n_donors_positive, mean_donor_diff, fdr_donor),
+              rownames = FALSE, options = list(pageLength = 15), caption = "Pathway AUC, biotin-high vs biotin-low in HSC/MPP-LMPP")
+```
+
+```{r aucell-top, fig.height=9, fig.width=11}
+# The 25 gene sets with the strongest donor-level evidence: mean within-
+# donor difference in median AUC, with each donor as a point.
+top <- path_res %>% filter(!is.na(p_donor)) %>% slice_min(p_donor, n = 25) %>%
+  # Hallmark and KEGG share set names (GLYCOLYSIS, OXIDATIVE_PHOSPHORYLATION),
+  # so the source stays in the label to keep it unique.
+  mutate(label = paste0(str_remove(gs_name, "^HALLMARK_|^KEGG_"), " (", substr(source, 1, 1), ")"), label = factor(label, levels = rev(label)))
+top_donor <- auc_long %>% filter(gs_name %in% top$gs_name) %>% group_by(gs_name, donor, category) %>%
+  summarise(diff = median(AUC[biotin_group == "biotin_high"]) - median(AUC[biotin_group == "biotin_low"]), .groups = "drop") %>%
+  left_join(top %>% select(gs_name, label, source), by = "gs_name")
+ggplot(top_donor, aes(x = diff, y = label)) +
+  geom_vline(xintercept = 0, linetype = 3) +
+  geom_jitter(aes(colour = category), height = 0.15, size = 1.6, alpha = 0.8) +
+  stat_summary(fun = mean, geom = "point", shape = 124, size = 6, colour = "black") +
+  scale_colour_manual(values = cat_cols) +
+  facet_grid(source ~ ., scales = "free_y", space = "free_y") +
+  labs(x = "within-donor difference in median AUC (biotin-high minus biotin-low)", y = NULL,
+       title = "HSC/MPP-LMPP: pathway activity, biotin-high vs biotin-low (points = donors, bar = mean)")
+```
+
+```{r aucell-violins, fig.height=8, fig.width=13}
+# Cell-level AUC distributions for the top 12 gene sets, high vs low.
+top12 <- head(top$gs_name, 12)
+ggplot(auc_long %>% filter(gs_name %in% top12) %>% mutate(gs_name = factor(gs_name, levels = top12)),
+       aes(x = biotin_group, y = AUC, fill = biotin_group)) +
+  geom_violin(scale = "width", linewidth = 0.2) + geom_boxplot(width = 0.15, outlier.size = 0.2, linewidth = 0.3) +
+  facet_wrap(~ gs_name, scales = "free_y", ncol = 4) +
+  scale_fill_manual(values = c(biotin_low = "grey70", biotin_high = "#EC7014"), guide = "none") +
+  labs(x = NULL, y = "AUCell AUC", title = "Top gene sets: AUC per cell, biotin-high vs biotin-low")
+```
+
+# Session info
+
+```{r session}
+sessionInfo()
+```

@@ -1,0 +1,338 @@
+---
+title: "Stem/progenitor UMAP, Harmony on run + donor"
+subtitle: "Same cells and PCA as script 44; Harmony setting chosen by script 44b"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  sp_cache: "../../results/stem_progenitor_umap/cache"
+  bench_cache: "../../results/harmony_benchmark/cache"
+  hsc_cache: "../../results/hsc_lmpp_umap/cache"
+  out_dir: "../../results/stem_progenitor_umap_donor"
+  # NULL = take theta and lambda from script 44b's best run + donor setting;
+  # set numbers here to override.
+  theta: NULL
+  lambda: NULL
+  n_dims: 30
+  cluster_resolution: 0.3
+  rebuild: FALSE
+---
+
+```{r setup, include=FALSE}
+# Figures as PNG in the HTML plus a PDF copy with prefix "44a_".
+PDF_DIR <- "../../results/figures/pdfs"
+dir.create(PDF_DIR, recursive = TRUE, showWarnings = FALSE)
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 7, dev = c("png", "pdf"), dpi = 150,
+                      fig.path = file.path(PDF_DIR, "44a_"))
+
+# Packages: Seurat + harmony for the embedding, tidyverse pieces for plots.
+suppressPackageStartupMessages({
+  library(Seurat); library(SeuratObject); library(harmony)
+  library(dplyr); library(tidyr); library(tibble); library(stringr); library(purrr)
+  library(ggplot2); library(scales); library(DT); library(patchwork)
+})
+set.seed(1234)
+theme_set(theme_bw(base_size = 12))
+
+# Output folders. Cache file names match script 44's, so script 45 (and
+# later scripts) can switch between the two embeddings by changing only
+# their sp_cache path.
+OUT_DIR <- params$out_dir; CACHE_DIR <- file.path(OUT_DIR, "cache"); TAB_DIR <- file.path(OUT_DIR, "tables")
+for (d in c(OUT_DIR, CACHE_DIR, TAB_DIR)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+# Shared bespoke cell type palette (Stromal = grey25) and lineage_of().
+source("../lab_archives/7.Benchmarking-cell_type_annotation/00.celltype_palette.R")
+
+# Group colours identical to script 44.
+run_cols  <- setNames(RColorBrewer::brewer.pal(6, "Dark2"), paste0("LK", 1:6))
+cat_cols  <- c(Cancer = "#E31A1C", Normal = "#2171B5")
+geno_cols <- c(Normal = "#2171B5", TP53 = "#B2182B", FLT3 = "#E08214", `KRAS/NRAS` = "#7B3294", Other = "grey50")
+disease_cols <- c(Healthy = "#2171B5", Diagnosis = "#FDB863", Refractory = "#5E3C99", Unknown = "grey70")
+zeng_cols <- c(`c01 - HSC/MPP` = "#1B7837", `c02 - LMPP` = "#35B7E5", `c03 - Early Lymphoid` = "#2166AC",
+               `c04 - HSC/MEP` = "#A6D854", `c05 - MEP/MkP` = "#BC80BD", `c06 - Erythroid` = "#C51B8A",
+               `c07 - Early Myeloid` = "#E6AB02", `c08 - Intermediate` = "#F16913",
+               `c09 - Intermediate / pDC` = "#8C510A", `c10 - GMP` = "#6A3D9A",
+               `c11 - ProMono` = "#FB9A99", `c12 - Mono` = "#B2182B")
+shuffle_rows <- function(d) d[sample.int(nrow(d)), , drop = FALSE]
+```
+
+# Aim
+
+The same stem/progenitor compartment as script 44, re-integrated with Harmony on
+**run and donor**, so that clusters reflect cell states shared across patients
+rather than individual patients. Everything else - cells, variable genes, PCA,
+UMAP and clustering settings - is identical to script 44, so the two reports can
+be compared figure by figure.
+
+The price of correcting on donor: differences that are mostly between donors
+(AML vs normal, genotype group) are partly removed from the embedding too. This
+affects the UMAP and clusters only; pseudobulk DE (script 45) uses raw counts.
+
+# Conclusions
+
+*To be filled in once the figures have been reviewed.*
+
+# Harmony setting
+
+```{r setting}
+# theta and lambda: from params if given, otherwise the best run + donor
+# setting in script 44b's benchmark. Stops if neither is available, rather
+# than silently falling back to defaults.
+rec_path <- file.path(params$bench_cache, "harmony_recommendation.rds")
+if (is.null(params$theta) || is.null(params$lambda)) {
+  if (!file.exists(rec_path)) stop("No theta/lambda given and no script 44b recommendation at ", rec_path, " - render 44b first.")
+  rec <- readRDS(rec_path)$best_run_donor
+  THETA <- rec$theta; LAMBDA <- rec$lambda; source_txt <- sprintf("script 44b, best run + donor setting (rank %d)", rec$rank)
+} else {
+  THETA <- params$theta; LAMBDA <- params$lambda; source_txt <- "set in params"
+}
+cat(sprintf("Harmony on run + donor: theta %g, lambda %g (%s)\n", THETA, LAMBDA, source_txt))
+```
+
+# Stem/progenitor UMAP
+
+```{r build-umap}
+# Start from script 44's object (raw counts, normalised data, the same 2000
+# HVGs and 50-PC PCA) and replace only the Harmony step: run and donor
+# (sample_name) as batch variables, one theta/lambda per variable. UMAP,
+# neighbours and clusters as in script 44. Cached; the cache is rebuilt if
+# the theta/lambda it was made with differ from the current ones.
+SUB_PATH <- file.path(CACHE_DIR, "stem_progenitor_harmony.rds")
+need_build <- !file.exists(SUB_PATH) || params$rebuild
+if (!need_build) {
+  obj <- readRDS(SUB_PATH)
+  need_build <- !identical(obj@misc$harmony_setting, c(theta = THETA, lambda = LAMBDA))
+}
+if (need_build) {
+  obj <- readRDS(file.path(params$sp_cache, "stem_progenitor_harmony.rds"))
+  obj[["umap"]] <- NULL; obj[["harmony"]] <- NULL
+  set.seed(1234)
+  obj <- RunHarmony(obj, group.by.vars = c("run", "sample_name"), reduction.use = "pca", reduction.save = "harmony",
+                    theta = c(THETA, THETA), lambda = c(LAMBDA, LAMBDA), project.dim = FALSE, verbose = FALSE)
+  obj <- RunUMAP(obj, reduction = "harmony", dims = 1:params$n_dims, reduction.name = "umap", verbose = FALSE)
+  obj <- FindNeighbors(obj, reduction = "harmony", dims = 1:params$n_dims, verbose = FALSE)
+  obj <- FindClusters(obj, resolution = params$cluster_resolution, cluster.name = "sp_cluster", verbose = FALSE)
+  obj@misc$harmony_setting <- c(theta = THETA, lambda = LAMBDA)
+  saveRDS(obj, SUB_PATH)
+}
+```
+
+```{r umap-table}
+# Per-cell table: script 44's table (same cells and metadata) with this
+# script's UMAP coordinates and clusters swapped in. Saved under the same
+# name as script 44's, for reuse by scripts 45+.
+um44 <- readRDS(file.path(params$sp_cache, "stem_progenitor_umap_cells.rds"))
+um <- as.data.frame(Embeddings(obj, "umap")) %>% setNames(c("UMAP1", "UMAP2")) %>% rownames_to_column("cell") %>%
+  mutate(sp_cluster = factor(obj$sp_cluster[cell])) %>%
+  left_join(um44 %>% select(-UMAP1, -UMAP2, -sp_cluster), by = "cell") %>%
+  mutate(sp_cluster_44 = um44$sp_cluster[match(cell, um44$cell)])
+stopifnot(nrow(um) == nrow(um44), !any(is.na(um$donor)))
+saveRDS(um, file.path(CACHE_DIR, "stem_progenitor_umap_cells.rds"))
+write.csv(um, file.path(TAB_DIR, "stem_progenitor_umap_cells.csv"), row.names = FALSE)
+# Copy the donor table so this cache folder is self-contained for script 45.
+file.copy(file.path(params$sp_cache, "cohort_donor_meta.rds"), file.path(CACHE_DIR, "cohort_donor_meta.rds"), overwrite = TRUE)
+cat(sprintf("%s cells, %d donors, %d clusters (script 44: %d)\n", comma(nrow(um)), n_distinct(um$donor),
+            n_distinct(um$sp_cluster), n_distinct(um$sp_cluster_44)))
+```
+
+```{r donor-dominance}
+# How donor-specific the clusters are, here and in script 44: for each
+# cluster, the share of cells from its largest donor. Clusters at >= 80%
+# are effectively one patient.
+dom <- bind_rows(um %>% count(sp_cluster, donor) %>% mutate(version = "44a: run + donor"),
+                 um %>% count(sp_cluster = sp_cluster_44, donor) %>% mutate(version = "44: run only")) %>%
+  group_by(version, sp_cluster) %>% summarise(cells = sum(n), top_donor = donor[which.max(n)], top_share = max(n) / sum(n), .groups = "drop")
+knitr::kable(dom %>% group_by(version) %>%
+               summarise(clusters = n(), `donor-private (>=80%)` = sum(top_share >= 0.8),
+                         `weighted mean top-donor share` = round(weighted.mean(top_share, cells), 2), .groups = "drop"),
+             caption = "Cluster donor dominance: script 44 vs this script")
+```
+
+```{r cluster-mapping, fig.height=6, fig.width=10}
+# How script 44's clusters map onto these ones (% of each 44 cluster).
+um %>% count(sp_cluster_44, sp_cluster) %>% group_by(sp_cluster_44) %>% mutate(pct = 100 * n / sum(n)) %>%
+  ggplot(aes(sp_cluster, sp_cluster_44, fill = pct)) + geom_tile() + scale_fill_viridis_c(direction = -1) +
+  labs(x = "cluster, run + donor (44a)", y = "cluster, run only (44)", fill = "% of 44 cluster", title = "Cluster correspondence")
+```
+
+```{r composition-donor, fig.height=6, fig.width=12}
+# Donor contribution and cell type mix (unchanged from script 44 - same cells).
+p_n <- um %>% count(donor, genotype_group) %>%
+  ggplot(aes(donor, n, fill = genotype_group)) + geom_col() + scale_fill_manual(values = geno_cols) +
+  scale_y_continuous(labels = comma) + labs(x = NULL, y = "cells", fill = "Genotype group", title = "Cells per donor in the compartment") +
+  theme(axis.text.x = element_blank(), axis.ticks.x = element_blank())
+p_ct <- um %>% count(donor, celltype) %>% group_by(donor) %>% mutate(pct = 100 * n / sum(n)) %>%
+  ggplot(aes(donor, pct, fill = celltype)) + geom_col() + scale_fill_manual(values = celltype_cols) +
+  labs(x = NULL, y = "% of compartment cells", fill = "Cell type", title = "Stem/progenitor cell type mix per donor") +
+  theme(axis.text.x = element_text(angle = 60, hjust = 1))
+p_n / p_ct + plot_layout(heights = c(1, 2))
+```
+
+# What maps where on the run + donor UMAP
+
+Each variable is shown twice: all cells coloured on one UMAP, then one panel per
+level with the other cells in grey for position.
+
+```{r umap-helpers}
+# Plotting helpers, identical to script 44.
+# umap_joint(): all cells coloured by `var`, drawn in random order; optional
+# labels at each level's median position.
+umap_joint <- function(d, var, cols = NULL, title = var, label = FALSE, legend_ncol = 1) {
+  p <- ggplot(shuffle_rows(d), aes(UMAP1, UMAP2, colour = .data[[var]])) + geom_point(size = 0.15, alpha = 0.6) +
+    guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1), ncol = legend_ncol)) +
+    theme_void(base_size = 12) + labs(title = title, colour = NULL)
+  p <- if (is.null(cols)) p + scale_colour_hue() else p + scale_colour_manual(values = cols)
+  if (label) {
+    lab <- d %>% group_by(.data[[var]]) %>% summarise(UMAP1 = median(UMAP1), UMAP2 = median(UMAP2), n = n(), .groups = "drop") %>% filter(n >= 100)
+    p <- p + geom_text(data = lab, aes(UMAP1, UMAP2, label = .data[[var]]), colour = "black", size = 3.2, fontface = "bold", inherit.aes = FALSE)
+  }
+  p
+}
+# umap_facet(): one panel per level of `var`, that level coloured on a grey
+# background of the whole compartment; panel titles carry the cell count.
+umap_facet <- function(d, var, cols = NULL, ncol = 4, title = var) {
+  d <- d %>% add_count(.data[[var]], name = "n_lvl") %>% mutate(panel = sprintf("%s (n=%s)", .data[[var]], comma(n_lvl)))
+  d$panel <- factor(d$panel, levels = unique(d$panel[order(d[[var]])]))
+  p <- ggplot(d, aes(UMAP1, UMAP2)) + geom_point(data = d %>% select(UMAP1, UMAP2), colour = "grey88", size = 0.1) +
+    geom_point(aes(colour = .data[[var]]), size = 0.2, alpha = 0.7, show.legend = FALSE) +
+    facet_wrap(~ panel, ncol = ncol) + theme_void(base_size = 11) +
+    theme(strip.text = element_text(size = 10, face = "bold", margin = margin(b = 3))) + labs(title = title)
+  if (is.null(cols)) p + scale_colour_hue() else p + scale_colour_manual(values = cols)
+}
+```
+
+## Broad cell type
+
+```{r umap-celltype, fig.height=7, fig.width=10}
+umap_joint(um, "celltype", celltype_cols, "Broad cell type", label = TRUE)
+```
+
+```{r umap-celltype-facet, fig.height=8, fig.width=13}
+umap_facet(um, "celltype", celltype_cols, ncol = 4, title = "Broad cell type, one panel each")
+```
+
+## Fine cell state (BoneMarrowMap)
+
+```{r umap-fine, fig.height=8, fig.width=12}
+umap_joint(um, "predicted_CellType", NULL, "Fine BoneMarrowMap cell state", label = TRUE, legend_ncol = 2)
+```
+
+## Clusters
+
+```{r umap-cluster, fig.height=7, fig.width=9}
+umap_joint(um, "sp_cluster", NULL, sprintf("Clusters (resolution %g)", params$cluster_resolution), label = TRUE)
+```
+
+```{r cluster-composition, fig.height=9, fig.width=12}
+# What each cluster is made of, as % of the cluster's cells.
+comp_bar <- function(var, cols, title) um %>% count(sp_cluster, .data[[var]]) %>% group_by(sp_cluster) %>% mutate(pct = 100 * n / sum(n)) %>%
+  ggplot(aes(sp_cluster, pct, fill = .data[[var]])) + geom_col() + scale_fill_manual(values = cols) +
+  labs(x = "cluster", y = "% of cluster", fill = NULL, title = title)
+(comp_bar("celltype", celltype_cols, "Cell type") + comp_bar("category", cat_cols, "Sample type")) /
+  (comp_bar("genotype_group", geno_cols, "Genotype group") + comp_bar("run", run_cols, "Batch"))
+```
+
+## Sample type (normal vs AML)
+
+```{r umap-category, fig.height=6, fig.width=14}
+umap_joint(um, "category", cat_cols, "Sample type") + umap_facet(um, "category", cat_cols, ncol = 2, title = "") + plot_layout(widths = c(1, 2))
+```
+
+## Genotype group
+
+```{r umap-genotype, fig.height=7, fig.width=8}
+umap_joint(um, "genotype_group", geno_cols, "Genotype group")
+```
+
+```{r umap-genotype-facet, fig.height=7, fig.width=13}
+umap_facet(um, "genotype_group", geno_cols, ncol = 3, title = "Genotype group, one panel each")
+```
+
+## Disease state
+
+```{r umap-disease, fig.height=6, fig.width=16}
+umap_joint(um, "disease_state", disease_cols, "Disease state") + umap_facet(um, "disease_state", disease_cols, ncol = 4, title = "") +
+  plot_layout(widths = c(1, 3))
+```
+
+## Batch (run)
+
+```{r umap-batch, fig.height=7, fig.width=8}
+umap_joint(um, "run", run_cols, "Batch (run)")
+```
+
+```{r umap-batch-facet, fig.height=7, fig.width=12}
+umap_facet(um, "run", run_cols, ncol = 3, title = "Batch, one panel each")
+```
+
+## Zeng differentiation pattern of the donor
+
+```{r umap-zeng, fig.height=7, fig.width=9}
+umap_joint(um, "zeng_pattern", zeng_cols, "Donor Zeng differentiation pattern")
+```
+
+```{r umap-zeng-facet, fig.height=8, fig.width=13}
+umap_facet(um, "zeng_pattern", zeng_cols, ncol = 4, title = "Zeng pattern, one panel each")
+```
+
+## Donor
+
+```{r umap-donor, fig.height=8, fig.width=10}
+# One colour per donor, oncoprint order (same colours as script 44).
+donor_order <- levels(um$donor)
+donor_cols <- setNames(c(RColorBrewer::brewer.pal(12, "Paired"), RColorBrewer::brewer.pal(8, "Dark2"))[seq_along(donor_order)], donor_order)
+umap_joint(um, "donor", donor_cols, "Donor")
+```
+
+```{r umap-donor-facet, fig.height=13, fig.width=14}
+# Per donor panels coloured by genotype group, in oncoprint order.
+um_d <- um %>% add_count(donor, name = "n_d") %>% mutate(panel = factor(sprintf("%s (n=%s)", donor, comma(n_d)), levels = unique(sprintf("%s (n=%s)", donor, comma(n_d))[order(donor)])))
+ggplot(um_d, aes(UMAP1, UMAP2)) + geom_point(data = um %>% select(UMAP1, UMAP2), colour = "grey88", size = 0.1) +
+  geom_point(aes(colour = genotype_group), size = 0.25, alpha = 0.8) + scale_colour_manual(values = geno_cols) +
+  facet_wrap(~ panel, ncol = 5) + theme_void(base_size = 11) +
+  theme(strip.text = element_text(size = 9, face = "bold", margin = margin(b = 3)), legend.position = "bottom") +
+  guides(colour = guide_legend(override.aes = list(size = 3))) + labs(colour = "Genotype group", title = "Each donor against the whole compartment")
+```
+
+## Cell cycle
+
+```{r umap-cycle, fig.height=6, fig.width=16}
+cyc_cols <- c(G1 = "grey60", S = "#E6AB02", G2M = "#D95F02", `Not scored` = "grey90")
+umap_joint(um, "cell_cycle", cyc_cols, "Cell-cycle phase") + umap_facet(um %>% filter(cell_cycle != "Not scored"), "cell_cycle", cyc_cols, ncol = 3, title = "") +
+  plot_layout(widths = c(1, 2.5))
+```
+
+## Tumour-cell calls (numbat, copyKAT)
+
+```{r umap-malignancy, fig.height=11, fig.width=14}
+numbat_cols <- c(`CNV clone assigned` = "#B2182B", `No CNV clone` = "grey75")
+copykat_cols <- c(aneuploid = "#B2182B", diploid = "#2166AC", not.defined = "grey75", `not run` = "grey90")
+(umap_joint(um, "numbat", numbat_cols, "Numbat CNV clone") + umap_facet(um, "numbat", numbat_cols, ncol = 2, title = "")) /
+  (umap_joint(um, "copykat", copykat_cols, "copyKAT call") + umap_facet(um, "copykat", copykat_cols, ncol = 2, title = ""))
+```
+
+## Sequencing depth
+
+```{r umap-depth, fig.height=6, fig.width=8}
+ggplot(um %>% arrange(nCount_RNA), aes(UMAP1, UMAP2, colour = log10(nCount_RNA))) + geom_point(size = 0.15, alpha = 0.7) +
+  scale_colour_viridis_c(direction = -1) + theme_void(base_size = 12) + labs(colour = "log10 RNA UMIs", title = "RNA UMIs per cell")
+```
+
+# Saved for scripts 45+
+
+```{r saved-objects}
+# Same file names as script 44's cache; point a later script's sp_cache at
+# this folder to use the run + donor embedding.
+knitr::kable(tibble(object = c("Stem/progenitor Seurat object (run + donor Harmony, UMAP, sp_cluster)",
+                               "Per-cell table (UMAP, cluster, script 44 cluster, metadata)", "Donor table + donor order (copied from 44)"),
+                    path = file.path(CACHE_DIR, c("stem_progenitor_harmony.rds", "stem_progenitor_umap_cells.rds", "cohort_donor_meta.rds"))))
+```
+
+```{r session}
+sessionInfo()
+```

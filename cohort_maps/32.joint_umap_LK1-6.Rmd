@@ -1,0 +1,531 @@
+---
+title: "Joint UMAP across runs LK1-LK6"
+subtitle: "De novo Harmony integration, bone-marrow projected annotation, HSC composition"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+    self_contained: true
+params:
+  results_nf: "../../results_nf"
+  out_dir: "../../results/joint_umap"
+  annot_dir: "../../annotation"
+  onco_dir: "../../results/oncoprint"
+  n_hvg: 2000
+  n_pcs: 50
+  n_dims: 30
+  hsc_label: "HSC MPP"
+  exclude_donors: !r c("HBDN498-TP53", "normal-CD34-01")
+  rebuild: FALSE
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 7, dev = "png", dpi = 150)
+
+suppressPackageStartupMessages({
+  library(Seurat); library(SeuratObject); library(harmony)
+  library(dplyr); library(tidyr); library(tibble); library(stringr)
+  library(purrr); library(ggplot2); library(scales); library(readxl); library(DT); library(patchwork)
+})
+
+set.seed(1234)
+theme_set(theme_bw(base_size = 12))
+
+# Where everything lives. Paths are relative to this script's folder so the report is
+# portable across the cluster and the Mac mount.
+OUT_DIR   <- params$out_dir
+CACHE_DIR <- file.path(OUT_DIR, "cache")
+FIG_DIR   <- file.path(OUT_DIR, "figures")
+TAB_DIR   <- file.path(OUT_DIR, "tables")
+for (d in c(OUT_DIR, CACHE_DIR, FIG_DIR, TAB_DIR)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+INT_PATH <- file.path(CACHE_DIR, "joint_LK1-6_harmony.rds")
+
+# The project's bespoke cell-type palette. "Stromal" is not in the saved
+# palette but does occur in the projected annotation, and by project
+# convention it must always be present and grey - so it is added here
+# rather than being left to the automatic hue fallback.
+PALETTE_PATH <- file.path(params$annot_dir, "celltype_color_palette.rds")
+celltype_palette <- if (file.exists(PALETTE_PATH)) readRDS(PALETTE_PATH) else list()
+celltype_cols  <- c(celltype_palette$celltype_cols, "Stromal" = "grey70")
+celltype_order <- unique(c("Stromal", celltype_palette$celltype_order))
+lineage_cols   <- celltype_palette$lineage_cols
+
+# Any level the bespoke palette does not name gets a generated colour, so a
+# new annotation label never silently breaks a plot.
+extend_palette <- function(base_cols, all_levels) {
+  missing <- setdiff(all_levels, names(base_cols))
+  if (length(missing) > 0) base_cols <- c(base_cols, setNames(scales::hue_pal()(length(missing)), missing))
+  base_cols
+}
+
+# 131k points overplot badly; shuffling row order stops whichever run was
+# merged last from sitting on top of all the others.
+shuffle_rows <- function(d) d[sample.int(nrow(d)), , drop = FALSE]
+```
+
+```{r manifest}
+# The six runs. LK1-LK5 use the pipeline's 11_final object; LK6 has not been
+# through 09-11 yet, so its 08_annotate object is used instead - noted
+# throughout the report because it is filtered slightly less than the rest.
+manifest <- tribble(
+  ~run,  ~run_folder,                          ~stage,        ~sample_dir, ~file,
+  "LK1", "260522_VH01624_461_222JLJVNX", "11_final",    "LK1-GEX",   "LK1_final.rds",
+  "LK2", "260528_VH01624_464_222K7VKNX", "11_final",    "LK2-GEX",   "LK2_final.rds",
+  "LK3", "260717_VH01624_477_222KG22NX", "11_final",    "LK3-GEX",   "LK3_final.rds",
+  "LK4", "260820_VH01624_484_222KYVGNX", "11_final",    "LK4-GEX",   "LK4_final.rds",
+  "LK5", "260825_VH01624_486_222LJKFNX", "11_final",    "LK5-GEX",   "LK5_final.rds",
+  "LK6", "260903_VH01624_488_222LJHVNX", "08_annotate", "LK6-GEX",   "demux_singlets_annotated_seurat.rds"
+) %>%
+  mutate(path = file.path(params$results_nf, run_folder, "rds", stage, sample_dir, "rds", file))
+
+stopifnot(all(file.exists(manifest$path)))
+```
+
+```{r slim-objects}
+# Each source object carries five assays (RNA, HTO, ADT_raw, ADT_CLR,
+# CITE_DSB) plus scale.data and five reductions - far more than a joint UMAP
+# needs, and too much to hold six of at once in 16 GB. Each object is
+# therefore reduced to RNA counts plus the handful of metadata columns used
+# downstream, cached individually, and the full object dropped immediately.
+KEEP_MD <- c("orig.ident", "nCount_RNA", "nFeature_RNA", "percent.mt", "percent.ribo",
+             "sample_name", "vireo_donor", "hto_class", "HTO_singlet",
+             "predicted_CellType", "predicted_CellType_Broad", "predicted_CellType_prob",
+             "mapping_error_score")
+
+slim_path <- function(run) file.path(CACHE_DIR, paste0("slim_", run, ".rds"))
+
+for (i in seq_len(nrow(manifest))) {
+  r  <- manifest$run[i]
+  sp <- slim_path(r)
+  if (file.exists(sp) && !params$rebuild) next
+  o <- readRDS(manifest$path[i])
+  DefaultAssay(o) <- "RNA"
+  cts <- LayerData(o, assay = "RNA", layer = "counts")
+  md  <- o@meta.data[, intersect(KEEP_MD, colnames(o@meta.data)), drop = FALSE]
+  md$run <- r
+  s <- CreateSeuratObject(counts = cts, meta.data = md, project = r)
+  saveRDS(s, sp)
+  rm(o, cts, md, s); gc(verbose = FALSE)
+}
+```
+
+```{r integrate}
+# De novo integration: merge the six slimmed objects, normalise, take HVGs,
+# PCA, then Harmony correcting on run, then UMAP. scale.data is dropped
+# straight after PCA because at 2000 genes x 131k cells it is the single
+# largest object in memory and nothing downstream needs it.
+if (!file.exists(INT_PATH) || params$rebuild) {
+  objs <- lapply(manifest$run, function(r) readRDS(slim_path(r)))
+  names(objs) <- manifest$run
+
+  # Drop excluded donors before merging, so they never influence HVG
+  # selection, PCA or the Harmony correction - filtering afterwards would
+  # leave an embedding that had still been shaped by them. HBDN498-TP53 is
+  # B-ALL (a different disease) and normal-CD34-01 is the CD34-enriched
+  # normal whose composition is inconsistent with its label.
+  if (length(params$exclude_donors) > 0) {
+    objs <- lapply(objs, function(o) {
+      keep <- !(o$sample_name %in% params$exclude_donors)
+      if (all(keep)) o else subset(o, cells = colnames(o)[keep])
+    })
+    objs <- objs[vapply(objs, function(o) as.integer(ncol(o)), integer(1)) > 0]
+  }
+
+  obj <- merge(objs[[1]], y = objs[-1], add.cell.ids = names(objs))
+  rm(objs); gc(verbose = FALSE)
+
+  obj <- JoinLayers(obj)
+  obj <- NormalizeData(obj, verbose = FALSE)
+  obj <- FindVariableFeatures(obj, nfeatures = params$n_hvg, verbose = FALSE)
+  obj <- ScaleData(obj, features = VariableFeatures(obj), verbose = FALSE)
+  obj <- RunPCA(obj, features = VariableFeatures(obj), npcs = params$n_pcs, verbose = FALSE)
+
+  obj[["RNA"]]$scale.data <- NULL
+  gc(verbose = FALSE)
+
+  # project.dim = FALSE because RunHarmony's default ProjectDim step needs the
+  # scale.data that was just dropped; projecting loadings is not used here.
+  obj <- RunHarmony(obj, group.by.vars = "run", reduction.use = "pca",
+                    reduction.save = "harmony", project.dim = FALSE, verbose = FALSE)
+  obj <- RunUMAP(obj, reduction = "harmony", dims = 1:params$n_dims,
+                 reduction.name = "umap", verbose = FALSE)
+
+  saveRDS(obj, INT_PATH)
+} else {
+  obj <- readRDS(INT_PATH)
+}
+```
+
+```{r annotation}
+# Genotype and disease status come from the oncoprint table, whose Donor_ID
+# matches the objects' sample_name exactly. The newest dated table is picked
+# up automatically so a regenerated oncoprint flows through without an edit.
+onco_files <- sort(list.files(params$onco_dir, pattern = "^AML_cohort_oncoprint_table_.*\\.xlsx$", full.names = TRUE))
+ONCO_PATH  <- tail(onco_files, 1)
+onco <- as.data.frame(read_excel(ONCO_PATH, sheet = 1))
+
+# The sample sheet is the authority on which samples are actually healthy
+# donors: three samples the oncoprint still lists as Cancer (HBDN557,
+# HBDN619, HBDN601) are recorded there as healthy. Sample_Sheet_ID joins the
+# two files directly, so no fuzzy name matching is needed. A sample listed
+# more than once counts as healthy if any of its rows say so.
+annot <- as.data.frame(read_excel(file.path(params$annot_dir, "AMGEN_project_samples.xlsx"), sheet = "Sheet1"))
+annot_healthy <- annot %>%
+  filter(!is.na(Sample)) %>%
+  transmute(Sample_Sheet_ID = Sample, timepoint = `Sample timepoint`) %>%
+  group_by(Sample_Sheet_ID) %>%
+  summarise(sheet_timepoint = paste(unique(na.omit(timepoint)), collapse = " / "),
+            sheet_healthy   = any(grepl("healthy", timepoint, ignore.case = TRUE)), .groups = "drop")
+
+MUT_COLS <- c("TP53", "KRAS_NRAS", "FLT3", "DNMT3A", "NPM1",
+              "Spliceosome", "KMT2A_translocation", "Complex_karyotype")
+
+# One compact genotype label per donor: the driver genes called mutant,
+# joined together. Normals and the cell line are labelled as such rather
+# than being lumped into a "no mutation" group with cancer samples.
+onco_flags <- onco %>%
+  mutate(across(all_of(MUT_COLS), ~ !is.na(.x) & .x %in% c("Mutant", "Yes"))) %>%
+  left_join(annot_healthy, by = "Sample_Sheet_ID")
+
+# Driver genes called mutant, pasted into one label per donor.
+mut_mat <- as.matrix(onco_flags[, MUT_COLS])
+mode(mut_mat) <- "logical"
+onco_flags$mutated_genes <- apply(mut_mat, 1, function(v) paste(MUT_COLS[which(v)], collapse = ", "))
+
+donor_meta <- onco_flags %>%
+  mutate(
+    sheet_healthy = ifelse(is.na(sheet_healthy), FALSE, sheet_healthy),
+    category = case_when(
+      !is.na(Sample_category) & Sample_category == "Cell line" ~ "Cell line",
+      sheet_healthy                                            ~ "Normal",
+      !is.na(Sample_category) & Sample_category == "Normal"    ~ "Normal",
+      TRUE                                                     ~ "Cancer"),
+    reclassified = !is.na(Sample_category) & Sample_category == "Cancer" & category == "Normal",
+    genotype = case_when(
+      category == "Cell line"  ~ "Cell line (MOLM13)",
+      category == "Normal"     ~ "Normal",
+      mutated_genes == ""      ~ "No driver called",
+      TRUE                     ~ mutated_genes),
+    disease_state = case_when(
+      category == "Normal"      ~ "Healthy",
+      category == "Cell line"   ~ "Cell line",
+      !is.na(Disease_state)     ~ Disease_state,
+      TRUE                      ~ "Unknown")) %>%
+  select(run_onco = Run, donor = Donor_ID, Sample_Sheet_ID, category, genotype,
+         disease_state, mutated_genes, reclassified, sheet_timepoint,
+         BM_Blast_pct, all_of(MUT_COLS), Other_mutations)
+
+# Attach donor-level annotation to every cell via sample_name.
+md <- obj@meta.data %>%
+  rownames_to_column("cell") %>%
+  left_join(donor_meta, by = c("sample_name" = "donor")) %>%
+  column_to_rownames("cell")
+obj@meta.data <- md[colnames(obj), ]
+
+obj$donor         <- obj$sample_name
+obj$celltype      <- factor(obj$predicted_CellType_Broad,
+                            levels = intersect(celltype_order, unique(obj$predicted_CellType_Broad)))
+obj$genotype      <- factor(obj$genotype)
+obj$category      <- factor(obj$category, levels = c("Cancer", "Normal", "Cell line"))
+obj$disease_state <- factor(obj$disease_state)
+
+# One tidy frame of coordinates + labels, reused by every plot below.
+umap_df <- as.data.frame(Embeddings(obj, "umap"))
+colnames(umap_df) <- c("UMAP_1", "UMAP_2")
+umap_df <- bind_cols(umap_df, obj@meta.data[, c("run", "donor", "celltype", "genotype",
+                                                "category", "disease_state")])
+```
+
+# Aim
+
+Build a single joint UMAP across all six sequencing runs (LK1-LK6), and use it to
+describe cell-type composition by bone-marrow projected annotation, by patient, and by
+genotype - then quantify the HSC/MPP compartment per patient, collated by genotype.
+
+# Cohort and inputs
+
+```{r cohort-table}
+# What went in: one row per run, with the object stage used and cell counts.
+umap_df %>%
+  count(run, donor) %>%
+  group_by(run) %>%
+  summarise(n_donors = n(), n_cells = sum(n),
+            donors = paste(donor, collapse = ", "), .groups = "drop") %>%
+  left_join(manifest %>% select(run, stage), by = "run") %>%
+  select(run, stage, n_donors, n_cells, donors) %>%
+  datatable(rownames = FALSE, options = list(dom = "t", pageLength = 10),
+            caption = sprintf(
+              "Runs included. LK6 uses the 08_annotate object because 11_final does not exist for that run yet.%s",
+              if (length(params$exclude_donors) > 0)
+                paste0(" Excluded donors: ", paste(params$exclude_donors, collapse = ", "), ".") else ""))
+```
+
+```{r reclass-table}
+# Explicit audit of the samples whose status changed once the sample sheet
+# was applied - these move from Cancer to Normal and are treated as healthy
+# donors everywhere below.
+rc <- donor_meta %>% filter(reclassified) %>%
+  select(donor, Sample_Sheet_ID, sheet_timepoint, category, genotype)
+if (nrow(rc) > 0) {
+  datatable(rc, rownames = FALSE, options = list(dom = "t"),
+            caption = "Samples reclassified Cancer -> Normal on the authority of AMGEN_project_samples.xlsx.")
+}
+```
+
+```{r donor-annot-table}
+# Full donor-level annotation actually used, so every label on the plots is traceable.
+donor_meta %>%
+  select(run_onco, donor, category, disease_state, genotype, BM_Blast_pct, Other_mutations) %>%
+  arrange(run_onco, donor) %>%
+  datatable(rownames = FALSE, options = list(pageLength = 25),
+            caption = "Donor-level annotation joined onto cells by sample_name.")
+```
+
+# Joint UMAP
+
+```{r umap-celltype, fig.height = 8}
+# The headline figure: every cell from all six runs in one embedding,
+# coloured by the BoneMarrowMap projected broad annotation.
+pal_ct <- extend_palette(celltype_cols, levels(droplevels(umap_df$celltype)))
+p_ct <- ggplot(shuffle_rows(umap_df), aes(UMAP_1, UMAP_2, colour = celltype)) +
+  geom_point(size = 0.15, alpha = 0.6) +
+  scale_colour_manual(values = pal_ct, name = "Projected\nannotation", na.value = "grey85") +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1), ncol = 1)) +
+  labs(title = "Joint UMAP, LK1-LK6, coloured by projected bone-marrow annotation",
+       subtitle = sprintf("%s cells, %s donors, Harmony-integrated on run",
+                          comma(nrow(umap_df)), n_distinct(umap_df$donor)))
+p_ct
+ggsave(file.path(FIG_DIR, "joint_umap_celltype.png"), p_ct, width = 11, height = 8, dpi = 300)
+```
+
+```{r umap-run}
+# Integration check: if Harmony has worked, runs should overlap rather than
+# forming six separate islands.
+p_run <- ggplot(shuffle_rows(umap_df), aes(UMAP_1, UMAP_2, colour = run)) +
+  geom_point(size = 0.15, alpha = 0.6) +
+  scale_colour_brewer(palette = "Dark2", name = "Run") +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+  labs(title = "Joint UMAP coloured by run", subtitle = "Integration check - runs should be intermixed")
+p_run
+ggsave(file.path(FIG_DIR, "joint_umap_run.png"), p_run, width = 11, height = 8, dpi = 300)
+```
+
+```{r umap-patient, fig.height = 8}
+# By patient. With 23 donors a single colour legend is crowded, so the same
+# data is also shown faceted, each donor against a grey backdrop of all cells.
+p_don <- ggplot(shuffle_rows(umap_df), aes(UMAP_1, UMAP_2, colour = donor)) +
+  geom_point(size = 0.15, alpha = 0.6) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1), ncol = 1)) +
+  labs(title = "Joint UMAP coloured by patient / donor", colour = "Donor")
+p_don
+ggsave(file.path(FIG_DIR, "joint_umap_patient.png"), p_don, width = 11, height = 8, dpi = 300)
+```
+
+```{r umap-patient-labelled, fig.height = 9, fig.width = 13}
+# Patient identity written onto the embedding itself rather than read off a
+# 23-entry colour legend. Each label is placed at the densest patch of that
+# donor's own cells: a plain centroid would land in empty space for donors
+# whose cells sit in several separate clusters, which most of them do.
+label_pos <- umap_df %>%
+  mutate(
+    bx = cut(UMAP_1, breaks = 60, labels = FALSE),
+    by = cut(UMAP_2, breaks = 60, labels = FALSE)
+  ) %>%
+  group_by(donor, bx, by) %>%
+  summarise(n = n(), x = median(UMAP_1), y = median(UMAP_2), .groups = "drop") %>%
+  group_by(donor) %>%
+  slice_max(n, n = 1, with_ties = FALSE) %>%
+  ungroup()
+
+p_don_lab <- ggplot(shuffle_rows(umap_df), aes(UMAP_1, UMAP_2)) +
+  geom_point(aes(colour = donor), size = 0.12, alpha = 0.5) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1), ncol = 1)) +
+  ggrepel::geom_label_repel(
+    data = label_pos,
+    aes(x = x, y = y, label = donor),
+    size = 2.7, label.size = 0.15, label.padding = 0.15,
+    box.padding = 0.45, alpha = 0.88,
+    segment.colour = "grey25", min.segment.length = 0, max.overlaps = Inf
+  ) +
+  labs(
+    title = "Joint UMAP with patients annotated in place",
+    subtitle = "Label marks the densest region of each donor's cells; colour is donor identity"
+  )
+p_don_lab
+ggsave(file.path(FIG_DIR, "joint_umap_patient_labelled.png"), p_don_lab,
+       width = 13, height = 9, dpi = 300)
+```
+
+```{r umap-celltype-labelled, fig.height = 9, fig.width = 11}
+# The same treatment for the projected annotation, so the main UMAP can be
+# read without cross-referencing the colour legend.
+ct_pos <- umap_df %>%
+  filter(!is.na(celltype)) %>%
+  group_by(celltype) %>%
+  summarise(x = median(UMAP_1), y = median(UMAP_2), .groups = "drop")
+
+p_ct_lab <- ggplot(shuffle_rows(umap_df), aes(UMAP_1, UMAP_2)) +
+  geom_point(aes(colour = celltype), size = 0.12, alpha = 0.5, show.legend = FALSE) +
+  scale_colour_manual(values = pal_ct, na.value = "grey85") +
+  ggrepel::geom_label_repel(
+    data = ct_pos,
+    aes(x = x, y = y, label = celltype),
+    size = 2.7, label.size = 0.15, label.padding = 0.15,
+    box.padding = 0.45, alpha = 0.88,
+    segment.colour = "grey25", min.segment.length = 0, max.overlaps = Inf
+  ) +
+  labs(title = "Joint UMAP with projected annotation labelled in place")
+p_ct_lab
+ggsave(file.path(FIG_DIR, "joint_umap_celltype_labelled.png"), p_ct_lab,
+       width = 11, height = 9, dpi = 300)
+```
+
+```{r umap-patient-facet, fig.height = 12, fig.width = 12}
+bg <- umap_df %>% select(UMAP_1, UMAP_2)
+p_don_f <- ggplot(umap_df, aes(UMAP_1, UMAP_2)) +
+  geom_point(data = bg, colour = "grey88", size = 0.1) +
+  geom_point(aes(colour = category), size = 0.15, alpha = 0.7) +
+  scale_colour_manual(values = c(Cancer = "#E31A1C", Normal = "#2171B5", `Cell line` = "grey30")) +
+  facet_wrap(~ donor, ncol = 5) +
+  labs(title = "Joint UMAP per patient", colour = "Category") +
+  theme(strip.text = element_text(size = 8))
+p_don_f
+ggsave(file.path(FIG_DIR, "joint_umap_patient_facets.png"), p_don_f, width = 14, height = 12, dpi = 300)
+```
+
+```{r umap-genotype, fig.height = 8}
+# By genotype, from the oncoprint driver calls, with normals and the cell
+# line kept as their own levels rather than folded in with undrivered cancers.
+p_gt <- ggplot(shuffle_rows(umap_df), aes(UMAP_1, UMAP_2, colour = genotype)) +
+  geom_point(size = 0.15, alpha = 0.6) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1), ncol = 1)) +
+  labs(title = "Joint UMAP coloured by genotype", colour = "Genotype")
+p_gt
+ggsave(file.path(FIG_DIR, "joint_umap_genotype.png"), p_gt, width = 12, height = 8, dpi = 300)
+```
+
+```{r umap-category}
+p_cat <- ggplot(shuffle_rows(umap_df), aes(UMAP_1, UMAP_2, colour = category)) +
+  geom_point(size = 0.15, alpha = 0.6) +
+  scale_colour_manual(values = c(Cancer = "#E31A1C", Normal = "#2171B5", `Cell line` = "grey30")) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+  labs(title = "Joint UMAP coloured by sample category", colour = "Category")
+p_cat
+ggsave(file.path(FIG_DIR, "joint_umap_category.png"), p_cat, width = 11, height = 8, dpi = 300)
+```
+
+# HSC / MPP compartment
+
+```{r hsc-per-patient}
+# Per-donor HSC numbers. Absolute counts alone track how many cells each
+# donor contributed, so the percentage of that donor's own cells is reported
+# alongside and is the figure used for all comparisons.
+HSC <- params$hsc_label
+
+hsc_donor <- umap_df %>%
+  group_by(run, donor, category, genotype, disease_state) %>%
+  summarise(n_cells = n(), n_hsc = sum(celltype == HSC, na.rm = TRUE), .groups = "drop") %>%
+  mutate(pct_hsc = 100 * n_hsc / n_cells) %>%
+  arrange(desc(pct_hsc))
+
+write.csv(hsc_donor, file.path(TAB_DIR, "hsc_per_donor.csv"), row.names = FALSE)
+
+hsc_donor %>%
+  mutate(pct_hsc = round(pct_hsc, 2)) %>%
+  datatable(rownames = FALSE, options = list(pageLength = 25),
+            caption = sprintf("'%s' cells per donor, with percentage of that donor's own cells.", HSC))
+```
+
+```{r hsc-per-patient-plot, fig.height = 8}
+# Same numbers as a figure, ordered by percentage and coloured by genotype.
+p_hsc_donor <- hsc_donor %>%
+  mutate(donor = factor(donor, levels = donor[order(pct_hsc)])) %>%
+  ggplot(aes(pct_hsc, donor, fill = genotype)) +
+  geom_col() +
+  geom_text(aes(label = comma(n_hsc)), hjust = -0.15, size = 3) +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.12))) +
+  labs(title = sprintf("%s as a percentage of each donor's cells", HSC),
+       subtitle = "Bar labels are absolute cell counts", x = "% of donor's cells", y = NULL, fill = "Genotype")
+p_hsc_donor
+ggsave(file.path(FIG_DIR, "hsc_per_donor.png"), p_hsc_donor, width = 12, height = 8, dpi = 300)
+```
+
+```{r hsc-by-genotype}
+# Collated by genotype: donors pooled within each genotype, plus the spread
+# across donors so a group driven by a single donor is visible as such.
+hsc_genotype <- hsc_donor %>%
+  group_by(genotype) %>%
+  summarise(n_donors = n(), n_cells = sum(n_cells), n_hsc = sum(n_hsc),
+            pooled_pct_hsc = 100 * sum(n_hsc) / sum(n_cells),
+            median_donor_pct = median(pct_hsc),
+            min_donor_pct = min(pct_hsc), max_donor_pct = max(pct_hsc), .groups = "drop") %>%
+  arrange(desc(pooled_pct_hsc))
+
+write.csv(hsc_genotype, file.path(TAB_DIR, "hsc_by_genotype.csv"), row.names = FALSE)
+
+hsc_genotype %>%
+  mutate(across(where(is.numeric), ~ round(.x, 2))) %>%
+  datatable(rownames = FALSE, options = list(pageLength = 25),
+            caption = sprintf("'%s' collated by genotype. Pooled percentage plus the per-donor spread.", HSC))
+```
+
+```{r hsc-by-genotype-plot}
+# Pooled bar with individual donors overlaid, so group size is never hidden.
+p_hsc_gt <- ggplot(hsc_genotype, aes(pooled_pct_hsc, reorder(genotype, pooled_pct_hsc))) +
+  geom_col(fill = "#1B9E77", alpha = 0.85) +
+  geom_point(data = hsc_donor, aes(pct_hsc, genotype), colour = "grey20", size = 1.8,
+             position = position_nudge(y = 0.18), alpha = 0.8) +
+  geom_text(aes(label = sprintf("n=%d", n_donors)), hjust = -0.2, size = 3) +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.15))) +
+  labs(title = sprintf("%s collated by genotype", HSC),
+       subtitle = "Bars are pooled percentage across donors; points are individual donors",
+       x = "% HSC/MPP", y = NULL)
+p_hsc_gt
+ggsave(file.path(FIG_DIR, "hsc_by_genotype.png"), p_hsc_gt, width = 11, height = 7, dpi = 300)
+```
+
+```{r hsc-umap}
+# Where the HSC/MPP cells sit in the joint embedding.
+p_hsc_umap <- umap_df %>%
+  mutate(is_hsc = celltype == HSC) %>%
+  arrange(is_hsc) %>%
+  ggplot(aes(UMAP_1, UMAP_2, colour = is_hsc)) +
+  geom_point(size = 0.15, alpha = 0.6) +
+  scale_colour_manual(values = c(`TRUE` = "#1B9E77", `FALSE` = "grey88"),
+                      labels = c(`TRUE` = HSC, `FALSE` = "Other")) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+  labs(title = sprintf("%s cells on the joint UMAP", HSC), colour = NULL)
+p_hsc_umap
+ggsave(file.path(FIG_DIR, "hsc_umap.png"), p_hsc_umap, width = 11, height = 8, dpi = 300)
+```
+
+# Composition overview
+
+```{r composition}
+# Full composition per donor, for context around the HSC numbers.
+comp <- umap_df %>%
+  count(donor, category, celltype) %>%
+  group_by(donor) %>% mutate(pct = 100 * n / sum(n)) %>% ungroup()
+
+write.csv(comp, file.path(TAB_DIR, "composition_per_donor.csv"), row.names = FALSE)
+
+p_comp <- ggplot(comp, aes(pct, donor, fill = celltype)) +
+  geom_col() +
+  scale_fill_manual(values = extend_palette(celltype_cols, levels(droplevels(comp$celltype))),
+                    na.value = "grey85") +
+  facet_grid(category ~ ., scales = "free_y", space = "free_y") +
+  labs(title = "Cell-type composition per donor", x = "% of donor's cells", y = NULL, fill = "Projected\nannotation")
+p_comp
+ggsave(file.path(FIG_DIR, "composition_per_donor.png"), p_comp, width = 12, height = 9, dpi = 300)
+```
+
+# Session info
+
+```{r session}
+sessionInfo()
+```

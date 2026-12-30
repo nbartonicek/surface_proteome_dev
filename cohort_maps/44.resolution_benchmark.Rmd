@@ -1,0 +1,125 @@
+---
+title: "Stem/progenitor UMAP: cluster resolution benchmark"
+subtitle: "Same cells, Harmony embedding and UMAP as script 44; clusters called at several resolutions"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  sp_cache: "../../results/stem_progenitor_umap/cache"
+  out_dir: "../../results/resolution_benchmark"
+  # Script 44 uses 0.3 (kept here as the reference); the others split the
+  # compartment progressively finer.
+  resolutions: !r c(0.3, 0.5, 0.8, 1.2, 1.6)
+  n_dims: 30
+---
+
+```{r setup, include=FALSE}
+# Figures as PNG in the HTML plus a PDF copy with prefix "44res_" in the
+# shared figure folder (same convention as scripts 44-47).
+PDF_DIR <- "../../results/figures/pdfs"
+dir.create(PDF_DIR, recursive = TRUE, showWarnings = FALSE)
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 7, dev = c("png", "pdf"), dpi = 150,
+                      fig.path = file.path(PDF_DIR, "44res_"))
+
+# Packages: Seurat for the clustering, tidyverse pieces for the plots.
+suppressPackageStartupMessages({
+  library(Seurat); library(SeuratObject)
+  library(dplyr); library(tidyr); library(tibble); library(purrr)
+  library(ggplot2); library(scales); library(patchwork)
+})
+set.seed(1234)
+theme_set(theme_bw(base_size = 12))
+
+# Output folder for the per-cell cluster table.
+OUT_DIR <- params$out_dir; TAB_DIR <- file.path(OUT_DIR, "tables")
+dir.create(TAB_DIR, recursive = TRUE, showWarnings = FALSE)
+
+# Shared bespoke cell type palette (Stromal = grey25), for the reference panel.
+source("../lab_archives/7.Benchmarking-cell_type_annotation/00.celltype_palette.R")
+
+# Points are drawn in random order so no group is hidden under another
+# (same helper as script 44).
+shuffle_rows <- function(d) d[sample.int(nrow(d)), , drop = FALSE]
+```
+
+# Aim
+
+At resolution `r params$resolutions[1]`, script 44's clusters lump distinct parts of
+the stem/progenitor UMAP together. This report re-calls the clusters on the same
+Harmony neighbour graph at `r length(params$resolutions)` resolutions
+(`r paste(params$resolutions, collapse = ", ")`), so the level of splitting can be
+chosen by eye. The cells, embedding and UMAP are unchanged, and script 44's cache is
+not modified.
+
+# Clustering
+
+```{r cluster}
+# Script 44's cached object (Harmony + UMAP). The SNN graph is rebuilt on the
+# same Harmony dims as script 44 so it is certain to exist, then
+# FindClusters is run once per resolution (Seurat's default Louvain, as in
+# script 44). Each call adds a metadata column res_<value>.
+obj <- readRDS(file.path(params$sp_cache, "stem_progenitor_harmony.rds"))
+um  <- readRDS(file.path(params$sp_cache, "stem_progenitor_umap_cells.rds"))
+obj <- FindNeighbors(obj, reduction = "harmony", dims = 1:params$n_dims, verbose = FALSE)
+res_cols <- paste0("res_", params$resolutions)
+for (i in seq_along(params$resolutions)) {
+  obj <- FindClusters(obj, resolution = params$resolutions[i], cluster.name = res_cols[i], verbose = FALSE)
+}
+
+# Per-cell table: UMAP coordinates and cell type from script 44, plus the
+# cluster call at every resolution. Written out for reuse.
+cl <- obj[[]][, res_cols, drop = FALSE] %>% rownames_to_column("cell")
+d <- um %>% select(cell, UMAP1, UMAP2, celltype, sp_cluster) %>% left_join(cl, by = "cell")
+stopifnot(nrow(d) == ncol(obj), !anyNA(d[res_cols]))
+write.csv(d, file.path(TAB_DIR, "stem_progenitor_clusters_by_resolution.csv"), row.names = FALSE)
+
+# Sanity check: the 0.3 call here should reproduce script 44's sp_cluster.
+if ("res_0.3" %in% res_cols)
+  # mclust's adjusted Rand index (as in script 44b): 1 = identical partitions.
+  cat(sprintf("Agreement with script 44 at resolution 0.3: adjusted Rand index %.3f\n",
+              mclust::adjustedRandIndex(d$sp_cluster, d$res_0.3)))
+
+knitr::kable(tibble(resolution = params$resolutions, clusters = map_int(res_cols, ~ n_distinct(d[[.x]])),
+                    smallest_cluster = map_int(res_cols, ~ min(table(d[[.x]]))),
+                    largest_cluster_pct = map_dbl(res_cols, ~ round(100 * max(table(d[[.x]])) / nrow(d), 1))),
+             caption = "Clusters per resolution")
+```
+
+# UMAPs
+
+```{r umap-helper}
+# All cells coloured by cluster, each cluster labelled at its median UMAP
+# position (same look as script 44's umap_joint()).
+umap_clusters <- function(var, title, cols = NULL) {
+  lab <- d %>% group_by(.data[[var]]) %>% summarise(UMAP1 = median(UMAP1), UMAP2 = median(UMAP2), .groups = "drop")
+  p <- ggplot(shuffle_rows(d), aes(UMAP1, UMAP2, colour = .data[[var]])) + geom_point(size = 0.15, alpha = 0.6) +
+    geom_text(data = lab, aes(UMAP1, UMAP2, label = .data[[var]]), colour = "black", size = 3.2, fontface = "bold", inherit.aes = FALSE) +
+    theme_void(base_size = 12) + labs(title = title, colour = NULL) +
+    guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1), ncol = 2))
+  if (is.null(cols)) p + scale_colour_hue() else p + scale_colour_manual(values = cols)
+}
+```
+
+## Reference: broad cell type
+
+```{r umap-celltype, fig.height=7, fig.width=10}
+umap_clusters("celltype", "Broad cell type (script 44)", celltype_cols)
+```
+
+```{r umap-resolutions, results="asis", fig.height=7, fig.width=10}
+# One UMAP per resolution, each under its own heading.
+for (i in seq_along(res_cols)) {
+  cat(sprintf("\n\n## Resolution %g (%d clusters)\n\n", params$resolutions[i], n_distinct(d[[res_cols[i]]])))
+  print(umap_clusters(res_cols[i], sprintf("Clusters, resolution %g", params$resolutions[i])))
+  cat("\n\n")
+}
+```
+
+```{r session}
+sessionInfo()
+```

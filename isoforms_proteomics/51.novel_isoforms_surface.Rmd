@@ -1,0 +1,357 @@
+---
+title: "Novel isoforms present in AML groups and absent from normal cells"
+subtitle: "Script 50's named groups (GMP split FLT3 / KRAS); descriptive filtering, no statistics; overlap with the Bordeleau surfaceome"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  sp_cache: "../../results/stem_progenitor_umap/cache"
+  iso_dir: "../../results/isoforms"
+  iso_cache: "../../results/isoform_qc/cache"
+  protein_db: "../../proteome/protein_db"
+  out_dir: "../../results/novel_isoforms_surface"
+  # Per-cell groups exported by script 50 (named cluster groups, GMP split
+  # by genotype, genotype-matched pb_group). Script 50 must be rendered
+  # first; the group definition is read from this file, not repeated here.
+  groups_path: "../../results/report_261009/cache/named_group_cells.rds"
+  # Isoform categories dropped (same as script 46).
+  iso_drop_categories: !r c("UTR")
+  # An isoform is "present" in a group at this many summed counts over the
+  # group's cells (same detection floor as script 46).
+  min_counts: 10
+  # "Absent from normal" = exactly 0 counts summed over this normal
+  # reference. "all" = every cell of the five normal donors (any cell type);
+  # "compartment" = their stem/progenitor cells; "normal_HSC" = their cells
+  # in cluster 3. All three are reported; this one drives the candidate list.
+  normal_reference: "all"
+  # Bordeleau 2024 surfaceome: surface protein = SPAT score above this
+  # (strictly greater, as requested: 9-10; the protein db report used >= 8).
+  spat_min: 8
+  n_top: 500
+  n_umap: 8
+---
+
+```{r setup, include=FALSE}
+# Figures as PNG in the HTML plus a PDF copy with prefix "51_" in the shared
+# figure folder (same convention as scripts 44-50).
+PDF_DIR <- "../../results/figures/pdfs"
+dir.create(PDF_DIR, recursive = TRUE, showWarnings = FALSE)
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 7, dev = c("png", "pdf"), dpi = 150,
+                      fig.path = file.path(PDF_DIR, "51_"))
+
+# Packages: Matrix for the isoform matrix, data.table for the big tables,
+# UpSetR for the group-overlap plot (new in this project).
+suppressPackageStartupMessages({
+  library(Matrix); library(data.table)
+  library(dplyr); library(tidyr); library(tibble); library(stringr); library(purrr)
+  library(ggplot2); library(scales); library(DT); library(patchwork); library(UpSetR)
+})
+set.seed(1234)
+theme_set(theme_bw(base_size = 12))
+
+# Output folders.
+OUT_DIR <- params$out_dir; TAB_DIR <- file.path(OUT_DIR, "tables"); CACHE_DIR <- file.path(OUT_DIR, "cache")
+for (d in c(OUT_DIR, TAB_DIR, CACHE_DIR)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+# Group colours as in script 50.
+group_levels <- c("TP53 HSC", "FLT3 HSC", "FLT3 GMP", "KRAS GMP")
+group_cols <- c(`TP53 HSC` = "#B2182B", `FLT3 HSC` = "#E08214", `FLT3 GMP` = "#8C510A", `KRAS GMP` = "#7B3294")
+```
+
+# Aim
+
+Find **novel isoforms of known genes** that are clearly present in one of the AML cell
+groups defined in script 50 and **completely absent from normal cells**, then ask which
+of them belong to **surface proteins**.
+
+- **Groups:** taken from script 50's exported cell table: TP53 HSC, FLT3 HSC, and
+  cluster 2 split by donor genotype into FLT3 GMP and KRAS GMP (the cluster numbers are
+  listed below). Each group uses only cells from donors of its genotype.
+- **Novel isoform:** a new transcript of an annotated gene (Hiep's `novel == TRUE`).
+  Isoforms of entirely novel genes are removed, and so are UTR-only isoforms.
+- **Present:** at least `r params$min_counts` counts summed over the group's cells.
+- **Absent from normal:** exactly 0 counts over the normal reference
+  (`r params$normal_reference`; all three references are counted below).
+- **Surface:** the gene has a Bordeleau 2024 surfaceome SPAT score > `r params$spat_min`.
+
+No statistical tests are used. All filters are on counts. The top
+`r params$n_top` candidates by expression are listed separately. The impact on protein
+structure will be looked at once there are enough surface candidates.
+
+# Conclusions
+
+*To be filled in once the results have been reviewed.*
+
+# 1. Groups
+
+```{r groups}
+# Script 50's per-cell groups (genotype-matched pb_group = the AML groups
+# used here), joined to script 44's UMAP coordinates; the full cohort cell
+# table (all cell types) gives the "all normal cells" reference.
+g50 <- readRDS(params$groups_path)
+um <- readRDS(file.path(params$sp_cache, "stem_progenitor_umap_cells.rds")) %>% transmute(cell = as.character(cell), UMAP1, UMAP2) %>%
+  inner_join(g50$cells %>% mutate(across(c(cell, donor, genotype_group, sp_cluster, group, marker_group, pb_group), as.character)), by = "cell") %>%
+  mutate(aml_group = ifelse(pb_group %in% group_levels, pb_group, NA_character_))
+md_all <- readRDS(file.path(params$sp_cache, "cohort_cells_md.rds")) %>% mutate(donor = as.character(donor))
+stopifnot(nrow(um) == nrow(g50$cells), setequal(unique(na.omit(um$aml_group)), group_levels))
+knitr::kable(tibble(group = names(g50$named_groups), clusters = map_chr(g50$named_groups, paste, collapse = ", ")),
+             caption = sprintf("Script 50's named groups (resolution %g clusters)", g50$cluster_resolution))
+
+# The three normal references (all from the five normal donors).
+normal_sets <- list(all = md_all$cell[md_all$category == "Normal"],
+                    compartment = um$cell[um$category == "Normal"],
+                    normal_HSC = um$cell[um$category == "Normal" & um$group %in% "normal HSC"])
+stopifnot(params$normal_reference %in% names(normal_sets))
+
+knitr::kable(um %>% filter(!is.na(aml_group)) %>% group_by(aml_group) %>%
+               summarise(cells = n(), donors = n_distinct(donor), donor_cells = paste(sprintf("%s (%d)", names(table(donor)), table(donor)), collapse = ", "), .groups = "drop") %>%
+               bind_rows(tibble(aml_group = paste("normal:", names(normal_sets)), cells = lengths(normal_sets),
+                                donors = map_int(normal_sets, ~ n_distinct(md_all$donor[md_all$cell %in% .x])), donor_cells = "")),
+             caption = "AML groups (genotype-matched cells) and the normal references")
+```
+
+# 2. Isoform counts per group
+
+```{r iso-sums}
+# One pass over the full isoform matrix (script 46 cache, all isoforms x
+# joint cells), cached. Per isoform: summed counts and the number of cells
+# with a count > 0, per AML group x donor and per normal reference (also
+# per normal donor), plus library sizes. Per-cell counts over the
+# compartment are kept for every novel isoform present (>= min_counts) in a
+# group, for UMAPs here and in script 51.1, which reads this same cache.
+# The cache records the script-50 group definition it was built from and is
+# rebuilt automatically when that (or min_counts) changes.
+SUM_PATH <- file.path(CACHE_DIR, "isoform_group_sums.rds")
+iso_class <- fread(file.path(params$iso_dir, "isoform_classification.tsv.gz"))
+sum_key <- list(groups = g50$named_groups, resolution = g50$cluster_resolution, min_counts = params$min_counts,
+                drop = params$iso_drop_categories, n_aml_cells = sum(!is.na(um$aml_group)))
+S <- if (file.exists(SUM_PATH)) readRDS(SUM_PATH) else NULL
+if (is.null(S) || !identical(S$key, sum_key)) {
+  # The network mount can drop mid-read (it did on the first render), so the
+  # matrix is copied to local disk first and the copy's size checked, as in
+  # script 46; the read then happens from local disk.
+  src <- file.path(params$iso_cache, "isoform_counts_all.rds"); local_rds <- tempfile(fileext = ".rds")
+  stopifnot(file.copy(src, local_rds), file.size(local_rds) == file.size(src))
+  counts_all <- readRDS(local_rds); unlink(local_rds)
+  keep_iso <- rownames(counts_all) %in% iso_class$merged_id[!iso_class$category %in% params$iso_drop_categories]
+  aml <- um %>% filter(!is.na(aml_group), cell %in% colnames(counts_all)) %>% mutate(key = paste(aml_group, donor, sep = "||"))
+  ind <- function(f) { X <- Matrix::sparse.model.matrix(~ 0 + f, data.frame(f = factor(f))); colnames(X) <- sub("^f", "", colnames(X)); X }
+  # AML group x donor: summed counts, expressing cells, cells, library size.
+  m <- counts_all[keep_iso, aml$cell]
+  K <- ind(aml$key)
+  sums_donor <- as.matrix(m %*% K); n_expr_donor <- as.matrix((m > 0) %*% K)
+  n_cells_donor <- colSums(K); lib_donor <- colSums(sums_donor)
+  # Normal references: summed counts and expressing cells per reference,
+  # and the same per normal donor within the "all" reference.
+  norm_one <- function(cs) { x <- counts_all[keep_iso, intersect(cs, colnames(counts_all)), drop = FALSE]
+                             list(sum = Matrix::rowSums(x), n_expr = Matrix::rowSums(x > 0), n_cells = ncol(x), lib = sum(x)) }
+  nr <- map(normal_sets, norm_one)
+  nall <- md_all %>% filter(cell %in% normal_sets$all, cell %in% colnames(counts_all))
+  Kn <- ind(nall$donor); xn <- counts_all[keep_iso, nall$cell]
+  normal_donor <- list(sum = as.matrix(xn %*% Kn), n_expr = as.matrix((xn > 0) %*% Kn), n_cells = colSums(Kn), lib = colSums(as.matrix(xn %*% Kn)))
+  # Per-cell compartment counts for novel isoforms present in any group.
+  key_group <- sub("\\|\\|.*$", "", colnames(sums_donor))
+  present_any <- apply(sapply(unique(key_group), function(g) rowSums(sums_donor[, key_group == g, drop = FALSE])), 1, max) >= params$min_counts
+  novel_ids <- iso_class$merged_id[iso_class$novel & iso_class$category != "novel_gene"]
+  prov <- rownames(m)[present_any & rownames(m) %in% novel_ids]
+  cell_counts <- counts_all[prov, intersect(um$cell, colnames(counts_all)), drop = FALSE]
+  rm(counts_all, m, xn); invisible(gc(verbose = FALSE))
+  S <- list(key = sum_key, sums_donor = sums_donor, n_expr_donor = n_expr_donor, n_cells_donor = n_cells_donor, lib_donor = lib_donor,
+            sums_normal = sapply(nr, `[[`, "sum"), n_expr_normal = sapply(nr, `[[`, "n_expr"),
+            n_cells_normal = sapply(nr, `[[`, "n_cells"), lib_normal = sapply(nr, `[[`, "lib"),
+            normal_donor = normal_donor, cell_counts = cell_counts)
+  saveRDS(S, SUM_PATH)
+}
+# Group-level aggregates of the donor-level matrices, as used below.
+kg <- sub("\\|\\|.*$", "", colnames(S$sums_donor))
+agg <- function(M) sapply(group_levels, function(g) rowSums(M[, kg == g, drop = FALSE]))
+S$n_expr <- agg(S$n_expr_donor); S$n_cells <- sapply(group_levels, function(g) sum(S$n_cells_donor[kg == g]))
+S$lib_group <- sapply(group_levels, function(g) sum(S$lib_donor[kg == g]))
+
+# Group-level sums from the donor-level ones (key = "group||donor").
+key_group <- sub("\\|\\|.*$", "", colnames(S$sums_donor))
+sums_group <- sapply(group_levels, function(g) rowSums(S$sums_donor[, key_group == g, drop = FALSE]))
+donors_detected <- sapply(group_levels, function(g) rowSums(S$sums_donor[, key_group == g, drop = FALSE] > 0))
+n_donors <- table(key_group)[group_levels]
+cpm_group <- sweep(sums_group, 2, S$lib_group[group_levels], "/") * 1e6
+pct_cells <- sweep(S$n_expr[, group_levels, drop = FALSE], 2, S$n_cells[group_levels], "/") * 100
+cat(sprintf("%s isoforms (UTR-only removed); %s AML-group cells\n", comma(nrow(sums_group)), comma(sum(S$n_cells))))
+```
+
+```{r iso-table}
+# One long table: isoform x AML group, with annotation and the normal
+# reference sums. Gene-level normal counts (sum of all the gene's isoforms
+# in all normal cells) separate "gene silent in normal" from "isoform switch
+# in a gene normal cells do express".
+ann <- iso_class %>% filter(merged_id %in% rownames(sums_group)) %>%
+  mutate(iso_type = case_when(category == "novel_gene" ~ "novel gene", novel ~ "novel isoform (known gene)",
+                              category == "canonical" ~ "canonical", TRUE ~ "annotated non-canonical"))
+gene_normal <- tibble(merged_id = rownames(S$sums_normal), n_all = S$sums_normal[, "all"]) %>%
+  left_join(ann %>% select(merged_id, gene_id), by = "merged_id") %>% group_by(gene_id) %>%
+  summarise(gene_counts_all_normal = sum(n_all), .groups = "drop")
+long <- map_dfr(group_levels, function(g) tibble(merged_id = rownames(sums_group), group = g, counts = sums_group[, g], cpm = cpm_group[, g],
+                                                 pct_cells = pct_cells[, g], donors_detected = donors_detected[, g], donors_in_group = as.integer(n_donors[[g]]))) %>%
+  left_join(as_tibble(S$sums_normal, rownames = "merged_id") %>% rename_with(~ paste0("normal_", .x), -merged_id), by = "merged_id") %>%
+  left_join(ann %>% select(merged_id, gene_id, gene_name, category, iso_type, n_exons, novel_junction, intron_retention, truncated, extended), by = "merged_id") %>%
+  left_join(gene_normal, by = "gene_id") %>%
+  mutate(group = factor(group, levels = group_levels), present = counts >= params$min_counts,
+         absent_normal = .data[[paste0("normal_", params$normal_reference)]] == 0)
+```
+
+# 3. How many novel isoforms are AML-only
+
+```{r funnel}
+# Step-by-step counts of distinct isoforms (an isoform present in several
+# groups counts once). Each row adds one filter to the one above.
+nov <- long %>% filter(iso_type == "novel isoform (known gene)")
+n_iso <- function(d) n_distinct(d$merged_id)
+surf <- fread(file.path(params$protein_db, "proteome_gene_summary.csv")) %>%
+  transmute(gene_name = gene, SPAT = Bordeleau_SPAT_score, bordeleau_pct_AML = Bordeleau_surface_pct_AML,
+            bordeleau_class = Bordeleau_AML_surface_class, confident_surface, CSPA_category)
+surface_genes <- surf$gene_name[!is.na(surf$SPAT) & surf$SPAT > params$spat_min]
+funnel <- tibble(
+  step = c("All isoforms (UTR-only removed)", "Novel isoforms of known genes (novel genes removed)",
+           sprintf("... present (>= %d counts) in >= 1 AML group", params$min_counts),
+           "... and 0 counts in normal HSC (cluster 3 normal-donor cells)",
+           "... and 0 counts in all normal stem/progenitor cells",
+           "... and 0 counts in all normal-donor cells (any cell type)",
+           sprintf("... AND gene is Bordeleau surface (SPAT > %g), using normal reference '%s'", params$spat_min, params$normal_reference)),
+  isoforms = c(n_distinct(long$merged_id), n_iso(nov), n_iso(filter(nov, present)),
+               n_iso(filter(nov, present, normal_normal_HSC == 0)), n_iso(filter(nov, present, normal_compartment == 0)),
+               n_iso(filter(nov, present, normal_all == 0)),
+               n_iso(filter(nov, present, absent_normal, gene_name %in% surface_genes))))
+funnel$genes <- c(n_distinct(long$gene_id), n_distinct(nov$gene_id), n_distinct(filter(nov, present)$gene_id),
+                  n_distinct(filter(nov, present, normal_normal_HSC == 0)$gene_id), n_distinct(filter(nov, present, normal_compartment == 0)$gene_id),
+                  n_distinct(filter(nov, present, normal_all == 0)$gene_id), n_distinct(filter(nov, present, absent_normal, gene_name %in% surface_genes)$gene_id))
+knitr::kable(funnel, format.args = list(big.mark = ","), caption = "Filtering funnel (distinct isoforms and genes)")
+write.csv(funnel, file.path(TAB_DIR, "funnel.csv"), row.names = FALSE)
+
+# The candidate set used from here on: novel, present in >= 1 group, absent
+# from the chosen normal reference.
+cand <- nov %>% filter(present, absent_normal)
+```
+
+```{r per-group, fig.height=5, fig.width=12}
+# Candidates per AML group, split by isoform category, and by how many of
+# the group's donors carry the isoform (one-donor isoforms may be private
+# events of that patient).
+pg <- cand %>% count(group, category)
+p1 <- ggplot(pg, aes(group, n, fill = category)) + geom_col() + scale_fill_brewer(palette = "Set2") +
+  labs(x = NULL, y = "novel isoforms", fill = "category", title = "AML-only novel isoforms per group")
+p2 <- cand %>% mutate(support = sprintf("%d of %d donors", donors_detected, donors_in_group)) %>% count(group, support) %>%
+  ggplot(aes(group, n, fill = support)) + geom_col() + scale_fill_viridis_d(option = "C", end = 0.9) +
+  labs(x = NULL, y = "novel isoforms", fill = "donors with counts", title = "Donor support")
+p1 + p2
+knitr::kable(cand %>% group_by(group) %>% summarise(isoforms = n(), genes = n_distinct(gene_id),
+                                                   in_all_group_donors = sum(donors_detected == donors_in_group),
+                                                   surface_genes = sum(gene_name %in% surface_genes),
+                                                   median_cpm = round(median(cpm), 1), .groups = "drop"),
+             caption = "AML-only novel isoforms per group")
+```
+
+```{r upset, fig.height=5.5, fig.width=9}
+# Shared vs group-specific candidates (an isoform can be present in more
+# than one AML group).
+sets <- split(cand$merged_id, as.character(cand$group))
+upset(fromList(sets), sets = rev(group_levels[group_levels %in% names(sets)]), keep.order = TRUE, order.by = "freq",
+      sets.bar.color = group_cols[rev(group_levels[group_levels %in% names(sets)])], main.bar.color = "grey30", text.scale = 1.3)
+```
+
+```{r expression, fig.height=5, fig.width=12}
+# How highly expressed the candidates are: CPM within the group, and the
+# percentage of the group's cells with any count. Gene context colours the
+# points: whether the gene as a whole is silent in all normal cells.
+cand <- cand %>% mutate(gene_context = ifelse(gene_counts_all_normal == 0, "gene silent in normal", "gene expressed in normal (isoform switch)"))
+ggplot(cand, aes(cpm, pct_cells, colour = gene_context)) + geom_point(size = 0.8, alpha = 0.6) +
+  scale_x_log10(labels = comma) + scale_y_log10() + facet_wrap(~ group, nrow = 1) +
+  scale_colour_manual(values = c(`gene silent in normal` = "#1B9E77", `gene expressed in normal (isoform switch)` = "#7570B3")) +
+  labs(x = "CPM in group (pseudobulk)", y = "% of group cells with counts", colour = NULL, title = "Expression of AML-only novel isoforms") +
+  theme(legend.position = "top")
+```
+
+# 4. Top `r params$n_top` by expression
+
+The candidates are ranked by their highest CPM in any AML group. This list is the
+starting point for the protein-level follow-up.
+
+```{r top}
+# Per isoform: best group (highest CPM) and its numbers, plus a compact
+# string of every group it is present in.
+iso_sum <- cand %>% group_by(merged_id) %>% arrange(desc(cpm), .by_group = TRUE) %>%
+  summarise(gene_name = first(gene_name), category = first(category), n_exons = first(n_exons),
+            best_group = first(as.character(group)), best_cpm = first(cpm), best_counts = first(counts),
+            best_pct_cells = first(pct_cells), best_donors = sprintf("%d/%d", first(donors_detected), first(donors_in_group)),
+            groups_present = paste(as.character(group), collapse = ", "), gene_context = first(gene_context), .groups = "drop") %>%
+  arrange(desc(best_cpm)) %>% mutate(rank = row_number(), top = rank <= params$n_top) %>%
+  left_join(surf, by = "gene_name") %>% mutate(surface = gene_name %in% surface_genes)
+write.csv(iso_sum, file.path(TAB_DIR, "aml_only_novel_isoforms.csv"), row.names = FALSE)
+write.csv(iso_sum %>% filter(top), file.path(TAB_DIR, sprintf("aml_only_novel_isoforms_top%d.csv", params$n_top)), row.names = FALSE)
+knitr::kable(iso_sum %>% filter(top) %>% summarise(isoforms = n(), genes = n_distinct(gene_name), surface_isoforms = sum(surface),
+                                                  min_cpm = round(min(best_cpm), 1), gene_silent_in_normal = sum(gene_context == "gene silent in normal")),
+             caption = sprintf("Top %d AML-only novel isoforms", params$n_top))
+DT::datatable(iso_sum %>% filter(top) %>% transmute(rank, merged_id, gene_name, surface, SPAT, category, n_exons, best_group, best_cpm = round(best_cpm, 1),
+                                                    best_pct_cells = round(best_pct_cells, 1), best_donors, groups_present, gene_context),
+              rownames = FALSE, filter = "top", extensions = "Buttons", options = list(pageLength = 15, scrollX = TRUE, dom = "Bfrtip", buttons = "csv"),
+              caption = sprintf("Top %d AML-only novel isoforms by CPM", params$n_top))
+```
+
+# 5. Overlap with the surface proteome
+
+Bordeleau 2024 measured surface-enriched proteomes in 100 AML specimens. A gene counts
+as surface here when its SPAT score is > `r params$spat_min`
+(`r length(surface_genes)` genes). The overlap is at **gene level**. The proteomics
+cannot tell which isoform was detected, so a hit means "a novel AML-only isoform of a
+gene whose protein is on the AML cell surface". Whether the novel isoform itself keeps
+the surface-facing part of the protein is the structural follow-up.
+
+```{r surface}
+surf_hits <- iso_sum %>% filter(surface)
+knitr::kable(tibble(set = c("all AML-only novel isoforms", sprintf("top %d", params$n_top)),
+                    isoforms = c(nrow(iso_sum), sum(iso_sum$top)),
+                    surface_isoforms = c(nrow(surf_hits), sum(surf_hits$top)),
+                    surface_genes = c(n_distinct(surf_hits$gene_name), n_distinct(surf_hits$gene_name[surf_hits$top]))),
+             caption = sprintf("AML-only novel isoforms in Bordeleau surface genes (SPAT > %g)", params$spat_min))
+write.csv(surf_hits, file.path(TAB_DIR, "aml_only_novel_isoforms_surface.csv"), row.names = FALSE)
+DT::datatable(surf_hits %>% transmute(rank, top, merged_id, gene_name, SPAT, bordeleau_pct_AML, bordeleau_class, category, n_exons, best_group,
+                                      best_cpm = round(best_cpm, 1), best_pct_cells = round(best_pct_cells, 1), best_donors, groups_present, gene_context),
+              rownames = FALSE, filter = "top", options = list(pageLength = 20, scrollX = TRUE),
+              caption = "Surface-gene hits, ranked by expression")
+```
+
+```{r surface-plot, fig.height=7, fig.width=10}
+# Surface hits: expression against breadth in the AML surfaceome, labelled.
+if (nrow(surf_hits)) {
+  ggplot(surf_hits, aes(best_cpm, bordeleau_pct_AML, colour = best_group, shape = gene_context)) + geom_point(size = 2.5) +
+    ggrepel::geom_text_repel(aes(label = paste0(gene_name, " (", merged_id, ")")), size = 2.8, colour = "black", max.overlaps = 40) +
+    scale_x_log10() + scale_colour_manual(values = group_cols) +
+    labs(x = "CPM in best AML group", y = "% of Bordeleau AML specimens with the protein on the surface", colour = "best group", shape = NULL,
+         title = "AML-only novel isoforms of surface genes") + theme(legend.position = "bottom", legend.box = "vertical")
+}
+```
+
+```{r surface-umaps, fig.height=10, fig.width=13}
+# The n_umap most expressed surface hits on the stem/progenitor UMAP: cells
+# with any count of the isoform coloured by count, others grey. Normal cells
+# are by construction all zero.
+if (nrow(surf_hits)) {
+  show <- head(surf_hits, params$n_umap)
+  plots <- map(seq_len(nrow(show)), function(i) {
+    v <- S$cell_counts[show$merged_id[i], ]
+    d <- um %>% select(cell, UMAP1, UMAP2) %>% mutate(n = unname(v[cell]), n = replace_na(n, 0)) %>% arrange(n)
+    ggplot(d, aes(UMAP1, UMAP2)) + geom_point(data = filter(d, n == 0), colour = "grey88", size = 0.1) +
+      geom_point(data = filter(d, n > 0), aes(colour = n), size = 0.4) + scale_colour_viridis_c(option = "C", end = 0.9, name = "counts") +
+      theme_void(base_size = 10) + labs(title = show$gene_name[i], subtitle = sprintf("%s, %s", show$merged_id[i], show$best_group[i])) +
+      theme(plot.title = element_text(face = "bold"))
+  })
+  wrap_plots(plots, ncol = 4)
+}
+```
+
+```{r session}
+sessionInfo()
+```

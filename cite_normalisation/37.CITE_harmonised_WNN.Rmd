@@ -1,0 +1,558 @@
+---
+title: "Harmonised CITE protein space across LK1-LK6: DSB + Harmony, protein PCA and WNN"
+subtitle: "Total object and HSC/MPP-LMPP compartment, with the ADTnorm check that ruled it out"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  joint_cache: "../../results/joint_umap/cache"
+  hsc_cache: "../../results/hsc_lmpp_umap/cache"
+  dsb_cache: "../../results/DSB_normalisation/cache"
+  out_dir: "../../results/CITE_harmonised_WNN"
+  annot_dir: "../../annotation"
+  onco_dir: "../../results/oncoprint"
+  exclude_donors: !r c("HBDN498-TP53", "normal-CD34-01")
+  reference_celltypes: !r c("CD4 Memory T", "CD8 Memory T", "Naive T", "NK", "B", "Late Erythroid")
+  min_cells: 20
+  n_cite_pcs: 30
+  n_cite_dims: 20
+  n_rna_dims: 30
+  wnn_resolution: 0.6
+  # Markers on which ADTnorm's peak detection is checked (both sample
+  # definitions), documenting why it is not used.
+  adtnorm_check_markers: !r c("CD3", "CD8", "CD19", "CD14", "CD16", "NCAM", "CD34", "CD33")
+  rebuild: FALSE
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 7, dev = "png", dpi = 150)
+
+suppressPackageStartupMessages({
+  library(Seurat); library(SeuratObject); library(harmony)
+  library(dplyr); library(tidyr); library(tibble); library(stringr); library(purrr)
+  library(ggplot2); library(scales); library(readxl); library(DT); library(patchwork)
+  library(Matrix)
+})
+
+set.seed(1234)
+theme_set(theme_bw(base_size = 12))
+
+# Output tree, relative to this script's folder as in the other reports.
+OUT_DIR   <- params$out_dir
+CACHE_DIR <- file.path(OUT_DIR, "cache")
+FIG_DIR   <- file.path(OUT_DIR, "figures")
+TAB_DIR   <- file.path(OUT_DIR, "tables")
+for (d in c(OUT_DIR, CACHE_DIR, FIG_DIR, TAB_DIR)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+# Bespoke cell-type palette; Stromal added in grey as the project convention
+# requires, B drawn green as in report 36 so it is not confused with the
+# T-cell blues.
+PALETTE_PATH <- file.path(params$annot_dir, "celltype_color_palette.rds")
+celltype_palette <- if (file.exists(PALETTE_PATH)) readRDS(PALETTE_PATH) else list()
+celltype_cols  <- c(celltype_palette$celltype_cols, "Stromal" = "grey25")
+celltype_cols["B"] <- "#33A02C"
+celltype_order <- unique(c(celltype_palette$celltype_order, "Stromal"))
+
+run_cols <- setNames(RColorBrewer::brewer.pal(6, "Dark2"), paste0("LK", 1:6))
+cat_cols <- c(Cancer = "#E31A1C", Normal = "#2171B5", `Cell line` = "grey30")
+space_cols <- c(`DSB PCA` = "grey45", `DSB PCA + Harmony` = "#1B9E77")
+
+# Overplotting guard for the big UMAPs.
+shuffle_rows <- function(d) d[sample.int(nrow(d)), , drop = FALSE]
+```
+
+# Aim
+
+Report 36 showed that per-run DSB leaves a protein-specific gain difference
+between runs: positive populations sit at different heights in different runs
+while negatives are pinned near zero. For visualisation, clustering and WNN the
+protein space therefore has to be harmonised on run; for testing AML-vs-normal
+differences the uncorrected DSB values with `run` in the model remain the
+reference (report 36). This report:
+
+- documents why ADTnorm, the published landmark-alignment method for exactly
+  this problem, cannot be used on these libraries;
+- builds the harmonised protein space on the total object (RNA + Harmony from
+  report 32): `CITE_DSB` -> ScaleData -> protein PCA -> Harmony on run ->
+  protein UMAP -> WNN with the RNA Harmony embedding -> WNN UMAP and clusters,
+  with isotype controls and biotin excluded;
+- does the same for the HSC/MPP-LMPP compartment (report 34);
+- checks that the key populations are enriched for their key CITE markers in
+  every run.
+
+# Conclusions
+
+*To be filled in once the analysis is complete.*
+
+# Inputs
+
+```{r inputs}
+# Raw ADT counts, DSB values and cell metadata for all six runs come from
+# report 36's per-run caches (final pipeline objects, 11_final). Cell names
+# are run-prefixed barcodes, which is also how the joint object names cells.
+RUNS <- paste0("LK", 1:6)
+slim <- lapply(RUNS, function(r) readRDS(file.path(params$dsb_cache, paste0("slim_", r, ".rds"))))
+md_adt  <- bind_rows(lapply(slim, `[[`, "md"))
+adt_raw <- do.call(cbind, lapply(slim, `[[`, "adt"))
+dsb_all <- do.call(cbind, lapply(slim, `[[`, "dsb"))
+rm(slim); gc(verbose = FALSE)
+colnames(adt_raw) <- colnames(dsb_all) <- md_adt$cell
+
+# Donor category from the latest oncoprint table (Donor_ID == sample_name).
+onco_files <- sort(list.files(params$onco_dir, pattern = "^AML_cohort_oncoprint_table_.*\\.xlsx$", full.names = TRUE))
+donor_meta <- as.data.frame(read_excel(tail(onco_files, 1), sheet = 1)) %>%
+  transmute(donor = Donor_ID, category = Sample_category, disease_state = Disease_state)
+
+# All cells kept here for the ADTnorm check; the excluded donors and
+# unannotated cells are dropped when the objects are built.
+md_adt <- md_adt %>%
+  left_join(donor_meta, by = c("sample_name" = "donor")) %>%
+  mutate(donor = sample_name, run = factor(run, levels = RUNS),
+         category = factor(category, levels = c("Cancer", "Normal", "Cell line")),
+         celltype = factor(predicted_CellType_Broad, levels = intersect(celltype_order, unique(predicted_CellType_Broad))))
+stopifnot(!any(is.na(md_adt$category)))
+
+# Isotype controls (host-species names) and the biotin tag are technical
+# and are excluded from PCA and WNN; every other tag is used.
+isotypes <- grep("^(Mouse|Rat|Armenian-Hamster)-Ig", rownames(adt_raw), value = TRUE)
+technical <- c(isotypes, "biotin")
+adt_features <- setdiff(rownames(adt_raw), technical)
+cat(sprintf("%d cells, %d tags of which %d used (%d isotypes + biotin excluded)\n",
+            ncol(adt_raw), nrow(adt_raw), length(adt_features), length(isotypes)))
+```
+
+# Why not ADTnorm
+
+ADTnorm aligns, per antibody, the negative peak / valley / positive peak of each
+sample's arcsinh(count/5 + 1) distribution. On these libraries it cannot find
+the positive peak for most lineage markers, whichever way the samples are
+defined, so the alignment it produces is wrong (report 36: CD34-positive blast
+donors warped onto the CD34-negative baseline). The reason is depth: ~1,200 ADT
+UMIs per cell over 185 tags puts a CD8-positive T cell at ~8 UMIs and a B cell
+at 11-54 CD19 UMIs, and the small populations of a marrow never form a second
+mode above the zero spike.
+
+```{r adt-depth}
+# ADT depth per run and the positive populations' UMI counts for a few
+# lineage markers - the numbers behind the failure.
+depth <- md_adt %>% mutate(total_adt = colSums(adt_raw)[cell]) %>%
+  group_by(run) %>% summarise(median_ADT_UMIs_per_cell = median(total_adt), .groups = "drop")
+pos_umi <- tribble(~marker, ~population,
+                   "CD8", "CD8 Memory T", "CD3", "CD8 Memory T", "CD19", "B", "CD14", "Monocyte", "NCAM", "NK", "CD34", "HSC MPP") %>%
+  mutate(medians = map2(marker, population, function(m, p) {
+    cs <- md_adt %>% filter(celltype == p)
+    tibble(run = RUNS, median_UMIs = as.numeric(tapply(as.numeric(adt_raw[m, cs$cell]), factor(cs$run, levels = RUNS), median)))
+  })) %>% unnest(medians) %>%
+  pivot_wider(names_from = run, values_from = median_UMIs)
+knitr::kable(depth, caption = "Median total ADT UMIs per cell, by run")
+knitr::kable(pos_umi, caption = "Median UMIs of a lineage marker in its positive population, by run")
+```
+
+```{r adtnorm-check}
+# ADTnorm's peak calls on the check markers, with sample = donor (batch =
+# run) and with sample = run, all cells included. Only the landmark tables
+# are kept; a marker on which ADTnorm errors is recorded as such.
+ADTCHECK_PATH <- file.path(CACHE_DIR, "adtnorm_check_landmarks.rds")
+if (!file.exists(ADTCHECK_PATH) || params$rebuild) {
+  check_dir <- file.path(OUT_DIR, "adtnorm_check")
+  dir.create(check_dir, recursive = TRUE, showWarnings = FALSE)
+  run_check <- function(sample_col, tag) {
+    feat <- data.frame(sample = as.character(md_adt[[sample_col]]), batch = as.character(md_adt$run), row.names = md_adt$cell)
+    map_dfr(params$adtnorm_check_markers, function(m) {
+      X <- as.matrix(t(adt_raw[m, , drop = FALSE]))
+      r <- tryCatch({
+        invisible(capture.output(ADTnorm::ADTnorm(cell_x_adt = X, cell_x_feature = feat, save_outpath = check_dir,
+                                                  study_name = tag, marker_to_process = m, multi_sample_per_batch = sample_col == "donor",
+                                                  save_fig = FALSE, save_landmark = TRUE, verbose = FALSE))); "ok" },
+        error = function(e) conditionMessage(e))
+      if (r != "ok") return(tibble(sample_by = tag, marker = m, sample = NA_character_, neg_peak = NA_real_, pos_peak = NA_real_, error = r))
+      pk <- readRDS(file.path(check_dir, "RDS", sprintf("peak_valley_locations_%s_%s.rds", m, tag)))$peak_landmark_list
+      tibble(sample_by = tag, marker = m, sample = rownames(pk), neg_peak = pk[, 1],
+             pos_peak = if (ncol(pk) >= 2) pk[, ncol(pk)] else NA_real_, error = NA_character_)
+    })
+  }
+  saveRDS(bind_rows(run_check("donor", "by_donor"), run_check("run", "by_run")), ADTCHECK_PATH)
+}
+adt_check <- readRDS(ADTCHECK_PATH)
+write.csv(adt_check, file.path(TAB_DIR, "adtnorm_check_landmarks.csv"), row.names = FALSE)
+
+knitr::kable(adt_check %>% group_by(sample_by, marker) %>%
+               summarise(result = if (any(!is.na(error))) "error" else sprintf("%d / %d", sum(!is.na(pos_peak)), n()), .groups = "drop") %>%
+               pivot_wider(names_from = sample_by, values_from = result) %>%
+               mutate(marker = factor(marker, levels = params$adtnorm_check_markers)) %>% arrange(marker),
+             caption = "ADTnorm: samples in which a positive peak was found (sample = donor: of 23; sample = run: of 6)")
+```
+
+```{r adtnorm-check-densities, fig.height=8, fig.width=12}
+# What ADTnorm is looking at: arcsinh(count/5 + 1) per run for the check
+# markers, with the landmarks it found (sample = run) overlaid - negative
+# peak dashed blue, positive peak solid red. Where there is no red line the
+# positive population never forms a second mode.
+lm_run <- adt_check %>% filter(sample_by == "by_run", is.na(error))
+dd <- map_dfr(params$adtnorm_check_markers, function(m)
+  tibble(marker = m, run = md_adt$run, x = asinh(as.numeric(adt_raw[m, ]) / 5 + 1))) %>%
+  mutate(marker = factor(marker, levels = params$adtnorm_check_markers))
+lm_run <- lm_run %>% mutate(marker = factor(marker, levels = params$adtnorm_check_markers), run = factor(sample, levels = RUNS))
+ggplot(dd, aes(x = x)) +
+  geom_density(fill = "grey85", colour = "grey40") +
+  geom_vline(data = lm_run, aes(xintercept = neg_peak), colour = "steelblue", linetype = 2) +
+  geom_vline(data = lm_run %>% filter(!is.na(pos_peak)), aes(xintercept = pos_peak), colour = "firebrick") +
+  facet_grid(run ~ marker, scales = "free") +
+  labs(x = "arcsinh(count/5 + 1)", y = "density", title = "ADTnorm input per run with its detected landmarks (sample = run)")
+```
+
+# Harmonised total object
+
+```{r build-total}
+# The joint object from report 32 (RNA counts/data, Harmony on run, UMAP)
+# gets the raw ADT counts and the per-run DSB values as assays for the
+# cells it shares with the ADT caches. On CITE_DSB: ScaleData -> protein
+# PCA -> Harmony on run -> protein UMAPs (uncorrected and harmonised) ->
+# WNN of the RNA Harmony embedding with the harmonised protein embedding
+# -> WNN UMAP and clusters. This is the construction of report 34a
+# applied to the whole cohort, minus the technical tags. Joint-object
+# cells without ADT (LK6 was taken from an earlier stage there) are
+# dropped and counted.
+TOTAL_PATH <- file.path(CACHE_DIR, "total_LK1-6_DSB_harmony_wnn.rds")
+if (!file.exists(TOTAL_PATH) || params$rebuild) {
+  seu <- readRDS(file.path(params$joint_cache, "joint_LK1-6_harmony.rds"))
+  keep_cells <- md_adt %>% filter(!donor %in% params$exclude_donors, !is.na(celltype)) %>% pull(cell)
+  shared <- intersect(colnames(seu), keep_cells)
+  n_dropped <- ncol(seu) - length(shared)
+  seu <- subset(seu, cells = shared)
+  seu[["ADT"]]      <- CreateAssay5Object(counts = adt_raw[, shared])
+  seu[["CITE_DSB"]] <- CreateAssay5Object(data = dsb_all[, shared])
+  seu <- AddMetaData(seu, md_adt %>% column_to_rownames("cell") %>%
+                       select(donor, category, disease_state, celltype) %>% .[shared, ])
+  seu@misc$n_cells_without_adt <- n_dropped
+
+  DefaultAssay(seu) <- "CITE_DSB"
+  seu <- ScaleData(seu, assay = "CITE_DSB", features = adt_features, verbose = FALSE)
+  seu <- RunPCA(seu, assay = "CITE_DSB", features = adt_features, npcs = params$n_cite_pcs,
+                reduction.name = "apca.dsb", reduction.key = "apcadsb_", verbose = FALSE)
+  seu <- RunHarmony(seu, group.by.vars = "run", reduction.use = "apca.dsb", reduction.save = "harmony_cite",
+                    assay.use = "CITE_DSB", project.dim = FALSE, verbose = FALSE)
+  seu <- RunUMAP(seu, reduction = "apca.dsb", dims = 1:params$n_cite_dims,
+                 reduction.name = "adt.umap.raw", reduction.key = "adtumapraw_", verbose = FALSE)
+  seu <- RunUMAP(seu, reduction = "harmony_cite", dims = 1:params$n_cite_dims,
+                 reduction.name = "adt.umap.harmony", reduction.key = "adtumaph_", verbose = FALSE)
+
+  DefaultAssay(seu) <- "RNA"
+  seu <- FindMultiModalNeighbors(seu, reduction.list = list("harmony", "harmony_cite"),
+                                 dims.list = list(1:params$n_rna_dims, 1:params$n_cite_dims),
+                                 modality.weight.name = c("RNA.weight", "DSB.weight"), verbose = FALSE)
+  seu <- FindClusters(seu, graph.name = "wsnn", algorithm = 3, resolution = params$wnn_resolution,
+                      cluster.name = "wnn_clusters", verbose = FALSE)
+  seu <- RunUMAP(seu, nn.name = "weighted.nn", reduction.name = "wnn.umap", reduction.key = "wnnUMAP_", verbose = FALSE)
+  saveRDS(seu, TOTAL_PATH)
+}
+seu <- readRDS(TOTAL_PATH)
+cat(sprintf("Total object: %d cells (%d joint-object cells excluded or without ADT); assays: %s; reductions: %s\n",
+            ncol(seu), seu@misc$n_cells_without_adt, paste(Assays(seu), collapse = ", "), paste(Reductions(seu), collapse = ", ")))
+```
+
+## Embeddings by run and by cell type
+
+```{r total-umaps, fig.height=12, fig.width=16}
+# Protein-only UMAP before and after Harmony, and the RNA + harmonised
+# protein WNN UMAP, coloured by run and by broad cell type.
+emb_df <- function(obj, red, tag) {
+  e <- Embeddings(obj, red)[, 1:2]
+  tibble(cell = rownames(e), x = e[, 1], y = e[, 2], run = obj$run[rownames(e)],
+         celltype = obj$celltype[rownames(e)], category = obj$category[rownames(e)], embedding = tag)
+}
+um <- bind_rows(emb_df(seu, "adt.umap.raw", "protein UMAP: DSB PCA"),
+                emb_df(seu, "adt.umap.harmony", "protein UMAP: DSB PCA + Harmony"),
+                emb_df(seu, "wnn.umap", "WNN UMAP: RNA + harmonised protein")) %>%
+  mutate(embedding = factor(embedding, levels = unique(embedding))) %>% shuffle_rows()
+p_run <- ggplot(um, aes(x, y, colour = run)) + geom_point(size = 0.1, alpha = 0.4) +
+  facet_wrap(~ embedding, ncol = 3, scales = "free") + scale_colour_manual(values = run_cols) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) + theme_void(base_size = 12) + labs(title = "By run")
+p_ct <- ggplot(um, aes(x, y, colour = celltype)) + geom_point(size = 0.1, alpha = 0.4) +
+  facet_wrap(~ embedding, ncol = 3, scales = "free") + scale_colour_manual(values = celltype_cols) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1), ncol = 2)) + theme_void(base_size = 12) + labs(title = "By broad cell type")
+p_run / p_ct
+```
+
+```{r modality-weights, fig.height=5}
+# WNN's per-cell protein weight by cell type: where protein is adding
+# information beyond RNA the weight sits well away from zero.
+w <- tibble(celltype = seu$celltype, w = seu$DSB.weight)
+ggplot(w, aes(x = celltype, y = w, fill = celltype)) + geom_boxplot(outlier.size = 0.3) +
+  scale_fill_manual(values = celltype_cols, guide = "none") + geom_hline(yintercept = 0.5, linetype = 2) +
+  labs(x = NULL, y = "protein (DSB) modality weight", title = "WNN protein weight per cell type") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+## Run mixing before and after Harmony
+
+Harmony changes the embedding, not the DSB values, so the donor-level run test of
+report 36 does not apply here; the question is whether cells of the same
+population from different runs now share a neighbourhood, and whether the
+populations still separate.
+
+```{r mixing-metrics}
+# On a balanced subsample of reference cells (500 per run x cell type):
+# silhouette of run within cell type, simplified iLISI (inverse Simpson
+# index of run among 30 nearest neighbours) and the cell-type silhouette
+# over all reference cells, on the first 10 dimensions of each space.
+cells_model <- seu@meta.data %>% rownames_to_column("cell") %>% filter(category != "Cell line")
+set.seed(1234)
+ref_cells <- cells_model %>% filter(celltype %in% params$reference_celltypes) %>%
+  group_by(run, celltype) %>% slice_sample(n = 500) %>% ungroup()
+lisi_run <- function(E, lab, k = 30) {
+  nn <- RANN::nn2(E, k = k + 1)$nn.idx[, -1, drop = FALSE]
+  apply(matrix(lab[nn], nrow = nrow(nn)), 1, function(v) { p <- table(v) / k; 1 / sum(p^2) })
+}
+asw_idx <- sample.int(nrow(ref_cells), 3000)
+mix <- map_dfr(c(`DSB PCA` = "apca.dsb", `DSB PCA + Harmony` = "harmony_cite"), function(red) {
+  E <- Embeddings(seu, red)[ref_cells$cell, 1:10]
+  per_ct <- ref_cells %>% mutate(i = row_number()) %>% group_by(celltype) %>%
+    summarise(ASW_run = mean(cluster::silhouette(as.integer(factor(run)), dist(E[i, ]))[, "sil_width"]),
+              iLISI_run = mean(lisi_run(E[i, ], as.character(run))), .groups = "drop")
+  bind_rows(per_ct %>% mutate(level = "per cell type"),
+            tibble(celltype = "all reference", ASW_run = mean(per_ct$ASW_run), iLISI_run = mean(per_ct$iLISI_run), level = "mean")) %>%
+    mutate(ASW_celltype = mean(cluster::silhouette(as.integer(ref_cells$celltype[asw_idx]), dist(E[asw_idx, ]))[, "sil_width"]))
+}, .id = "space")
+write.csv(mix, file.path(TAB_DIR, "mixing_metrics_total.csv"), row.names = FALSE)
+knitr::kable(mix %>% select(space, celltype, ASW_run, iLISI_run, ASW_celltype) %>%
+               pivot_wider(names_from = space, values_from = c(ASW_run, iLISI_run, ASW_celltype)),
+             digits = 3, caption = "Run mixing (ASW_run down, iLISI up = better mixed) and cell-type separation (ASW_celltype up = biology kept)")
+```
+
+```{r ref-pca, fig.height=8, fig.width=14}
+# Reference cells in the first two dimensions of each protein space,
+# coloured by run, one panel per cell type. LK1 sitting apart in the T and
+# B panels is the uncorrected gain effect; after Harmony it should not.
+pc_df <- map_dfr(c(`DSB PCA` = "apca.dsb", `DSB PCA + Harmony` = "harmony_cite"), function(red) {
+  E <- Embeddings(seu, red)[ref_cells$cell, 1:2]
+  ref_cells %>% mutate(d1 = E[, 1], d2 = E[, 2])
+}, .id = "space") %>% shuffle_rows()
+ggplot(pc_df, aes(d1, d2, colour = run)) + geom_point(size = 0.4, alpha = 0.6) +
+  facet_grid(space ~ celltype, scales = "free") + scale_colour_manual(values = run_cols) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+  labs(x = "dimension 1", y = "dimension 2", title = "Reference cells by run, before and after Harmony")
+```
+
+# Key populations are enriched for their key CITE markers
+
+The DSB values themselves are unchanged by Harmony; these checks ask whether
+each lineage marker singles out its population in every run, gain differences
+notwithstanding.
+
+```{r marker-auroc}
+# Expected marker -> population pairs. Enrichment is the AUROC of the DSB
+# value for the population against all other cells of the run (rank-based,
+# no threshold): 1 = every cell of the population above every other cell.
+expected <- tribble(
+  ~marker,   ~populations,
+  "CD3",     list(c("CD4 Memory T", "CD8 Memory T", "Naive T")),
+  "CD4",     list(c("CD4 Memory T")),
+  "CD8",     list(c("CD8 Memory T")),
+  "CD19",    list(c("B", "Pre-B", "Pro-B")),
+  "CD20",    list(c("B")),
+  "NCAM",    list(c("NK")),
+  "CD16",    list(c("NK")),
+  "CD14",    list(c("Monocyte")),
+  "CD11b",   list(c("Monocyte", "Pro-Monocyte")),
+  "CD33",    list(c("Monocyte", "Pro-Monocyte", "Early GMP", "Late GMP")),
+  "HLA-DR",  list(c("B", "cDC", "pDC", "Monocyte")),
+  "CD123",   list(c("pDC")),
+  "CD1c",    list(c("cDC")),
+  "CD34",    list(c("HSC MPP", "LMPP")),
+  "c-Kit",   list(c("HSC MPP", "MEP", "Early GMP")),
+  "Thy1",    list(c("HSC MPP")),
+  "CD235ab", list(c("Early Erythroid", "Late Erythroid")),
+  "CD41",    list(c("Megakaryocyte Precursor"))
+) %>% mutate(populations = map(populations, 1))
+
+auroc <- function(x, pos) { r <- rank(x); n1 <- sum(pos); n0 <- sum(!pos); (sum(r[pos]) - n1 * (n1 + 1) / 2) / (n1 * n0) }
+dsb_data <- LayerData(seu, assay = "CITE_DSB", layer = "data")
+enrich <- map_dfr(seq_len(nrow(expected)), function(i) {
+  m <- expected$marker[i]; pops <- expected$populations[[i]]
+  map_dfr(RUNS, function(r) {
+    cs <- cells_model %>% filter(run == r)
+    pos <- cs$celltype %in% pops
+    if (sum(pos) < params$min_cells) return(NULL)
+    tibble(marker = m, population = paste(pops, collapse = " / "), run = r, n_pos = sum(pos),
+           AUROC = auroc(as.numeric(dsb_data[m, cs$cell]), pos))
+  })
+}) %>% mutate(marker = factor(marker, levels = expected$marker))
+write.csv(enrich, file.path(TAB_DIR, "marker_population_auroc_by_run.csv"), row.names = FALSE)
+knitr::kable(enrich %>% group_by(marker, population) %>%
+               summarise(min_AUROC = min(AUROC), mean_AUROC = mean(AUROC), worst_run = run[which.min(AUROC)], .groups = "drop"),
+             digits = 3, caption = "Marker enrichment in its expected population (AUROC vs all other cells): worst and mean over runs")
+```
+
+```{r marker-auroc-plot, fig.height=5}
+# Per-run AUROCs: the enrichment must hold in every run.
+ggplot(enrich, aes(x = marker, y = AUROC, colour = run)) +
+  geom_hline(yintercept = 0.5, linetype = 3) +
+  geom_point(position = position_dodge(width = 0.6), size = 2) +
+  scale_colour_manual(values = run_cols) + ylim(0.4, 1) +
+  labs(x = NULL, y = "AUROC (expected population vs rest)", title = "Key-marker enrichment per run (DSB values)") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r marker-heatmap, fig.height=9, fig.width=11}
+# Mean z-scored DSB per broad cell type for the lineage marker panels used
+# in the patient QC reports (22.patient_qc_report.Rmd).
+lineage_panels <- list(
+  Stem_Progenitor     = c("CD34", "c-Kit", "CD133", "Thy1", "CD45RA", "Flt3-Flk2", "CD38"),
+  Myeloid_Monocyte_DC = c("CD33", "CD13", "CD14", "CD11b", "CD11c", "CD64", "CD163", "CD16", "HLA-DR", "CLEC12A", "CD123", "DC-SIGN", "CD1c"),
+  Lymphoid_TBNK       = c("CD3", "CD4", "CD8", "CD19", "CD20", "CD79b", "IgM", "IgD", "NCAM", "CD7", "CD2", "TCR-ab"),
+  Erythroid_Mk        = c("CD235ab", "CD36", "CD41", "CD61"))
+panel_markers <- intersect(unlist(lineage_panels), rownames(seu[["CITE_DSB"]]))
+z <- LayerData(seu, assay = "CITE_DSB", layer = "scale.data")[panel_markers, cells_model$cell]
+ct_mean <- t(vapply(split(cells_model$cell, cells_model$celltype), function(cs) rowMeans(z[, cs, drop = FALSE]), numeric(nrow(z))))
+ct_mean <- ct_mean[intersect(celltype_order, rownames(ct_mean)), ]
+ann_row <- data.frame(panel = rep(names(lineage_panels), lengths(lineage_panels))[match(panel_markers, unlist(lineage_panels))], row.names = panel_markers)
+pheatmap::pheatmap(t(ct_mean), cluster_rows = FALSE, cluster_cols = FALSE, annotation_row = ann_row,
+                   gaps_row = cumsum(table(ann_row$panel)[names(lineage_panels)]),
+                   color = colorRampPalette(c("#2166AC", "white", "#B2182B"))(51), breaks = seq(-1.5, 1.5, length.out = 52),
+                   main = "Mean scaled DSB per broad cell type, lineage marker panels")
+```
+
+```{r marker-featureplots, fig.height=14, fig.width=16}
+# Key markers painted on the WNN UMAP.
+DefaultAssay(seu) <- "CITE_DSB"
+fp_markers <- c("CD3", "CD4", "CD8", "CD19", "NCAM", "CD14", "CD33", "HLA-DR", "CD34", "c-Kit", "CD123", "CD235ab")
+FeaturePlot(seu, features = fp_markers, reduction = "wnn.umap", ncol = 4, order = TRUE,
+            min.cutoff = "q02", max.cutoff = "q98", raster = TRUE) &
+  theme_void(base_size = 10) & theme(plot.title = element_text(size = 11, face = "bold"))
+```
+
+```{r marker-violins-run, fig.height=10, fig.width=14}
+# Key marker by cell type, split by run: the enrichment holds in every run
+# even where the absolute level differs (the gain effect of report 36).
+v_markers <- c("CD3", "CD19", "CD14", "CD34", "NCAM", "CD235ab")
+vd <- as.data.frame(as.matrix(dsb_data[v_markers, cells_model$cell])) %>%
+  rownames_to_column("marker") %>% pivot_longer(-marker, names_to = "cell", values_to = "value") %>%
+  left_join(cells_model %>% select(cell, run, celltype), by = "cell") %>%
+  mutate(marker = factor(marker, levels = v_markers))
+ggplot(vd, aes(x = celltype, y = value, fill = run)) +
+  geom_violin(scale = "width", linewidth = 0.2, position = position_dodge(width = 0.9)) +
+  facet_wrap(~ marker, scales = "free_y", ncol = 1) + scale_fill_manual(values = run_cols) +
+  labs(x = NULL, y = "DSB", title = "Key markers by broad cell type and run (DSB)") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+# HSC/MPP-LMPP compartment
+
+```{r build-hsc}
+# The compartment object from report 34 (RNA re-embedded within HSC/MPP +
+# LMPP, Harmony on run) gets the same protein assays and the same
+# construction as the total object: DSB PCA -> Harmony on run -> protein
+# UMAP -> WNN with the RNA Harmony embedding. This is report 34a's recipe
+# with the technical tags removed.
+HSC_PATH <- file.path(CACHE_DIR, "hsc_lmpp_DSB_harmony_wnn.rds")
+if (!file.exists(HSC_PATH) || params$rebuild) {
+  hsc <- readRDS(file.path(params$hsc_cache, "hsc_lmpp_harmony.rds"))
+  shared <- intersect(colnames(hsc), md_adt %>% filter(!donor %in% params$exclude_donors) %>% pull(cell))
+  hsc <- subset(hsc, cells = shared)
+  hsc[["ADT"]]      <- CreateAssay5Object(counts = adt_raw[, shared])
+  hsc[["CITE_DSB"]] <- CreateAssay5Object(data = dsb_all[, shared])
+  hsc <- AddMetaData(hsc, md_adt %>% column_to_rownames("cell") %>%
+                       select(donor, category, disease_state, celltype) %>% .[shared, ])
+  npcs <- min(params$n_cite_pcs, length(adt_features) - 1)
+  DefaultAssay(hsc) <- "CITE_DSB"
+  hsc <- ScaleData(hsc, assay = "CITE_DSB", features = adt_features, verbose = FALSE)
+  hsc <- RunPCA(hsc, assay = "CITE_DSB", features = adt_features, npcs = npcs,
+                reduction.name = "apca.dsb", reduction.key = "apcadsb_", verbose = FALSE)
+  hsc <- RunHarmony(hsc, group.by.vars = "run", reduction.use = "apca.dsb", reduction.save = "harmony_cite",
+                    assay.use = "CITE_DSB", project.dim = FALSE, verbose = FALSE)
+  hsc <- RunUMAP(hsc, reduction = "harmony_cite", dims = 1:params$n_cite_dims,
+                 reduction.name = "adt.umap.harmony", reduction.key = "adtumaph_", verbose = FALSE)
+  DefaultAssay(hsc) <- "RNA"
+  hsc <- FindMultiModalNeighbors(hsc, reduction.list = list("harmony", "harmony_cite"),
+                                 dims.list = list(1:params$n_rna_dims, 1:params$n_cite_dims),
+                                 modality.weight.name = c("RNA.weight", "DSB.weight"), verbose = FALSE)
+  hsc <- FindClusters(hsc, graph.name = "wsnn", algorithm = 3, resolution = params$wnn_resolution,
+                      cluster.name = "wnn_clusters", verbose = FALSE)
+  hsc <- RunUMAP(hsc, nn.name = "weighted.nn", reduction.name = "wnn.umap", reduction.key = "wnnUMAP_", verbose = FALSE)
+  saveRDS(hsc, HSC_PATH)
+}
+hsc <- readRDS(HSC_PATH)
+cat(sprintf("HSC/MPP-LMPP object: %d cells, %d donors\n", ncol(hsc), n_distinct(hsc$donor)))
+```
+
+```{r hsc-umaps, fig.height=15, fig.width=16}
+# RNA-only (report 34), harmonised protein-only and WNN embeddings of the
+# compartment, by run, by donor category and by annotated cell type.
+h_emb <- function(red, tag) { e <- Embeddings(hsc, red)[, 1:2]
+  tibble(cell = rownames(e), x = e[, 1], y = e[, 2], run = hsc$run[rownames(e)], category = hsc$category[rownames(e)],
+         celltype = hsc$celltype[rownames(e)], donor = hsc$donor[rownames(e)], cluster = hsc$wnn_clusters[rownames(e)], embedding = tag) }
+hu <- bind_rows(h_emb("umap", "RNA UMAP (Harmony)"), h_emb("adt.umap.harmony", "protein UMAP: DSB PCA + Harmony"),
+                h_emb("wnn.umap", "WNN UMAP: RNA + harmonised protein")) %>%
+  mutate(embedding = factor(embedding, levels = unique(embedding))) %>% shuffle_rows()
+p1 <- ggplot(hu, aes(x, y, colour = run)) + geom_point(size = 0.3, alpha = 0.5) + facet_wrap(~ embedding, ncol = 3, scales = "free") +
+  scale_colour_manual(values = run_cols) + guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) + theme_void(base_size = 12) + labs(title = "By run")
+p2 <- ggplot(hu, aes(x, y, colour = category)) + geom_point(size = 0.3, alpha = 0.5) + facet_wrap(~ embedding, ncol = 3, scales = "free") +
+  scale_colour_manual(values = cat_cols) + guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) + theme_void(base_size = 12) + labs(title = "By donor category")
+p3 <- ggplot(hu, aes(x, y, colour = celltype)) + geom_point(size = 0.3, alpha = 0.5) + facet_wrap(~ embedding, ncol = 3, scales = "free") +
+  scale_colour_manual(values = celltype_cols) + guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1), ncol = 2)) + theme_void(base_size = 12) + labs(title = "By annotated cell type")
+p1 / p2 / p3
+```
+
+```{r hsc-clusters, fig.height=6, fig.width=14}
+# WNN clusters on the WNN UMAP, and their composition by donor category.
+p_cl <- ggplot(hu %>% filter(embedding == "WNN UMAP: RNA + harmonised protein"), aes(x, y, colour = cluster)) +
+  geom_point(size = 0.3, alpha = 0.6) + guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1), ncol = 2)) +
+  theme_void(base_size = 12) + labs(title = "WNN clusters")
+comp <- hsc@meta.data %>% count(wnn_clusters, category) %>% group_by(wnn_clusters) %>% mutate(frac = n / sum(n))
+p_comp <- ggplot(comp, aes(x = wnn_clusters, y = frac, fill = category)) + geom_col() + scale_fill_manual(values = cat_cols) +
+  labs(x = "WNN cluster", y = "fraction of cells", title = "Cluster composition by category")
+p_cl + p_comp
+```
+
+```{r hsc-markers, fig.height=12, fig.width=16}
+# Stem/progenitor and AML-target markers on the compartment's WNN UMAP.
+DefaultAssay(hsc) <- "CITE_DSB"
+hsc_markers <- c("CD34", "c-Kit", "Thy1", "CD45RA", "CD38", "Flt3-Flk2", "CD123", "CLEC12A", "Tim-3", "CD33", "CD47", "HLA-DR")
+FeaturePlot(hsc, features = hsc_markers, reduction = "wnn.umap", ncol = 4, order = TRUE,
+            min.cutoff = "q02", max.cutoff = "q98", raster = TRUE) &
+  theme_void(base_size = 10) & theme(plot.title = element_text(size = 11, face = "bold"))
+```
+
+```{r hsc-markers-raw, fig.height=12, fig.width=16}
+# Same markers and same WNN UMAP, but from regular (raw, non-DSB-normalised)
+# CITE counts - the "ADT" assay holds the raw counts underlying CITE_DSB.
+DefaultAssay(hsc) <- "ADT"
+FeaturePlot(hsc, features = hsc_markers, reduction = "wnn.umap", ncol = 4, order = TRUE,
+            min.cutoff = "q02", max.cutoff = "q98", raster = TRUE, slot = "counts") &
+  theme_void(base_size = 10) & theme(plot.title = element_text(size = 11, face = "bold"))
+```
+
+```{r hsc-marker-by-cluster, fig.height=7, fig.width=12}
+# Mean scaled DSB per WNN cluster for the same markers.
+zh <- LayerData(hsc, assay = "CITE_DSB", layer = "scale.data")[hsc_markers, ]
+cl_mean <- t(vapply(split(colnames(hsc), hsc$wnn_clusters), function(cs) rowMeans(zh[, cs, drop = FALSE]), numeric(nrow(zh))))
+pheatmap::pheatmap(cl_mean, cluster_cols = FALSE, color = colorRampPalette(c("#2166AC", "white", "#B2182B"))(51),
+                   breaks = seq(-1.5, 1.5, length.out = 52), main = "HSC/MPP-LMPP: mean scaled DSB per WNN cluster")
+```
+
+```{r hsc-marker-category, fig.height=8, fig.width=14}
+# Per-donor medians of the key markers in the compartment, Cancer vs Normal,
+# by run - the donor-level view that report 36's statistics use.
+hm_df <- as.data.frame(as.matrix(LayerData(hsc, assay = "CITE_DSB", layer = "data")[hsc_markers, ])) %>%
+  rownames_to_column("marker") %>% pivot_longer(-marker, names_to = "cell", values_to = "value") %>%
+  left_join(hsc@meta.data %>% rownames_to_column("cell") %>% select(cell, donor, run, category), by = "cell") %>%
+  filter(category != "Cell line") %>%
+  group_by(marker, donor, run, category) %>% summarise(n = n(), median = median(value), .groups = "drop") %>%
+  filter(n >= params$min_cells) %>% mutate(marker = factor(marker, levels = hsc_markers))
+ggplot(hm_df, aes(x = category, y = median, colour = run)) +
+  geom_jitter(width = 0.15, size = 2) + facet_wrap(~ marker, scales = "free_y", ncol = 4) +
+  scale_colour_manual(values = run_cols) +
+  labs(x = NULL, y = "median DSB per donor", title = "HSC/MPP-LMPP: donor medians by category and run")
+```
+
+# Session info
+
+```{r session}
+sessionInfo()
+```

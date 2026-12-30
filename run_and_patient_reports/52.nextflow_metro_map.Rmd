@@ -1,0 +1,532 @@
+---
+title: "Nextflow pipeline as a metro map"
+subtitle: "Linear map of the AML single-cell pipeline in eight stages; one station per Nextflow process"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+params:
+  # main.nf is only used to check that every Nextflow process is on the map.
+  main_nf: "../../nextflow/main.nf"
+  out_dir: "../../results/nextflow_metro_map"
+---
+
+```{r setup, include=FALSE}
+# Figures as PNG in the HTML plus a PDF copy with prefix "52_" in the shared
+# figure folder (same convention as scripts 44-51).
+PDF_DIR <- "../../results/figures/pdfs"
+dir.create(PDF_DIR, recursive = TRUE, showWarnings = FALSE)
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      dev = c("png", "pdf"), dpi = 150,
+                      fig.path = file.path(PDF_DIR, "52_"))
+
+# Packages: plain tidyverse + ggplot2; DT for the summary table.
+suppressPackageStartupMessages({
+  library(dplyr); library(tidyr); library(tibble); library(purrr); library(stringr)
+  library(ggplot2); library(DT)
+})
+
+# Output folder for the station/edge tables.
+OUT_DIR <- params$out_dir
+dir.create(OUT_DIR, recursive = TRUE, showWarnings = FALSE)
+```
+
+# Aim
+
+Draw the AML single-cell Nextflow pipeline (`nextflow/main.nf`) as a linear metro map
+that follows the eight-stage schematic: read mapping, cell filtering, doublet removal,
+demultiplexing, CITE-seq normalisation, cell annotation, calling cancer cells, and
+integration.
+
+The connections are not copied from the Nextflow DAG. That DAG shows every file
+hand-off, including side feeds such as the Cell Ranger BAM going to five processes, and
+drawing all of them made the map unreadable. Here each data type gets one line, and each
+line follows the main path its data takes through the pipeline:
+
+- **scRNA-seq** (the trunk) is the cell object, from Cell Ranger to the final merged
+  object.
+- **Genotype**, **HTO** and **CITE-seq** are the other modalities. They join the trunk
+  where they are merged in.
+- **copyKAT** and **Numbat** are the two cancer-calling branches. They split off after
+  annotation and rejoin at the merge.
+- **Long-read isoforms** and **surface proteome** come in during stage 8.
+
+Every Nextflow process is one station. Stage 8 is not part of the Nextflow pipeline, so
+its stations and track are dashed.
+
+# Conclusions
+
+*To be filled in once the map has been reviewed.*
+
+# 1. What each process does
+
+This summary comes from `main.nf` (the channel wiring and its comments). Two points
+differ from the original schematic:
+
+- **Cell calls come from CellBender, not EmptyDrops.** `main.nf` uses the CellBender
+  barcodes as the primary cell calls. EmptyDrops still runs, but its barcodes are only
+  used by CITE_QC to define empty droplets for the DSB background.
+- **CITE-seq normalisation runs before annotation.** CITE_QC feeds ANNOTATE, so stage 5
+  is CITE-seq normalisation and stage 6 is cell annotation. That is the reverse of the
+  original numbering.
+
+```{r process-summary}
+# One row per station: Nextflow processes (stages 1-7) plus the stage-8
+# integration steps from the schematic, which are outside Nextflow.
+summary_tbl <- tribble(
+  ~stage, ~process,              ~what_it_does,
+  "1 read mapping",          "CELLRANGER",          "Maps scRNA-seq reads to hg38 and counts UMIs per barcode; writes counts and the BAM.",
+  "1 read mapping",          "CELLRANGER_QC",       "Collects Cell Ranger mapping and cell metrics.",
+  "2 cell filtering",        "EMPTYDROPS",          "Calls cells with EmptyDrops; its empty droplets are the DSB background in CITE_QC.",
+  "2 cell filtering",        "CELLBENDER",          "Removes ambient RNA and calls cells; these barcodes are the primary cell calls.",
+  "2 cell filtering",        "CELLBENDER_QC",       "QC plots of the CellBender output.",
+  "3 doublet removal",       "SCDBLFINDER",         "Flags RNA-based doublets among the CellBender cells.",
+  "4 demultiplexing",        "CITE_SEQ_COUNT_HTO",  "Counts hashtag oligos (HTO) per cell.",
+  "4 demultiplexing",        "CELLSNP_VIREO",       "Piles up SNPs from the BAM at the cell barcodes; vireo groups cells by donor genotype.",
+  "4 demultiplexing",        "PROCESS_CELLSNP_HTO", "Matches HTO and genotype calls to donors (unhashed donor by elimination); keeps singlets.",
+  "5 CITE-seq normalisation","CITE_SEQ_COUNT_ADT",  "Counts surface-protein antibody tags (ADT) per cell.",
+  "5 CITE-seq normalisation","CITE_QC",             "ADT QC and DSB normalisation, using the EmptyDrops empty droplets as background.",
+  "6 cell annotation",       "ANNOTATE",            "Annotates cell types with the BoneMarrowMap AML atlas; exports per-donor inputs for Numbat.",
+  "7 calling cancer cells",  "COPYKAT",             "Infers copy-number changes from expression, per donor.",
+  "7 calling cancer cells",  "COPYKAT_MERGE",       "Merges the per-donor copyKAT calls back into the sample object.",
+  "7 calling cancer cells",  "NUMBAT_PILEUP",       "Allele pileup and phasing from the BAM, per donor.",
+  "7 calling cancer cells",  "NUMBAT_RUN",          "Numbat clonal copy-number inference, per donor.",
+  "7 calling cancer cells",  "NUMBAT_ANNOTATION",   "Adds the Numbat clone and tumour calls to the sample object.",
+  "7 calling cancer cells",  "MERGE_ANNOTATIONS",   "Combines the copyKAT and Numbat calls into the final object (cancer cell subpopulations).",
+  "7 calling cancer cells",  "QC_REPORT",           "Per-run QC report, rendered once every sample of the run is merged.",
+  "8 integration (outside Nextflow)", "Gene isoforms",               "Long-read scRNA-seq isoforms per gene.",
+  "8 integration (outside Nextflow)", "Cancer-specific isoforms",    "Isoforms specific to the cancer cell subpopulations.",
+  "8 integration (outside Nextflow)", "Cancer cell surface proteome","Surface proteome restricted to cancer cells.",
+  "8 integration (outside Nextflow)", "Novel surface isoforms",      "Cancer-specific isoforms of surface proteins.",
+  "8 integration (outside Nextflow)", "Novel surface biomarkers",    "Final candidates, combining CITE-seq markers, cancer calls, isoforms and proteome."
+)
+write.csv(summary_tbl, file.path(OUT_DIR, "process_summary.csv"), row.names = FALSE)
+datatable(summary_tbl, rownames = FALSE,
+          options = list(pageLength = 25, dom = "t"),
+          caption = "Stations on the metro map")
+```
+
+# 2. Stations, lines and layout
+
+```{r stations}
+# Stations. kind: "process" = Nextflow process, "input" = raw data entering
+# the map (line terminus), "outside" = stage-8 step outside Nextflow.
+# lab = side of the station the label goes on. Positions are on a grid in
+# which the trunk runs along y = 0; feeder lines enter from above (y > 0) and
+# below (y < 0). Labels use "\n" to stay narrow enough for their neighbours.
+stations <- tribble(
+  ~id,                   ~label,                               ~kind,     ~x,    ~y,   ~lab,
+  "IN_RNA",              "scRNA-seq\nreads",                   "input",    0,     0,   "left",
+  "IN_HTO",              "HTO reads",                          "input",    0,     3,   "left",
+  "IN_CITE",             "CITE-seq\nreads",                    "input",    0,     4.5, "left",
+  "CELLRANGER",          "Cell Ranger",                        "process",  2.5,   0,   "aboveleft",
+  "CELLRANGER_QC",       "Cell Ranger\nQC",                    "process",  2.5,   1.5, "aboveleft",
+  "EMPTYDROPS",          "EmptyDrops",                         "process",  5.5,   1.5, "above",
+  "CELLBENDER",          "CellBender",                         "process",  8,     0,   "below",
+  "CELLBENDER_QC",       "CellBender\nQC",                     "process",  8,     1.5, "above",
+  "SCDBLFINDER",         "scDblFinder",                        "process", 11,     0,   "below",
+  "CITE_SEQ_COUNT_HTO",  "HTO counts",                         "process", 14.5,   3,   "above",
+  "CELLSNP_VIREO",       "cellSNP +\nvireo",                   "process", 14.5,  -1.5, "below",
+  "PROCESS_CELLSNP_HTO", "HTO + genotype\ndemux",              "process", 17,     0,   "belowright",
+  "CITE_SEQ_COUNT_ADT",  "ADT counts",                         "process", 20,     4.5, "above",
+  "CITE_QC",             "CITE QC +\nDSB",                     "process", 22,     0,   "below",
+  "ANNOTATE",            "Annotation\n(BoneMarrowMap)",        "process", 26,     0,   "aboveleft",
+  "COPYKAT",             "copyKAT",                            "process", 29,     2,   "above",
+  "COPYKAT_MERGE",       "copyKAT\nmerge",                     "process", 33,     2,   "above",
+  "NUMBAT_PILEUP",       "Numbat\npileup",                     "process", 29,    -2,   "below",
+  "NUMBAT_RUN",          "Numbat\nrun",                        "process", 31.5,  -2,   "below",
+  "NUMBAT_ANNOTATION",   "Numbat\nannotation",                 "process", 34,    -2,   "below",
+  "MERGE_ANNOTATIONS",   "Cancer cell\ncalls (merge)",         "process", 36,     0,   "aboveright",
+  "QC_REPORT",           "QC report",                          "process", 36,    -2,   "belowright",
+  "IN_LR",               "Long-read\nscRNA-seq",               "input",   40.5,   4.5, "left",
+  "GENE_ISO",            "Gene isoforms",                      "outside", 40.5,   3,   "left",
+  "CANCER_ISO",          "Cancer-specific\nisoforms",          "outside", 40.5,   0,   "below",
+  "IN_SP",               "Surface\nproteome",                  "input",   43.5,  -2.5, "right",
+  "CANCER_SURF",         "Cancer cell\nsurface proteome",      "outside", 43.5,   0,   "above",
+  "NOVEL_ISO",           "Novel surface\nisoforms",            "outside", 46.5,   0,   "below",
+  "BIOMARKERS",          "NOVEL SURFACE\nBIOMARKERS",          "outside", 49.5,   0,   "right"
+)
+
+# Fail fast if main.nf has a process that is not on the map (or vice versa):
+# process calls are upper-case names followed by "(" at the start of a line.
+call_m <- str_match(readLines(params$main_nf), "^\\s*([A-Z][A-Z0-9_]+)\\(")[, 2]
+nf_processes <- unique(call_m[!is.na(call_m)])
+stopifnot(setequal(nf_processes, stations$id[stations$kind == "process"]),
+          setequal(nf_processes, summary_tbl$process[!str_detect(summary_tbl$stage, "^8")]))
+```
+
+```{r stages}
+# Stage bands drawn behind the map (x ranges in grid units). Numbering
+# follows the order the pipeline runs in (see section 1).
+stages <- tribble(
+  ~n, ~name,                     ~xmin,  ~xmax,
+  1,  "read mapping",            -2.6,   4,
+  2,  "cell filtering",           4,     9.5,
+  3,  "doublet removal",          9.5,  13,
+  4,  "demultiplexing",          13,    18.75,
+  5,  "CITE-seq normalisation",  18.75, 23.75,
+  6,  "cell annotation",         23.75, 27.5,
+  7,  "calling cancer cells",    27.5,  38.5,
+  8,  "integration",             38.5,  53
+)
+```
+
+```{r lines}
+# Metro lines. Each line has a colour, a "slot" (sideways offset in units of
+# LINE_GAP, positive = left of the direction of travel, i.e. above the trunk
+# when going right), and one or more station paths (branches). Lines that
+# share track must have different slots: on the trunk, CITE-seq runs just
+# above scRNA-seq, long-read above that, and surface proteome below.
+# Colours follow the schematic: grey RNA, green HTO, red CITE-seq, blue
+# long-read, yellow proteome.
+metro_lines <- list(
+  list(line = "scRNA-seq", col = "#4D4D4D", slot = 0, paths = list(
+    c("IN_RNA", "CELLRANGER", "CELLBENDER", "SCDBLFINDER", "PROCESS_CELLSNP_HTO",
+      "CITE_QC", "ANNOTATE", "MERGE_ANNOTATIONS", "CANCER_ISO", "CANCER_SURF",
+      "NOVEL_ISO", "BIOMARKERS"))),
+  list(line = "QC and side outputs", col = "#B3B3B3", slot = 0, paths = list(
+    c("CELLRANGER", "CELLRANGER_QC"), c("CELLRANGER", "EMPTYDROPS"),
+    c("CELLBENDER", "CELLBENDER_QC"), c("MERGE_ANNOTATIONS", "QC_REPORT"))),
+  list(line = "Genotype (BAM)", col = "#00897B", slot = 0, paths = list(
+    c("CELLRANGER", "CELLSNP_VIREO", "PROCESS_CELLSNP_HTO"))),
+  list(line = "HTO", col = "#43A047", slot = 0, paths = list(
+    c("IN_HTO", "CITE_SEQ_COUNT_HTO", "PROCESS_CELLSNP_HTO"))),
+  list(line = "CITE-seq (ADT)", col = "#D32F2F", slot = 1, paths = list(
+    c("IN_CITE", "CITE_SEQ_COUNT_ADT", "CITE_QC", "ANNOTATE", "MERGE_ANNOTATIONS",
+      "CANCER_ISO", "CANCER_SURF", "NOVEL_ISO", "BIOMARKERS"))),
+  list(line = "copyKAT", col = "#EF6C00", slot = 0, paths = list(
+    c("ANNOTATE", "COPYKAT", "COPYKAT_MERGE", "MERGE_ANNOTATIONS"))),
+  list(line = "Numbat", col = "#7B1FA2", slot = 0, paths = list(
+    c("ANNOTATE", "NUMBAT_PILEUP", "NUMBAT_RUN", "NUMBAT_ANNOTATION", "MERGE_ANNOTATIONS"))),
+  list(line = "Long-read isoforms", col = "#1E63B5", slot = 2, paths = list(
+    c("IN_LR", "GENE_ISO", "CANCER_ISO", "CANCER_SURF", "NOVEL_ISO", "BIOMARKERS"))),
+  list(line = "Surface proteome", col = "#E0A800", slot = -1, paths = list(
+    c("IN_SP", "CANCER_SURF", "NOVEL_ISO", "BIOMARKERS")))
+)
+line_cols <- setNames(map_chr(metro_lines, "col"), map_chr(metro_lines, "line"))
+
+# One row per (line, edge). An edge is dashed if it touches a stage-8 station
+# (outside Nextflow) or a stage-8 input.
+outside_ids <- stations$id[stations$kind == "outside" | stations$id %in% c("IN_LR", "IN_SP")]
+line_edges <- map_dfr(metro_lines, function(l) map_dfr(l$paths, function(p)
+  tibble(line = l$line, slot = l$slot, from = head(p, -1), to = tail(p, -1)))) %>%
+  mutate(outside = from %in% outside_ids | to %in% outside_ids)
+stopifnot(all(c(line_edges$from, line_edges$to) %in% stations$id),
+          all(stations$id %in% c(line_edges$from, line_edges$to)))
+
+# Where the 45-degree part of an edge goes: "mid" (default) = straight,
+# diagonal, straight; "start" = diagonal first; "end" = diagonal last. These
+# overrides stop branches from running along the trunk before they turn off.
+edge_style <- tribble(
+  ~from,                ~to,                  ~style,
+  "CELLRANGER",         "EMPTYDROPS",         "start",
+  "CELLRANGER",         "CELLSNP_VIREO",      "start",
+  "ANNOTATE",           "COPYKAT",            "start",
+  "ANNOTATE",           "NUMBAT_PILEUP",      "start",
+  "COPYKAT_MERGE",      "MERGE_ANNOTATIONS",  "end",
+  "CELLSNP_VIREO",      "PROCESS_CELLSNP_HTO", "end"
+)
+write.csv(stations, file.path(OUT_DIR, "stations.csv"), row.names = FALSE)
+write.csv(line_edges, file.path(OUT_DIR, "line_edges.csv"), row.names = FALSE)
+```
+
+```{r geometry-helpers}
+# Route one edge as an octilinear polyline: the 45-degree part covers
+# min(|dx|, |dy|), the rest is horizontal or vertical.
+route_edge <- function(x1, y1, x2, y2, style = "mid") {
+  dx <- x2 - x1; dy <- y2 - y1
+  d <- min(abs(dx), abs(dy)); s <- max(abs(dx), abs(dy)) - d
+  diag <- c(sign(dx) * d, sign(dy) * d)
+  straight <- if (abs(dx) >= abs(dy)) c(sign(dx), 0) else c(0, sign(dy))
+  p0 <- c(x1, y1); p3 <- c(x2, y2)
+  pts <- switch(style,
+    mid   = rbind(p0, p0 + straight * s / 2, p0 + straight * s / 2 + diag, p3),
+    start = rbind(p0, p0 + diag, p3),
+    end   = rbind(p0, p0 + straight * s, p3))
+  # Drop repeated points (pure straight or pure diagonal edges).
+  keep <- c(TRUE, rowSums(abs(diff(pts))) > 1e-9)
+  unname(pts[keep, , drop = FALSE])
+}
+
+# Shift a polyline sideways by d (positive = left of travel) with mitred
+# corners, so parallel lines stay evenly spaced through the bends.
+offset_polyline <- function(pts, d) {
+  if (d == 0) return(pts)
+  seg <- diff(pts)
+  u <- seg / sqrt(rowSums(seg^2))
+  nrm <- cbind(-u[, 2], u[, 1])                      # left-hand unit normals
+  out <- pts
+  out[1, ] <- pts[1, ] + d * nrm[1, ]
+  out[nrow(pts), ] <- pts[nrow(pts), ] + d * nrm[nrow(nrm), ]
+  if (nrow(pts) > 2) for (i in 2:(nrow(pts) - 1)) {
+    n1 <- nrm[i - 1, ]; n2 <- nrm[i, ]
+    out[i, ] <- pts[i, ] + d * (n1 + n2) / (1 + sum(n1 * n2))
+  }
+  out
+}
+
+# Points every `step` grid units along a polyline (for the overlap checks).
+densify <- function(pts, step = 0.05) {
+  do.call(rbind, lapply(seq_len(nrow(pts) - 1), function(i) {
+    n <- max(2, ceiling(sqrt(sum((pts[i + 1, ] - pts[i, ])^2)) / step))
+    cbind(seq(pts[i, 1], pts[i + 1, 1], length.out = n),
+          seq(pts[i, 2], pts[i + 1, 2], length.out = n))
+  }))
+}
+```
+
+```{r build-track}
+# Gap between parallel lines in grid units, about the drawn line width
+# (linewidth 2 at the scale set in the next chunk) plus a hairline.
+LINE_GAP <- 0.24
+
+# Route every edge of a line path, join them into one polyline, offset the
+# whole path at once (so corners at stations are mitred and parallel lines
+# turn together), then cut it back into edges so each edge can be solid or
+# dashed on its own.
+pos <- stations %>% select(id, x, y)
+route_one <- function(from, to) {
+  sty <- edge_style$style[edge_style$from == from & edge_style$to == to]
+  if (!length(sty)) sty <- "mid"
+  a <- pos[pos$id == from, ]; b <- pos[pos$id == to, ]
+  route_edge(a$x, a$y, b$x, b$y, sty)
+}
+edge_key <- line_edges %>% mutate(edge_id = row_number())
+track <- map_dfr(metro_lines, function(l) map_dfr(l$paths, function(p) {
+  segs <- map2(head(p, -1), tail(p, -1), route_one)
+  # Row of each station in the joined polyline: the first point, then the
+  # last point of every edge (shared junction points are kept only once).
+  station_row <- cumsum(c(1, map_int(segs, nrow) - 1))
+  pts <- do.call(rbind, c(segs[1], map(segs[-1], ~ .x[-1, , drop = FALSE])))
+  off <- offset_polyline(pts, l$slot * LINE_GAP)
+  map_dfr(seq_along(segs), function(i) {
+    rows <- station_row[i]:station_row[i + 1]
+    key <- edge_key %>% filter(line == l$line, from == p[i], to == p[i + 1])
+    tibble(edge_id = key$edge_id[1], line = l$line, slot = l$slot, from = p[i], to = p[i + 1],
+           outside = key$outside[1], order = seq_along(rows),
+           x = off[rows, 1], y = off[rows, 2])
+  })
+}))
+stopifnot(!anyNA(track$edge_id))
+track$line <- factor(track$line, levels = names(line_cols))
+
+# Station markers sit on the offset track: collect every line's end point at
+# each station; several lines -> a "pill" joining the two points furthest apart.
+ends <- track %>% group_by(edge_id) %>%
+  reframe(bind_rows(tibble(id = first(from), x = first(x), y = first(y)),
+                      tibble(id = first(to),   x = last(x),  y = last(y))))
+markers <- ends %>% distinct(id, x = round(x, 6), y = round(y, 6)) %>%
+  group_by(id) %>%
+  group_modify(function(d, key) {
+    # Pills are kept upright or flat through the station's grid point: a
+    # mitred corner point would otherwise tilt the pill diagonally. Upright
+    # when the lines spread more in y than in x (stations on the trunk).
+    st <- stations[stations$id == key$id, ]
+    if (nrow(d) == 1) return(tibble(mx = d$x, my = d$y, mxend = d$x, myend = d$y))
+    if (diff(range(d$y)) >= diff(range(d$x)))
+      tibble(mx = st$x, my = min(d$y), mxend = st$x, myend = max(d$y))
+    else tibble(mx = min(d$x), my = st$y, mxend = max(d$x), myend = st$y)
+  }) %>% ungroup() %>%
+  left_join(stations, by = "id")
+```
+
+```{r label-geometry}
+# Figure size and the scale between inches and grid units. The panel uses the
+# full figure width minus the side margins, so 1 grid unit = IN_PER_UNIT
+# inches; the figure height is then set to fit the panel, title and legend.
+FIG_W <- 20
+MARGIN_IN <- 0.25
+XLIM <- c(-2.6, 53); YLIM <- c(-3.6, 7.6)
+IN_PER_UNIT <- (FIG_W - 2 * MARGIN_IN) / diff(XLIM)
+FIG_H <- diff(YLIM) * IN_PER_UNIT + 1.5          # + title, legend, margins
+LABEL_PT <- 9
+# Stage headers ("1. read mapping" ...) are the key to the map, so larger.
+HEADER_PT <- 13
+
+# Label anchors are measured from the edge of each station's marker (a dot,
+# or a pill when several offset lines pass through), not from its grid point,
+# so labels clear every line of a bundle. GAP = marker radius (~0.2) + space.
+# Corner positions (aboveleft etc.) also step CORNER sideways so the label
+# clears a branch leaving the station vertically. The final biomarker diamond
+# is bigger than a dot, hence its own extra gap.
+GAP <- 0.38; CORNER <- 0.25; DIAMOND_EXTRA <- 0.3
+lab_pos <- tribble(
+  ~lab,          ~hjust, ~vjust,
+  "left",         1,      0.5,
+  "right",        0,      0.5,
+  "above",        0.5,    0,
+  "below",        0.5,    1,
+  "aboveleft",    1,      0,
+  "aboveright",   0,      0,
+  "belowright",   0,      1
+)
+marker_box <- markers %>%
+  transmute(id, bx0 = pmin(mx, mxend), bx1 = pmax(mx, mxend),
+            by0 = pmin(my, myend), by1 = pmax(my, myend))
+
+# Label size in grid units, measured with the real font metrics of the PDF
+# device (bold sans at LABEL_PT); height = lines x font size x 1.2 leading.
+grDevices::pdf(NULL); par(ps = LABEL_PT)
+labels_df <- stations %>% left_join(lab_pos, by = "lab") %>%
+  left_join(marker_box, by = "id") %>%
+  mutate(g = GAP + ifelse(id == "BIOMARKERS", DIAMOND_EXTRA, 0),
+         cx = (bx0 + bx1) / 2, cy = (by0 + by1) / 2,
+         lx = case_when(lab == "left" ~ bx0 - g, lab == "right" ~ bx1 + g,
+                        lab == "aboveleft" ~ bx0 - CORNER,
+                        lab %in% c("aboveright", "belowright") ~ bx1 + CORNER,
+                        TRUE ~ cx),
+         ly = case_when(lab %in% c("above", "aboveleft", "aboveright") ~ by1 + g,
+                        lab %in% c("below", "belowright") ~ by0 - g,
+                        TRUE ~ cy),
+         w = strwidth(label, units = "inches", font = 2) / IN_PER_UNIT,
+         h = (str_count(label, "\n") + 1) * LABEL_PT * 1.2 / 72 / IN_PER_UNIT,
+         xmin = lx - hjust * w, xmax = xmin + w,
+         ymin = ly - vjust * h, ymax = ymin + h)
+# Stage headers: "n. name", wrapped onto two lines where needed, hung from
+# the top of each band; added as boxes so the label check covers them too.
+# Measured at HEADER_PT, so the device font size is switched for this step.
+par(ps = HEADER_PT)
+stages <- stages %>%
+  mutate(header = paste0(n, ". ", str_wrap(name, 14)),
+         hx = (xmin + xmax) / 2, hy = YLIM[2] - 0.3,
+         w = strwidth(header, units = "inches", font = 2) / IN_PER_UNIT,
+         h = (str_count(header, "\n") + 1) * HEADER_PT * 1.2 / 72 / IN_PER_UNIT)
+invisible(dev.off())
+stopifnot(!anyNA(labels_df$w))
+```
+
+Three checks stop the report if the map gets crowded again after an edit: labels
+overlapping other labels, labels touching any track or station marker, and two lines
+in the same slot running along the same track.
+
+```{r overlap-checks}
+PAD <- 0.06   # clearance around each label box, grid units
+
+# 1. Label vs label (station labels and stage headers): any two padded
+# boxes that intersect.
+all_boxes <- bind_rows(
+  labels_df %>% select(id, xmin, xmax, ymin, ymax),
+  stages %>% transmute(id = paste("stage", n), xmin = hx - w / 2, xmax = hx + w / 2,
+                       ymin = hy - h, ymax = hy))
+pairs <- t(combn(nrow(all_boxes), 2))
+lab_hits <- pairs[(all_boxes$xmin[pairs[, 1]] - PAD < all_boxes$xmax[pairs[, 2]] + PAD) &
+                  (all_boxes$xmax[pairs[, 1]] + PAD > all_boxes$xmin[pairs[, 2]] - PAD) &
+                  (all_boxes$ymin[pairs[, 1]] - PAD < all_boxes$ymax[pairs[, 2]] + PAD) &
+                  (all_boxes$ymax[pairs[, 1]] + PAD > all_boxes$ymin[pairs[, 2]] - PAD), , drop = FALSE]
+lab_conflicts <- tibble(a = all_boxes$id[lab_hits[, 1]], b = all_boxes$id[lab_hits[, 2]])
+
+# 2. Label vs track and markers: densified track points (with half the line
+# width) and station centres (with the marker radius) inside a padded box.
+HALF_LINE <- LINE_GAP / 2; MARKER_R <- 0.2
+track_pts <- track %>% group_by(edge_id) %>%
+  group_modify(~ { p <- densify(as.matrix(.x[, c("x", "y")])); tibble(px = p[, 1], py = p[, 2]) }) %>%
+  ungroup() %>% mutate(r = HALF_LINE)
+obstacles <- bind_rows(track_pts %>% select(px, py, r),
+                       markers %>% transmute(px = mx, py = my, r = MARKER_R),
+                       markers %>% transmute(px = mxend, py = myend, r = MARKER_R))
+track_conflicts <- labels_df %>% rowwise() %>%
+  mutate(n_hit = sum(obstacles$px + obstacles$r > xmin - PAD & obstacles$px - obstacles$r < xmax + PAD &
+                     obstacles$py + obstacles$r > ymin - PAD & obstacles$py - obstacles$r < ymax + PAD)) %>%
+  ungroup() %>% filter(n_hit > 0) %>% select(id, n_hit)
+
+# 3. Same-slot overlap: points of two different lines with the same slot that
+# lie on top of each other away from stations (more than 0.3 units from any
+# station) mean those lines share track without being offset.
+far_from_station <- function(p) {
+  d <- outer(p[, 1], stations$x, "-")^2 + outer(p[, 2], stations$y, "-")^2
+  apply(d, 1, min) > 0.3^2
+}
+slot_conflicts <- track %>% group_by(edge_id, line, slot) %>%
+  group_modify(~ { p <- densify(as.matrix(.x[, c("x", "y")]), 0.1)
+                   p <- p[far_from_station(p), , drop = FALSE]
+                   tibble(px = round(p[, 1], 1), py = round(p[, 2], 1)) }) %>%
+  ungroup() %>% distinct(line, slot, px, py) %>%
+  group_by(slot, px, py) %>% filter(n_distinct(line) > 1) %>% ungroup() %>%
+  distinct(slot, line)
+
+# Stage headers must fit inside their band.
+header_conflicts <- stages$name[stages$w > (stages$xmax - stages$xmin) - 0.2]
+
+# Stop with the offending stations named, so the fix is obvious.
+if (nrow(lab_conflicts) || nrow(track_conflicts) || nrow(slot_conflicts) || length(header_conflicts)) {
+  stop("Map layout has overlaps; adjust station positions or label sides.\n",
+       "  label vs label: ", paste(lab_conflicts$a, lab_conflicts$b, sep = "/", collapse = ", "), "\n",
+       "  label vs track: ", paste(track_conflicts$id, collapse = ", "), "\n",
+       "  same-slot lines: ", paste(slot_conflicts$line, collapse = ", "), "\n",
+       "  stage headers too wide: ", paste(header_conflicts, collapse = ", "))
+}
+```
+
+# 3. Metro map
+
+```{r metro-map, fig.width = FIG_W, fig.height = FIG_H}
+# Layers, bottom to top: stage bands and headers, track (solid inside
+# Nextflow, dashed for stage 8), station markers, labels.
+band_fill <- ifelse(stages$n == 8, "#F1EEF8", ifelse(stages$n %% 2 == 0, "#F5F6F7", "#FFFFFF"))
+text_size <- LABEL_PT / .pt
+
+p_metro <- ggplot() +
+  geom_rect(data = stages, aes(xmin = xmin, xmax = xmax, ymin = YLIM[1], ymax = YLIM[2]),
+            fill = band_fill, colour = NA) +
+  geom_text(data = stages, aes(x = hx, y = hy, label = header),
+            size = HEADER_PT / .pt, fontface = "bold", colour = "grey20", vjust = 1, lineheight = 0.95) +
+  # "outside Nextflow" note hung just below the stage-8 header.
+  annotate("text", x = stages$hx[stages$n == 8],
+           y = stages$hy[stages$n == 8] - stages$h[stages$n == 8] - 0.1,
+           label = "outside Nextflow", size = text_size * 0.9, fontface = "italic",
+           colour = "grey45", vjust = 1) +
+  geom_path(data = track, aes(x, y, group = edge_id, colour = line,
+                              linetype = outside),
+            linewidth = 2, lineend = "round", linejoin = "round") +
+  # Process / stage-8 stations: dark round-ended segment with a thinner white
+  # one on top = a dot for one line, a pill across several lines.
+  geom_segment(data = filter(markers, kind != "input", id != "BIOMARKERS"),
+               aes(mx, my, xend = mxend, yend = myend,
+                   colour = I(ifelse(kind == "outside", "grey45", "grey10"))),
+               linewidth = 4.6, lineend = "round") +
+  geom_segment(data = filter(markers, kind != "input", id != "BIOMARKERS"),
+               aes(mx, my, xend = mxend, yend = myend),
+               linewidth = 3, lineend = "round", colour = "white") +
+  # Inputs: filled dots at the line terminus.
+  geom_point(data = filter(markers, kind == "input"), aes(mx, my),
+             shape = 21, size = 3.4, fill = "grey15", colour = "white", stroke = 0.8) +
+  # Final biomarker station: large lavender diamond, as in the schematic.
+  geom_point(data = filter(markers, id == "BIOMARKERS"), aes((mx + mxend) / 2, (my + myend) / 2),
+             shape = 23, size = 9, fill = "#CFC8EA", colour = "grey20", stroke = 1) +
+  geom_text(data = labels_df,
+            aes(lx, ly, label = label, hjust = hjust, vjust = vjust,
+                fontface = ifelse(kind == "outside", "bold.italic", "bold")),
+            size = text_size, lineheight = 0.95, colour = "grey15") +
+  scale_colour_manual(values = line_cols, name = NULL, breaks = names(line_cols)) +
+  scale_linetype_manual(values = c(`FALSE` = "solid", `TRUE` = "22"), guide = "none") +
+  coord_fixed(xlim = XLIM, ylim = YLIM, expand = FALSE, clip = "off") +
+  labs(title = "AML single-cell pipeline",
+       subtitle = "One station per Nextflow process; dashed track and italic stations are outside Nextflow") +
+  theme_void(base_size = 14) +
+  theme(legend.position = "bottom", legend.key.width = unit(1.4, "cm"),
+        plot.title = element_text(face = "bold"),
+        plot.margin = margin(10, MARGIN_IN * 72, 10, MARGIN_IN * 72)) +
+  guides(colour = guide_legend(nrow = 1, override.aes = list(linewidth = 2.6, linetype = "solid")))
+p_metro
+```
+
+```{r export-pdf}
+# Standalone PDF of the map at the same size as the figure above, with a
+# readable file name (the chunk's own PDF copy in the figure folder has the
+# generic knitr name 52_metro-map-1.pdf). Same pdf device the label sizes
+# were measured with, so the spacing matches.
+ggsave(file.path(OUT_DIR, "nextflow_metro_map.pdf"), p_metro,
+       width = FIG_W, height = FIG_H, units = "in", device = "pdf")
+```
+
+The PDF is saved as `results/nextflow_metro_map/nextflow_metro_map.pdf`.
+
+# Session info
+
+```{r session-info}
+# Package versions used for this render.
+sessionInfo()
+```

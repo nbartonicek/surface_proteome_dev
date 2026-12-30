@@ -1,0 +1,822 @@
+---
+title: "AML CD14 Monocyte DE Using AML Atlas Normal Controls"
+output:
+  rmarkdown::html_document:
+    theme: flatly
+    toc: true
+    toc_float: true
+    toc_depth: 5
+vignette: >
+  %\VignetteIndexEntry{AML_CD14_monocyte_DE_with_atlas_normals}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+  %\VignetteBuild{true}
+---
+
+```{r, include=FALSE}
+knitr::opts_chunk$set(
+  collapse = TRUE,
+  comment = "#>",
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 9,
+  fig.height = 7
+)
+```
+
+# Setup
+
+```{r setup}
+suppressPackageStartupMessages({
+  library(Seurat)
+  library(harmony)
+  library(Matrix)
+  library(tidyverse)
+  library(edgeR)
+  library(ggplot2)
+  library(ggrepel)
+  library(patchwork)
+  library(msigdbr)
+  library(fgsea)
+  library(knitr)
+  library(pheatmap)
+  library(RColorBrewer)
+})
+
+set.seed(123)
+
+proj <- "/Volumes/bioinf_scratch/users/nbartonicek/projects/amgen"
+
+aml_runs <- c(
+  "260423_VH01624_453_222HWMYNX",
+  "260528_VH01624_464_222K7VKNX"
+)
+
+normal_projection_dir <- "../../results/AML_atlas_bonemarrowmap_normal_projection"
+
+normal_rds <- file.path(
+  normal_projection_dir,
+  "aml_atlas_normal_5000_seurat.rds"
+)
+
+out_dir <- file.path(
+  "../../merged_run_1_2",
+  "DE",
+  "CD14_monocyte_DE_with_atlas_normals"
+)
+
+plot_dir <- file.path(out_dir, "plots")
+
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(plot_dir, recursive = TRUE, showWarnings = FALSE)
+
+assay_use <- "RNA"
+
+sample_col <- "sample_name"
+normal_sample_col <- "projection_donor"
+
+min_cd14_cells_per_normal_donor <- 100
+min_cd14_cells_per_aml_sample <- 50
+
+fdr_cutoff <- 0.05
+logfc_cutoff <- 1
+bcv <- 0.4
+fraction_high_cutoff <- 0.8
+```
+
+# Helper functions
+
+```{r helpers}
+make_pseudobulk_from_cells <- function(count_mat, cells) {
+  cells <- intersect(cells, colnames(count_mat))
+  if (length(cells) == 0) return(NULL)
+  Matrix::rowSums(count_mat[, cells, drop = FALSE])
+}
+
+run_edgeR_exact <- function(count_mat, group_vec, bcv = 0.4) {
+  
+  group_vec <- factor(group_vec, levels = c("normal", "aml"))
+  
+  dge <- edgeR::DGEList(counts = count_mat, group = group_vec)
+  keep <- edgeR::filterByExpr(dge, group = group_vec)
+  dge <- dge[keep, , keep.lib.sizes = FALSE]
+  dge <- edgeR::calcNormFactors(dge)
+  
+  et <- edgeR::exactTest(
+    dge,
+    pair = c("normal", "aml"),
+    dispersion = bcv^2
+  )
+  
+  edgeR::topTags(et, n = Inf)$table %>%
+    rownames_to_column("gene") %>%
+    as_tibble()
+}
+
+plot_volcano <- function(top, FDR_cutoff = 0.05, logFC_cutoff = 1,
+                         max.overlaps = 40, title = NULL, subtitle = NULL) {
+  
+  top <- as.data.frame(top)
+  
+  if (!"gene" %in% colnames(top)) {
+    top$gene <- rownames(top)
+  }
+  
+  top <- top %>%
+    mutate(
+      diff_expression = case_when(
+        logFC >= logFC_cutoff & FDR <= FDR_cutoff ~ "UP",
+        logFC <= -logFC_cutoff & FDR <= FDR_cutoff ~ "DOWN",
+        TRUE ~ "NO"
+      ),
+      labelgenes = if_else(diff_expression != "NO", gene, "")
+    )
+  
+  ggplot(top, aes(logFC, -log10(FDR), colour = diff_expression, label = labelgenes)) +
+    geom_point(alpha = 0.8, size = 1.3) +
+    ggrepel::geom_text_repel(
+      max.overlaps = max.overlaps,
+      min.segment.length = 5,
+      size = 3
+    ) +
+    scale_color_manual(
+      values = c(
+        "DOWN" = "darkblue",
+        "NO" = "black",
+        "UP" = "darkred"
+      )
+    ) +
+    geom_vline(xintercept = c(-logFC_cutoff, logFC_cutoff), linetype = "dashed") +
+    geom_hline(yintercept = -log10(FDR_cutoff), linetype = "dashed") +
+    theme_classic(base_size = 12) +
+    labs(
+      title = title,
+      subtitle = subtitle,
+      x = "log2FC AML / normal",
+      y = "-log10(FDR)",
+      colour = "DE"
+    )
+}
+
+detect_10x_v3_col <- function(meta) {
+  candidate_cols <- c(
+    "technology",
+    "Technology",
+    "platform",
+    "Platform",
+    "library",
+    "Library",
+    "assay",
+    "Assay",
+    "protocol",
+    "Protocol",
+    "sequencing_platform",
+    "chemistry",
+    "Chemistry",
+    "study"
+  )
+  
+  candidate_cols <- candidate_cols[candidate_cols %in% colnames(meta)]
+  
+  if (length(candidate_cols) == 0) {
+    stop(
+      "Could not find an obvious technology/platform column in normal metadata. Available columns:\n",
+      paste(colnames(meta), collapse = ", ")
+    )
+  }
+  
+  candidate_cols[1]
+}
+```
+
+# Load AML samples
+
+```{r load-aml}
+seuList <- list()
+
+for (run in aml_runs) {
+  seurat_file <- file.path(
+    proj,
+    "results/seurat_annotated",
+    run,
+    "demux_singlets_annotated_seurat.rds"
+  )
+  
+  seuList[[run]] <- readRDS(seurat_file)
+}
+
+seu_aml <- merge(
+  x = seuList[[1]],
+  y = seuList[[2]],
+  add.cell.ids = c("run1", "run2"),
+  project = "AML"
+)
+
+DefaultAssay(seu_aml) <- assay_use
+
+if (inherits(seu_aml[[assay_use]], "Assay5")) {
+  seu_aml <- JoinLayers(seu_aml, assay = assay_use)
+}
+```
+
+# Load AML atlas normals
+
+```{r load-normals}
+if (!file.exists(normal_rds)) {
+  stop("Could not find projected normal atlas object: ", normal_rds)
+}
+
+seu_norm <- readRDS(normal_rds)
+
+DefaultAssay(seu_norm) <- assay_use
+
+if (inherits(seu_norm[[assay_use]], "Assay5")) {
+  seu_norm <- JoinLayers(seu_norm, assay = assay_use)
+}
+
+normal_meta_cols <- colnames(seu_norm@meta.data)
+normal_meta_cols
+```
+
+# Filter atlas normals to 10x v3 and CD14 monocytes
+
+```{r filter-normals}
+tech_col <- detect_10x_v3_col(seu_norm@meta.data)
+
+message("Using technology/platform column: ", tech_col)
+
+table(seu_norm@meta.data[[tech_col]], useNA = "ifany")
+
+
+
+# Load BoneMarrowMap reference
+projection_path <- "../../annotation/"
+ref <- readRDS(file.path(projection_path, "BoneMarrowMap_SymphonyReference.rds"))
+ref$save_uwot_path <- file.path(projection_path, "BoneMarrowMap_uwot_model.uwot")
+batchvar <- "donor_id"   # change if your normal object uses another donor/sample column
+# Optional: preserve original object
+seu_norm_query <- seu_norm
+
+# Project normals
+seu_norm_query <- map_Query(
+  query = seu_norm_query,
+  ref_obj = ref,
+  vars = batchvar
+)
+
+# Mapping QC
+seu_norm_query <- calculate_MappingError(
+  seu_norm_query,
+  reference = ref,
+  MAD_threshold = 2.5
+)
+# Predict fine cell types
+seu_norm_query <- predict_CellTypes(
+  query_obj = seu_norm_query,
+  ref_obj = ref,
+  final_label = "predicted_CellType"
+)
+saveRDS(
+  seu_norm_query,
+  file.path(out_dir, "seu_norm_bonemarrowmap_annotated.rds")
+)
+
+seu_norm_10xv3 <- subset(
+  seu_norm_query,
+  cells = rownames(seu_norm_query@meta.data)[
+    grepl(
+      "10x.*v3|10X.*v3|10x.*3|10X.*3|10x 3|10X 3",
+      seu_norm_query@meta.data[[tech_col]],
+      ignore.case = TRUE
+    )
+  ]
+)
+
+seu_norm_cd14 <- subset(
+  seu_norm_10xv3,
+  subset =
+    mapping_error_QC == "Pass" &
+    predicted_CellType == "CD14 Mono"
+)
+
+normal_cd14_counts <- seu_norm_cd14@meta.data %>%
+  rownames_to_column("cell") %>%
+  count(projection_donor, name = "n_cd14_cells") %>%
+  arrange(desc(n_cd14_cells))
+
+knitr::kable(
+  normal_cd14_counts,
+  caption = "AML atlas normal 10x v3 CD14 monocyte counts by donor"
+)
+
+good_normal_donors <- normal_cd14_counts %>%
+  filter(n_cd14_cells >= min_cd14_cells_per_normal_donor) %>%
+  pull(projection_donor)
+
+seu_norm_cd14 <- subset(
+  seu_norm_cd14,
+  subset = projection_donor %in% good_normal_donors
+)
+
+seu_norm_cd14$sample_name <- seu_norm_cd14$projection_donor
+seu_norm_cd14$AML_status <- "Normal"
+
+normal_cd14_counts_kept <- seu_norm_cd14@meta.data %>%
+  rownames_to_column("cell") %>%
+  count(sample_name, name = "n_cd14_cells") %>%
+  arrange(desc(n_cd14_cells))
+
+knitr::kable(
+  normal_cd14_counts_kept,
+  caption = "Normal donors retained for DE"
+)
+```
+
+# Filter AML to CD14 monocytes
+
+```{r filter-aml}
+seu_aml_cd14 <- subset(
+  seu_aml,
+  subset =
+    scDblFinder.class == "singlet" &
+    predicted_CellType == "CD14 Mono" &
+    !grepl("MOLM13", sample_name, ignore.case = TRUE)
+)
+
+aml_cd14_counts <- seu_aml_cd14@meta.data %>%
+  rownames_to_column("cell") %>%
+  count(sample_name, name = "n_cd14_cells") %>%
+  arrange(desc(n_cd14_cells))
+
+knitr::kable(
+  aml_cd14_counts,
+  caption = "AML CD14 monocyte counts before filtering"
+)
+
+good_aml_samples <- aml_cd14_counts %>%
+  filter(n_cd14_cells >= min_cd14_cells_per_aml_sample) %>%
+  pull(sample_name)
+
+seu_aml_cd14 <- subset(
+  seu_aml_cd14,
+  subset = sample_name %in% good_aml_samples
+)
+
+seu_aml_cd14$AML_status <- "AML"
+
+aml_cd14_counts_kept <- seu_aml_cd14@meta.data %>%
+  rownames_to_column("cell") %>%
+  count(sample_name, name = "n_cd14_cells") %>%
+  arrange(desc(n_cd14_cells))
+
+knitr::kable(
+  aml_cd14_counts_kept,
+  caption = "AML samples retained for DE"
+)
+```
+
+# Merge AML and atlas normal CD14 monocytes
+
+```{r merge-cd14}
+common_genes <- intersect(
+  rownames(seu_aml_cd14),
+  rownames(seu_norm_cd14)
+)
+
+seu_aml_cd14 <- subset(seu_aml_cd14, features = common_genes)
+seu_norm_cd14 <- subset(seu_norm_cd14, features = common_genes)
+
+seu_cd14 <- merge(
+  x = seu_aml_cd14,
+  y = seu_norm_cd14,
+  add.cell.ids = c("AML", "NormalAtlas"),
+  project = "AML_CD14_with_atlas_normals"
+)
+
+DefaultAssay(seu_cd14) <- assay_use
+
+if (inherits(seu_cd14[[assay_use]], "Assay5")) {
+  seu_cd14 <- JoinLayers(seu_cd14, assay = assay_use)
+}
+
+seu_cd14$AML_status <- factor(
+  seu_cd14$AML_status,
+  levels = c("Normal", "AML")
+)
+
+sample_summary <- seu_cd14@meta.data %>%
+  rownames_to_column("cell") %>%
+  count(AML_status, sample_name, name = "n_cells") %>%
+  arrange(AML_status, desc(n_cells))
+
+knitr::kable(
+  sample_summary,
+  caption = "Final CD14 monocyte samples used"
+)
+
+write_csv(
+  sample_summary,
+  file.path(out_dir, "final_CD14_sample_summary.csv")
+)
+```
+
+# UMAP and Harmony
+
+```{r umap}
+seu_cd14 <- NormalizeData(seu_cd14)
+seu_cd14 <- FindVariableFeatures(seu_cd14, nfeatures = 3000)
+seu_cd14 <- ScaleData(seu_cd14, verbose = FALSE)
+seu_cd14 <- RunPCA(seu_cd14, npcs = 50, verbose = FALSE)
+
+seu_cd14 <- RunUMAP(
+  seu_cd14,
+  reduction = "pca",
+  dims = 1:30,
+  reduction.name = "umap_pca",
+  reduction.key = "pcaUMAP_"
+)
+
+p_raw_status <- DimPlot(
+  seu_cd14,
+  reduction = "umap_pca",
+  group.by = "AML_status",
+  raster = FALSE
+) +
+  scale_color_manual(values = c("Normal" = "#1F78B4", "AML" = "#D95F02")) +
+  ggtitle("Non-integrated UMAP by status")
+
+p_raw_sample <- DimPlot(
+  seu_cd14,
+  reduction = "umap_pca",
+  group.by = "sample_name",
+  raster = FALSE
+) +
+  ggtitle("Non-integrated UMAP by sample")
+
+p_raw_status + p_raw_sample
+```
+
+```{r harmony}
+seu_cd14 <- RunHarmony(
+  object = seu_cd14,
+  group.by.vars = "sample_name",
+  reduction = "pca",
+  dims.use = 1:30,
+  theta = 1,
+  lambda = 2,
+  reduction.save = "harmony",
+  verbose = FALSE
+)
+
+seu_cd14 <- RunUMAP(
+  seu_cd14,
+  reduction = "harmony",
+  dims = 1:30,
+  reduction.name = "umap_harmony",
+  reduction.key = "harmonyUMAP_"
+)
+
+p_harmony_status <- DimPlot(
+  seu_cd14,
+  reduction = "umap_harmony",
+  group.by = "AML_status",
+  raster = FALSE
+) +
+  scale_color_manual(values = c("Normal" = "#1F78B4", "AML" = "#D95F02")) +
+  ggtitle("Harmony UMAP by status")
+
+p_harmony_sample <- DimPlot(
+  seu_cd14,
+  reduction = "umap_harmony",
+  group.by = "sample_name",
+  raster = FALSE
+) +
+  ggtitle("Harmony UMAP by sample")
+
+p_harmony_status + p_harmony_sample
+```
+
+# Pseudobulk construction
+
+```{r pseudobulk}
+counts <- GetAssayData(
+  seu_cd14,
+  assay = assay_use,
+  layer = "counts"
+)
+
+meta_de <- seu_cd14@meta.data %>%
+  rownames_to_column("cell") %>%
+  mutate(
+    group = if_else(AML_status == "Normal", "normal", "aml")
+  )
+
+sample_ids <- unique(meta_de$sample_name)
+
+pb_list <- lapply(sample_ids, function(sid) {
+  cells_i <- meta_de %>%
+    filter(sample_name == sid) %>%
+    pull(cell)
+  
+  pb <- make_pseudobulk_from_cells(counts, cells_i)
+  names(pb) <- rownames(counts)
+  pb
+})
+
+names(pb_list) <- sample_ids
+
+pb_counts <- do.call(cbind, pb_list)
+rownames(pb_counts) <- rownames(counts)
+
+pb_meta <- tibble(sample = colnames(pb_counts)) %>%
+  left_join(
+    meta_de %>%
+      distinct(sample_name, group, AML_status) %>%
+      rename(sample = sample_name),
+    by = "sample"
+  )
+
+knitr::kable(
+  pb_meta,
+  caption = "Pseudobulk metadata"
+)
+
+write_csv(
+  pb_meta,
+  file.path(out_dir, "pseudobulk_metadata.csv")
+)
+```
+
+# Pseudobulk QC
+
+```{r mds}
+dge <- edgeR::DGEList(counts = pb_counts, group = pb_meta$group)
+dge <- edgeR::calcNormFactors(dge)
+
+logcpm <- edgeR::cpm(
+  dge,
+  log = TRUE,
+  prior.count = 2
+)
+
+plotMDS(
+  logcpm,
+  labels = pb_meta$sample,
+  col = ifelse(pb_meta$group == "normal", "#1F78B4", "#D95F02"),
+  main = "Pseudobulk MDS: AML vs atlas normal CD14 monocytes"
+)
+
+legend(
+  "topright",
+  legend = c("Normal", "AML"),
+  col = c("#1F78B4", "#D95F02"),
+  pch = 16,
+  bty = "n"
+)
+```
+
+# Differential expression
+
+```{r de}
+de_res <- run_edgeR_exact(
+  count_mat = pb_counts,
+  group_vec = pb_meta$group,
+  bcv = bcv
+)
+
+de_res <- de_res %>%
+  mutate(
+    direction = case_when(
+      FDR < fdr_cutoff & logFC >= logfc_cutoff ~ "Up in AML CD14 monocytes",
+      FDR < fdr_cutoff & logFC <= -logfc_cutoff ~ "Down in AML CD14 monocytes",
+      TRUE ~ "Not significant"
+    )
+  )
+
+write_csv(
+  de_res,
+  file.path(out_dir, "AML_CD14_vs_atlas_normal_CD14_edgeR_exactTest.csv")
+)
+
+n_up <- sum(de_res$FDR < fdr_cutoff & de_res$logFC >= logfc_cutoff, na.rm = TRUE)
+n_down <- sum(de_res$FDR < fdr_cutoff & de_res$logFC <= -logfc_cutoff, na.rm = TRUE)
+
+top20_de <- de_res %>%
+  filter(FDR < fdr_cutoff, abs(logFC) >= logfc_cutoff) %>%
+  arrange(FDR) %>%
+  slice_head(n = 20)
+
+top50_de <- de_res %>%
+  filter(FDR < fdr_cutoff, abs(logFC) >= logfc_cutoff) %>%
+  arrange(FDR) %>%
+  slice_head(n = 50)
+
+knitr::kable(
+  top20_de,
+  caption = "Top 20 DE genes"
+)
+```
+
+# Volcano
+
+```{r volcano}
+subtitle <- paste(
+  paste0("AML samples = ", sum(pb_meta$group == "aml")),
+  paste0("Normal donors = ", sum(pb_meta$group == "normal")),
+  paste0("CD14 cells = ", ncol(seu_cd14)),
+  paste0("Up = ", n_up),
+  paste0("Down = ", n_down),
+  paste0("edgeR exactTest; BCV = ", bcv),
+  sep = " | "
+)
+
+p_volcano <- plot_volcano(
+  de_res,
+  FDR_cutoff = fdr_cutoff,
+  logFC_cutoff = logfc_cutoff,
+  title = "AML CD14 Monocytes vs AML Atlas Normal CD14 Monocytes",
+  subtitle = subtitle,
+  max.overlaps = 20
+)
+
+p_volcano
+```
+
+# Heatmap
+
+```{r heatmap, fig.width=9, fig.height=12}
+top_heatmap_genes <- top50_de$gene
+top_heatmap_genes <- top_heatmap_genes[top_heatmap_genes %in% rownames(logcpm)]
+
+annotation_col <- pb_meta %>%
+  column_to_rownames("sample") %>%
+  select(group)
+
+pheatmap(
+  logcpm[top_heatmap_genes, , drop = FALSE],
+  scale = "row",
+  annotation_col = annotation_col,
+  fontsize_row = 7,
+  main = "Top 50 DE genes"
+)
+```
+
+# Fraction-high DE genes
+
+```{r fraction-high}
+aml_samples <- pb_meta$sample[pb_meta$group == "aml"]
+normal_samples <- pb_meta$sample[pb_meta$group == "normal"]
+
+aml_logcpm <- logcpm[, aml_samples, drop = FALSE]
+normal_mean <- rowMeans(logcpm[, normal_samples, drop = FALSE])
+
+fraction_high <- rowMeans(
+  sweep(
+    aml_logcpm,
+    1,
+    normal_mean,
+    "-"
+  ) > 1
+)
+
+de_res <- de_res %>%
+  mutate(
+    fraction_high = fraction_high[gene]
+  )
+
+de_fraction_high <- de_res %>%
+  filter(
+    FDR < fdr_cutoff,
+    logFC > logfc_cutoff,
+    fraction_high >= fraction_high_cutoff
+  ) %>%
+  arrange(FDR)
+
+write_csv(
+  de_fraction_high,
+  file.path(out_dir, "AML_CD14_vs_atlas_normal_fraction_high_DE_genes.csv")
+)
+
+knitr::kable(
+  de_fraction_high,
+  caption = "Significant AML-up genes elevated in at least 80% of AML samples"
+)
+
+fraction_high_genes <- de_fraction_high$gene
+fraction_high_genes <- fraction_high_genes[fraction_high_genes %in% rownames(seu_cd14)]
+```
+
+# Fraction-high genes on UMAPs
+
+```{r fraction-high-raw-umap, fig.width=12, fig.height=10}
+for (i in seq(1, length(fraction_high_genes), by = 4)) {
+  
+  genes_i <- fraction_high_genes[i:min(i + 3, length(fraction_high_genes))]
+  
+  p <- FeaturePlot(
+    seu_cd14,
+    features = genes_i,
+    reduction = "umap_pca",
+    ncol = 2,
+    order = TRUE,
+    min.cutoff = "q05",
+    max.cutoff = "q95"
+  ) +
+    plot_annotation(
+      title = "Fraction-high DE genes on non-integrated UMAP"
+    )
+  
+  print(p)
+}
+```
+
+```{r fraction-high-harmony-umap, fig.width=12, fig.height=10}
+for (i in seq(1, length(fraction_high_genes), by = 4)) {
+  
+  genes_i <- fraction_high_genes[i:min(i + 3, length(fraction_high_genes))]
+  
+  p <- FeaturePlot(
+    seu_cd14,
+    features = genes_i,
+    reduction = "umap_harmony",
+    ncol = 2,
+    order = TRUE,
+    min.cutoff = "q05",
+    max.cutoff = "q95"
+  ) +
+    plot_annotation(
+      title = "Fraction-high DE genes on Harmony UMAP"
+    )
+  
+  print(p)
+}
+```
+
+# Hallmark enrichment
+
+```{r hallmark}
+hallmark_df <- msigdbr(
+  species = "Homo sapiens",
+  category = "H"
+)
+
+hallmark_list <- hallmark_df %>%
+  split(x = .$gene_symbol, f = .$gs_name)
+
+ranks <- de_res %>%
+  filter(!is.na(logFC), !is.na(PValue)) %>%
+  mutate(rank_stat = sign(logFC) * -log10(pmax(PValue, 1e-300))) %>%
+  arrange(desc(rank_stat)) %>%
+  distinct(gene, .keep_all = TRUE) %>%
+  select(gene, rank_stat) %>%
+  deframe()
+
+fgsea_res <- fgsea(
+  pathways = hallmark_list,
+  stats = ranks,
+  minSize = 10,
+  maxSize = 500,
+  nperm = 10000
+) %>%
+  as_tibble() %>%
+  arrange(padj) %>%
+  mutate(
+    direction = if_else(
+      NES > 0,
+      "Enriched in AML CD14 monocytes",
+      "Enriched in normal CD14 monocytes"
+    )
+  )
+
+write_csv(
+  fgsea_res,
+  file.path(out_dir, "AML_CD14_vs_atlas_normal_Hallmark_fgsea.csv")
+)
+
+fgsea_res %>%
+  arrange(padj) %>%
+  slice_head(n = 20) %>%
+  select(pathway, NES, pval, padj, direction) %>%
+  knitr::kable(caption = "Top Hallmark pathways")
+```
+
+# Save outputs
+
+```{r save}
+saveRDS(
+  seu_cd14,
+  file.path(out_dir, "AML_CD14_with_atlas_normals_harmony_seurat.rds")
+)
+
+saveRDS(
+  de_res,
+  file.path(out_dir, "AML_CD14_vs_atlas_normal_DE_results.rds")
+)
+
+saveRDS(
+  fgsea_res,
+  file.path(out_dir, "AML_CD14_vs_atlas_normal_Hallmark_fgsea.rds")
+)
+
+message("Done. Outputs written to: ", out_dir)
+```
