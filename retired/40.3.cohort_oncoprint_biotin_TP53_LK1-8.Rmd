@@ -9,13 +9,13 @@ output:
     code_folding: hide
     theme: flatly
 params:
-  dsb_cache: "../results/DSB_normalisation_LK1-8/cache"
-  joint_cache: "../results/joint_umap_LK1-8/cache"
-  hsc_cache: "../results/hsc_lmpp_umap_LK1-8/cache"
-  out_dir: "../results/cohort_biotin_tp53_LK1-8"
-  annot_dir: "../annotation"
-  onco_dir: "../results/oncoprint_LK1-8"
-  longread_dir: "../results/long_read"
+  dsb_cache: "../../results/DSB_normalisation_LK1-8/cache"
+  joint_cache: "../../results/joint_umap_LK1-8/cache"
+  hsc_cache: "../../results/hsc_lmpp_umap_LK1-8/cache"
+  out_dir: "../../results/cohort_biotin_tp53_LK1-8"
+  annot_dir: "../../annotation"
+  onco_dir: "../../results/oncoprint_LK1-8"
+  longread_dir: "../../results/long_read"
   # Never used (LK1-8 cohort, 26 donors / 7 normals): HBDN498-TP53 = B-ALL;
   # AWEI486 = removed on request; normal-CD34-01 = CD34-depleted, not whole
   # marrow; MOLM13 = cell line; AWEI287 = LK8, 490 cells; HBDN501-KMT2A =
@@ -40,7 +40,7 @@ params:
 # Every figure is written twice: a PNG that the HTML embeds, and a PDF in
 # the shared figure folder so the panels can be reused in slides or a
 # manuscript without re-rendering the report.
-PDF_DIR <- "../results/figures/pdfs_LK1-8"
+PDF_DIR <- "../../results/figures/pdfs_LK1-8"
 dir.create(PDF_DIR, recursive = TRUE, showWarnings = FALSE)
 knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
                       fig.width = 10, fig.height = 7, dev = c("png", "pdf"), dpi = 150,
@@ -206,7 +206,7 @@ md <- md %>% left_join(joint_md %>% select(cell, nFeature_RNA), by = "cell")
 # Galen et al. use - classify cells, then describe the patient by
 # composition - rather than one signature argmax per donor.
 ZENG_XLSX <- file.path(params$annot_dir, "zeng_bonemarrowmap_atlas", "supplementary_tables_s1-s21.xlsx")
-CENTROIDS <- "../results/zeng_differentiation_patterns/zeng_reference_pattern_centroids.csv"
+CENTROIDS <- "../../results/zeng_differentiation_patterns/zeng_reference_pattern_centroids.csv"
 ZENG_PATH <- file.path(CACHE_DIR, "zeng_pattern_per_donor.rds")
 if ((!file.exists(ZENG_PATH) || params$rebuild) && file.exists(ZENG_XLSX) && file.exists(CENTROIDS)) {
   s9 <- read_excel(ZENG_XLSX, sheet = "S9 - AML Differentiation States") %>%
@@ -570,7 +570,7 @@ if (!file.exists(PROJ_PATH)) {
                    LK5 = "260825_VH01624_486_222LJKFNX", LK6 = "260903_VH01624_488_222LJHVNX",
                    LK7 = "261126_VH01624_526_222MGKGNX_LK7", LK8 = "261126_VH01624_526_222MGKGNX_LK8")
   proj_build <- map_dfr(RUNS, function(r) {
-    o <- readRDS(file.path("../results_nf", run_folders[[r]], "rds", "11_final", paste0(r, "-GEX"), "rds", paste0(r, "_final.rds")))
+    o <- readRDS(file.path("../../results_nf", run_folders[[r]], "rds", "11_final", paste0(r, "-GEX"), "rds", paste0(r, "_final.rds")))
     stopifnot("umap_projected" %in% Reductions(o))
     e <- Embeddings(o, "umap_projected")[, 1:2, drop = FALSE]
     rm(o); gc(verbose = FALSE)

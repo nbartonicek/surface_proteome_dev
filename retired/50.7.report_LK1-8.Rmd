@@ -9,14 +9,14 @@ output:
     code_folding: hide
     theme: flatly
 params:
-  dsb_cache: "../results/DSB_normalisation_LK1-8/cache"
-  cache40: "../results/cohort_biotin_tp53_LK1-8/cache"
+  dsb_cache: "../../results/DSB_normalisation_LK1-8/cache"
+  cache40: "../../results/cohort_biotin_tp53_LK1-8/cache"
   # Script 44's cache: the Harmony/UMAP object is read from here, never
   # rebuilt or overwritten by this script.
-  sp_cache: "../results/stem_progenitor_umap_LK1-8/cache"
-  out_dir: "../results/report_LK1-8"
-  annot_dir: "../annotation"
-  onco_dir: "../results/oncoprint_LK1-8"
+  sp_cache: "../../results/stem_progenitor_umap_LK1-8/cache"
+  out_dir: "../../results/report_LK1-8"
+  annot_dir: "../../annotation"
+  onco_dir: "../../results/oncoprint_LK1-8"
   # HBDN498-TP53 = B-ALL; AWEI486 = removed from cohort (55 mapped cells);
   # MOLM13 = cell line; normal-CD34-01 = CD34-enriched, not whole marrow
   # (already excluded in script 40).
@@ -69,7 +69,7 @@ params:
   # genes, not official pathway membership), run as a third GSEA collection.
   # They are all below gsea_min_size, so this collection has its own
   # minimum: a set is tested when >= this many of its genes are ranked.
-  aml_gene_sets: "../annotation/aml_biology_gene_sets.csv"
+  aml_gene_sets: "../../annotation/aml_biology_gene_sets.csv"
   aml_sets_min_size: 5
   # AUCell (per-cell panel scores, for the UMAPs): a panel is "hit" in a
   # cell when its genes rank in the cell's top aucell_max_rank fraction of
@@ -98,7 +98,7 @@ params:
 # Same conventions as script 44: every figure is written as a PNG embedded in
 # the HTML and as a PDF in the shared figure folder (prefix "50_") for reuse
 # in slides.
-PDF_DIR <- "../results/figures/pdfs_LK1-8"
+PDF_DIR <- "../../results/figures/pdfs_LK1-8"
 dir.create(PDF_DIR, recursive = TRUE, showWarnings = FALSE)
 knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
                       fig.width = 10, fig.height = 7, dev = c("png", "pdf"), dpi = 150,
@@ -127,7 +127,7 @@ for (d in c(OUT_DIR, CACHE_DIR, TAB_DIR)) dir.create(d, recursive = TRUE, showWa
 # Shared bespoke cell type palette (Stromal = grey25) and the lineage
 # grouping lineage_of(); sourced rather than re-declared so every script uses
 # one copy. The file only draws its reference UMAPs when run directly.
-source("lab_archives/7.Benchmarking-cell_type_annotation/00.celltype_palette.R")
+source("../lab_archives/7.Benchmarking-cell_type_annotation/00.celltype_palette.R")
 
 # Group colours carried over from script 40 so figures stay comparable.
 run_cols  <- setNames(RColorBrewer::brewer.pal(8, "Dark2"), paste0("LK", 1:8))

@@ -9,10 +9,10 @@ output:
     code_folding: hide
     theme: flatly
 params:
-  results_nf: "../results_nf"
-  out_dir: "../results/DSB_normalisation_LK1-8"
-  annot_dir: "../annotation"
-  onco_dir: "../results/oncoprint_LK1-8"
+  results_nf: "../../results_nf"
+  out_dir: "../../results/DSB_normalisation_LK1-8"
+  annot_dir: "../../annotation"
+  onco_dir: "../../results/oncoprint_LK1-8"
   # Never used (LK1-8 cohort, 26 donors / 7 normals): HBDN498-TP53 = B-ALL;
   # AWEI486 = removed on request; normal-CD34-01 = CD34-depleted, not whole
   # marrow; MOLM13 = cell line; AWEI287 = LK8, 490 cells; HBDN501-KMT2A =

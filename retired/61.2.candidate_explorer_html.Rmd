@@ -1,5 +1,5 @@
 ---
-title: "Candidate explorer: single-file HTML version 2 (adds WEHI proteomics)"
+title: "Candidate explorer: single-file HTML version"
 subtitle: "Script 61's score, interactive in the browser, for viewers without R or the cluster"
 date: "`r Sys.Date()`"
 output:
@@ -11,7 +11,7 @@ output:
 params:
   # The Shiny app's data (script 61.1) and the app itself (its field
   # descriptions are reused, so the two never drift apart).
-  app_data: "../results/candidate_app"
+  app_data: "../../results/candidate_app"
   app_r: "apps/candidate_explorer/app.R"
   # Genes with full per-gene plots: script 61's top n_detail, plus every
   # Bordeleau clinical antigen and every gene with a CITE-seq antibody. All
@@ -23,12 +23,8 @@ params:
   n_sp: 4000
   n_other: 4000
   seed: 612
-  # WEHI proteomics: DE table (significant proteins only) and the donor list
-  # matched by hand against the RNA cohort.
-  wehi_de: "../proteome/WEHI/DE_proteomics_batch1_2026-11-06.csv"
-  wehi_donors: "../proteome/WEHI/donor_matches_proteomics_vs_RNA.csv"
   # The page; it stops with an error above max_mb.
-  out_dir: "../results/candidate_explorer"
+  out_dir: "../../results/candidate_explorer"
   max_mb: 60
 ---
 
@@ -47,7 +43,7 @@ Sys.setenv(HDF5_USE_FILE_LOCKING = "FALSE")
 
 OUT_DIR <- params$out_dir
 dir.create(OUT_DIR, recursive = TRUE, showWarnings = FALSE)
-OUT_FILE <- file.path(OUT_DIR, sprintf("AML_candidate_explorer_v2_%s.html", Sys.Date()))
+OUT_FILE <- file.path(OUT_DIR, sprintf("AML_candidate_explorer_%s.html", Sys.Date()))
 
 # Copies a local file to the share without ever leaving a broken file in
 # place (as script 61.1): copied under a ".partial" name, size checked, then
@@ -65,7 +61,7 @@ to_hex <- function(x) setNames(rgb(t(col2rgb(x)), maxColorValue = 255), names(x)
 
 ```{r legends, include=FALSE}
 # Numbered table legends (no figures in this report), as in scripts 61 / 61.1.
-LEG <- list(); TAB_ORDER <- c("geneset", "cells", "parts", "check", "controls", "prot", "prot_surface", "donors", "file")
+LEG <- list(); TAB_ORDER <- c("geneset", "cells", "parts", "check", "controls", "file")
 tab_n <- 0
 tabcap <- function(key) {
   tab_n <<- tab_n + 1
@@ -94,18 +90,13 @@ into the file.
 - **Smaller UMAPs:** `r format(params$n_sp + params$n_other, big.mark = ",")` cells
   instead of the app's 60,000.
 
-**New in version 2:** two components from WEHI's DE table, proteomics and WEHI surface
-(both weight 0 by default, so the default ranks do not change), with one tick box per
-proteomics comparison (section 5). The
-Shiny app and script 61 do not have them; only this page does.
-
 The page's scoring code is run from this report (V8) and must reproduce script 61's
 ranks and the Shiny app's scoring under other settings, or the render stops.
 
 # How to open it
 
 On the Mac: Finder → Go → Connect to Server → bioinf_scratch, then double-click
-`projects/amgen/results/candidate_explorer/AML_candidate_explorer_v2_<date>.html`. It opens
+`projects/amgen/results/candidate_explorer/AML_candidate_explorer_<date>.html`. It opens
 in the default browser (Safari 16.4 or later, Chrome or Firefox) and takes a few seconds
 to load. Copying it to the laptop makes it faster; it contains patient-level data, so
 keep it on Peter Mac storage (no email, no cloud links).
@@ -200,43 +191,7 @@ flat <- function(m) as.vector(t(m))
 
 # Gene table and the scoring inputs at every threshold k: penetrance per AML
 # group, % expressing per normal mature cell type.
-# WEHI proteomics. The table lists only significant proteins, so an unlisted
-# protein may be unchanged or unmeasured. Per comparison: up in AML scores
-# 0.5-1 and down 0-0.5, ordered by |log2FC| within the direction; the page
-# gives unlisted proteins a neutral 0.5.
-wehi <- read.csv(params$wehi_de, stringsAsFactors = FALSE)
-stopifnot(!anyDuplicated(wehi[c("AML_group", "gene")]), all(wehi$FDR <= 0.05),
-          all((wehi$effect > 0) == (wehi$direction == "up in AML")))
-wehi <- wehi %>% group_by(AML_group, up = effect > 0) %>% mutate(pos = min_rank(abs(effect)) / n()) %>% ungroup() %>%
-  mutate(prot_c = ifelse(up, 0.5 + 0.5 * pos, 0.5 - 0.5 * pos))
-PROT <- wehi %>% distinct(id = AML_group, comparison, AML_donors, normal_donors) %>% arrange(desc(AML_donors)) %>%
-  mutate(label = sprintf("%s (%d AML vs %d normal donors)", comparison, AML_donors, normal_donors))
-prot_wide <- wehi %>% filter(gene %in% genes$gene) %>% transmute(gene, AML_group, prot_c, prot_log2FC = effect, prot_p = p_value, prot_FDR = FDR) %>%
-  pivot_wider(names_from = AML_group, values_from = c(prot_c, prot_log2FC, prot_p, prot_FDR))
-stopifnot(all(paste0("prot_c_", PROT$id) %in% names(prot_wide)))
-# WEHI's protein-level annotations: one value per gene, so the render stops if
-# two comparisons disagree. Blank transmembrane text = no annotated domain.
-prot_annot <- wehi %>% filter(gene %in% genes$gene) %>%
-  distinct(gene, prot_accession = protein_accession, prot_cell_surface = cellSurface, prot_transmembrane = na_if(Transmembrane, ""))
-stopifnot(!anyDuplicated(prot_annot$gene))
-prot_wide <- prot_wide %>% left_join(prot_annot, by = "gene")
-# The new fields' meanings for the Values tab.
-FIELD_DESC <- bind_rows(FIELD_DESC, tibble(field = c("c_proteomics", "c_wehi_surface"), meaning = c("Proteomics component (0-1) under the ticked comparisons; 0.5 = not in WEHI's list",
-    "WEHI surface component: 1 = cell surface Yes, 0 = No, 0.5 = not in WEHI's list")),
-  tibble(field = c("prot_accession", "prot_cell_surface", "prot_transmembrane"),
-         meaning = c("Protein accession in WEHI's table (NA = not in the significant-only list)",
-                     "WEHI's cell surface annotation, Yes or No (separate from Bordeleau SPAT; NA = not listed)",
-                     "WEHI's transmembrane domain annotation (NA = no domain recorded, or not listed)")),
-  map_dfr(PROT$id, ~ tibble(field = paste0(c("prot_c_", "prot_log2FC_", "prot_p_", "prot_FDR_"), .x),
-    meaning = paste(c("Proteomics component in", "WEHI log2FC (AML / normal), total samples, in", "WEHI limma p value in", "WEHI limma FDR in"), PROT$comparison[PROT$id == .x], "(NA = not in the significant-only list)"))))
-stopifnot(!any(str_detect(FIELD_DESC$meaning, regex("script", ignore_case = TRUE))))
-
-# WEHI surface component: Yes = 1, No = 0, not in WEHI's list = neutral 0.5
-# (unlisted proteins have no annotation), the same neutral as proteomics.
-G <- genes %>% left_join(prot_wide, by = "gene") %>%
-  mutate(c_wehi_surface = case_when(prot_cell_surface == "Yes" ~ 1, prot_cell_surface == "No" ~ 0, TRUE ~ 0.5)) %>%
-  mutate(across(where(is.double), ~ signif(.x, 15)))
-stopifnot(identical(G$gene, genes$gene))
+G <- genes %>% mutate(across(where(is.double), ~ signif(.x, 15)))
 PEN  <- map(thr$pen, ~ signif(.x[genes$gene, thr$groups, drop = FALSE], 15))
 MPCT <- map(thr$mature_pct, ~ signif(.x[genes$gene, thr$mature_types, drop = FALSE], 15))
 col_hex <- to_hex(meta$celltype_cols)
@@ -244,8 +199,7 @@ meta_js <- list(aml_groups = meta$aml_groups, mature_types = thr$mature_types, k
                 donor_geno = as.list(meta$donor_geno), celltype_levels = meta$celltype_levels, celltype_cols = as.list(col_hex),
                 lineage = as.list(meta$lineage), pops = meta$pops, made = meta$made, page_made = as.character(Sys.time()),
                 n_detail_top = params$n_detail, n_sp = params$n_sp, n_other = params$n_other,
-                field_desc = unname(map2(FIELD_DESC$field, FIELD_DESC$meaning, c)), detail = DETAIL,
-                prot = unname(map2(PROT$id, PROT$label, c)))
+                field_desc = unname(map2(FIELD_DESC$field, FIELD_DESC$meaning, c)), detail = DETAIL)
 core <- list(
   meta = js(meta_js, auto_unbox = TRUE),
   G    = js(as.list(G)),
@@ -324,7 +278,7 @@ they must equal the Shiny app's scoring, reimplemented in R as in `app.R`.
 // Scoring: the same components, score and ranks as the Shiny app's
 // scored(). Used by the page and run by the report's V8 check.
 "use strict";
-var COMP = ["target", "penetrance", "absence", "surface", "isoform", "specificity", "breadth", "normal_breadth", "proteomics", "wehi_surface"];
+var COMP = ["target", "penetrance", "absence", "surface", "isoform", "specificity", "breadth", "normal_breadth"];
 
 // Numeric columns of the gene table: JSON null (R NA) -> NaN, so the
 // arithmetic matches R's NA handling; text and TRUE/FALSE columns stay.
@@ -378,13 +332,12 @@ function median(v) {
 
 // S: w (weights by component), k / k_abs ("k1", "k2", ...), contrasts and
 // groups (names), absence ("pct" or "cpm"), spat_cut (surface = SPAT > cut),
-// need_ms, surface_only, prot (proteomics comparison ids).
+// need_ms, surface_only.
 function scoreAll(D, S) {
   var G = D.G, n = D.n, A = D.meta.aml_groups, nm = D.meta.mature_types.length, na = A.length;
   var cons = [].concat(S.contrasts), grps = [].concat(S.groups);
   var tc = cons.map(function (c) { return G["t_" + c.replace(/ /g, "_")]; }), nc = tc.length;
   var gi = grps.map(function (g) { return A.indexOf(g); });
-  var pc = [].concat(S.prot).map(function (id) { return G["prot_c_" + id]; }), prot = new Float64Array(n);
   var P = D.pen[S.k], M = D.mp[S.k_abs];
   var max_t = new Float64Array(n), tau = new Float64Array(n), xmaxA = new Float64Array(n), min_t = new Float64Array(n),
       pen = new Float64Array(n), absv = new Float64Array(n), med = new Float64Array(n), nexp = new Int32Array(n),
@@ -417,10 +370,6 @@ function scoreAll(D, S) {
     var sp = G.SPAT[i], ok = !isNaN(sp) && sp > S.spat_cut;
     if (S.need_ms) ok = ok && G.bordeleau_ms_detected[i] === true;
     surf[i] = ok ? 1 : 0;
-    // Proteomics: best value among the ticked comparisons listing the protein;
-    // listed in none = neutral 0.5.
-    var pb = -Infinity; for (j = 0; j < pc.length; j++) if (!isNaN(pc[j][i]) && pc[j][i] > pb) pb = pc[j][i];
-    prot[i] = pb === -Infinity ? 0.5 : pb;
   }
   var C = {
     target: pctRank(max_t).map(function (v) { return isNaN(v) ? 0 : v; }),
@@ -430,9 +379,7 @@ function scoreAll(D, S) {
     isoform: Float64Array.from(G.c_isoform),
     specificity: nc >= 2 ? pctRank(spec) : new Float64Array(n),
     breadth: pctRank(min_t),
-    normal_breadth: pctRank(med).map(function (v) { return 1 - v; }),
-    proteomics: prot,
-    wehi_surface: Float64Array.from(G.c_wehi_surface)
+    normal_breadth: pctRank(med).map(function (v) { return 1 - v; })
   };
   var wsum = COMP.reduce(function (a, c) { return a + S.w[c]; }, 0), score = new Float64Array(n);
   for (i = 0; i < n; i++) { var sc = 0; for (j = 0; j < COMP.length; j++) sc += C[COMP[j]][i] * S.w[COMP[j]]; score[i] = sc / wsum; }
@@ -455,12 +402,10 @@ r_score <- function(S) {
   absv <- if (S$absence == "pct") apply(MP, 1, max) else G$mature_max_cpm
   surf <- !is.na(G$SPAT) & G$SPAT > S$spat_cut
   if (S$need_ms) surf <- surf & replace_na(G$bordeleau_ms_detected, FALSE)
-  prot <- rep(0.5, nrow(G))
-  if (length(S$prot)) { p <- suppressWarnings(apply(as.matrix(G[paste0("prot_c_", S$prot)]), 1, max, na.rm = TRUE)); prot <- ifelse(is.finite(p), p, 0.5) }
   C <- cbind(target = replace_na(percent_rank(max_t), 0), penetrance = percent_rank(pen), absence = 1 - percent_rank(absv),
              surface = as.numeric(surf), isoform = G$c_isoform,
              specificity = if (n >= 2) percent_rank(replace_na(xmax * tau, 0)) else 0,
-             breadth = percent_rank(apply(T0, 1, min)), normal_breadth = 1 - percent_rank(apply(MP, 1, median)), proteomics = prot, wehi_surface = G$c_wehi_surface)
+             breadth = percent_rank(apply(T0, 1, min)), normal_breadth = 1 - percent_rank(apply(MP, 1, median)))
   score <- as.vector(C[, names(w)] %*% w) / sum(w)
   if (S$surface_only) score[!surf] <- NA
   list(score = score, rank = min_rank(desc(score)))
@@ -475,9 +420,9 @@ js_score <- function(S) {
   list(score = ct$get(JS("Array.from(out.score)")), rank = ct$get(JS("Array.from(out.rank)")))
 }
 
-W0 <- list(target = 1, penetrance = 1, absence = 1, surface = 1, isoform = 0.25, specificity = 0, breadth = 0, normal_breadth = 0, proteomics = 0, wehi_surface = 0)
+W0 <- list(target = 1, penetrance = 1, absence = 1, surface = 1, isoform = 0.25, specificity = 0, breadth = 0, normal_breadth = 0)
 S0 <- list(w = W0, k = "k1", k_abs = "k1", contrasts = meta$aml_groups, groups = meta$aml_groups, absence = "pct",
-           spat_cut = 8, need_ms = FALSE, surface_only = FALSE, prot = PROT$id)
+           spat_cut = 8, need_ms = FALSE, surface_only = FALSE)
 mod <- function(...) modifyList(S0, list(...))
 # The page's own default: surface fixed at SPAT >= 8 (spat_cut 7, SPAT
 # scores are whole numbers); S0 (> 8) is script 61's rule, kept to check
@@ -493,13 +438,7 @@ SETTINGS <- list(
   `absence as max CPM` = mod(absence = "cpm"),
   `SPAT >= 8 + mass spec` = mod(spat_cut = 7, need_ms = TRUE),
   `surface genes only` = mod(surface_only = TRUE),
-  `all ten components at 1` = mod(w = map(W0, ~ 1)),
-  `proteomics at 1, both comparisons` = mod(spat_cut = 7, w = modifyList(W0, list(proteomics = 1))),
-  `proteomics at 2, FLT3 only` = mod(spat_cut = 7, w = modifyList(W0, list(proteomics = 2)), prot = "FLT3"),
-  `proteomics at 1, TP53 only` = mod(spat_cut = 7, w = modifyList(W0, list(proteomics = 1)), prot = "TP53"),
-  `proteomics at 1, none ticked` = mod(spat_cut = 7, w = modifyList(W0, list(proteomics = 1)), prot = character(0)),
-  `WEHI surface at 1` = mod(spat_cut = 7, w = modifyList(W0, list(wehi_surface = 1))),
-  `WEHI surface at 1, Bordeleau surface at 0` = mod(spat_cut = 7, w = modifyList(W0, list(wehi_surface = 1, surface = 0))))
+  `all eight components at 1` = mod(w = map(W0, ~ 1)))
 chk <- imap_dfr(SETTINGS, function(S, nm) {
   r <- r_score(S); j <- js_score(S)
   tibble(settings = nm, genes_ranked = sum(!is.na(r$rank)),
@@ -509,7 +448,7 @@ chk <- imap_dfr(SETTINGS, function(S, nm) {
 })
 stopifnot(all(chk$ranks_identical), isTRUE(chk$equals_script_61[1]), all(chk$max_score_diff < 1e-12))
 LEG$check <- c("The page's JavaScript score reproduces script 61 and the Shiny app.",
-  sprintf("Each row: one combination of sidebar settings, scored by the page's code (V8, on the packed data) and by the app's scored() reimplemented in R on the same inputs; all %s genes of script 61. Settings not named are the defaults: weights 1 / 1 / 1 / 1 / 0.25 / 0 / 0 / 0 / 0 / 0 (target, penetrance, absence, surface, isoform, specificity, breadth, normal breadth, proteomics, WEHI surface), >= 1 count for both thresholds, all four contrasts and groups, absence = max %% normal mature cells, surface = SPAT > 8 (script 61's rule; the page itself uses SPAT >= 8, second row).",
+  sprintf("Each row: one combination of sidebar settings, scored by the page's code (V8, on the packed data) and by the app's scored() reimplemented in R on the same inputs; all %s genes of script 61. Settings not named are the defaults: weights 1 / 1 / 1 / 1 / 0.25 / 0 / 0 / 0 (target, penetrance, absence, surface, isoform, specificity, breadth, normal breadth), >= 1 count for both thresholds, all four contrasts and groups, absence = max %% normal mature cells, surface = SPAT > 8 (script 61's rule; the page itself uses SPAT >= 8, second row).",
           format(nrow(genes), big.mark = ",")),
   "Ranks: min_rank of the descending score. The render stops if any rank differs or the ranks under script 61's settings are not script 61's.")
 kable(chk %>% mutate(max_score_diff = signif(max_score_diff, 2)), format.args = list(big.mark = ","), caption = tabcap("check"))
@@ -524,41 +463,7 @@ kable(genes %>% mutate(page_rank = as.integer(j0$rank)) %>% filter(!is.na(contro
       format.args = list(big.mark = ","), caption = tabcap("controls"))
 ```
 
-# 5. Proteomics (WEHI)
-
-WEHI's table holds only significant proteins (FDR <= 0.05), on total samples. Up in AML
-scores 0.5-1 and down 0-0.5, ordered by |log2FC| within the direction; unlisted proteins
-score a neutral 0.5, because the table cannot separate unchanged from unmeasured. With
-several comparisons ticked, a protein takes its best value among those listing it.
-
-```{r prot_tab}
-# Proteins per comparison and direction, and how many reach the score.
-LEG$prot <- c("WEHI proteomics hits by comparison and direction.",
-  sprintf("Total (unsorted) samples, limma, FDR <= 0.05, AML vs 3 healthy donors; n AML donors in the table. In scored genes = also among the %s genes of the pseudobulk RNA DE, the only genes the score covers. Source: %s.", format(nrow(genes), big.mark = ","), basename(params$wehi_de)))
-kable(wehi %>% group_by(comparison, n_AML = AML_donors, n_normal = normal_donors, direction) %>%
-        summarise(proteins = n(), cell_surface = sum(cellSurface == "Yes"), in_scored_genes = sum(gene %in% genes$gene), .groups = "drop"),
-      caption = tabcap("prot"))
-```
-
-```{r prot_surface}
-# WEHI's surface annotation against the page's surface rule, for the listed
-# proteins that are scored (each protein counted once).
-LEG$prot_surface <- c("WEHI's cell surface annotation next to Bordeleau SPAT.",
-  sprintf("Proteins in WEHI's significant-only list that are among the %s scored genes, each counted once. WEHI surface = the table's cellSurface column, annotation source not stated in the file. SPAT >= 8 = the page's surface rule; no SPAT counts as below. WEHI's annotation is its own component (WEHI surface, weight 0 by default); it does not change the SPAT surface component. Source: %s; Bordeleau 2024 Table S4.", format(nrow(genes), big.mark = ","), basename(params$wehi_de)))
-kable(prot_annot %>% left_join(genes %>% select(gene, SPAT), by = "gene") %>%
-        count(WEHI_surface = prot_cell_surface, SPAT_at_least_8 = !is.na(SPAT) & SPAT >= 8, name = "proteins"), caption = tabcap("prot_surface"))
-```
-
-```{r prot_donors}
-# Proteomics donors against the RNA cohort, from the hand-checked list.
-LEG$donors <- c("WEHI proteomics donors matched to the RNA cohort.",
-  sprintf("All 11 donors of the two comparisons (7 FLT3, 1 TP53, 3 normal; total samples). Matches are exact sample-sheet IDs or same-patient IDs confirmed by Nenad. RNA contrasts: used in the pseudobulk DE (>= 10 cells). Source: %s.", basename(params$wehi_donors)))
-kable(read.csv(params$wehi_donors, stringsAsFactors = FALSE) %>% filter(proteomics_ID != "") %>%
-        transmute(proteomics_ID, proteomics_comparison, proteomics_sample, match, RNA_Donor_ID, RNA_genotype, RNA_contrasts_used, note) %>%
-        arrange(proteomics_comparison, proteomics_ID), caption = tabcap("donors"))
-```
-
-# 6. The page
+# 5. The page
 
 The page itself: layout and styles, the Methods text, then the interface code (plots
 with plotly.js, embedded from the R plotly package, so the page needs no network).
@@ -686,14 +591,11 @@ with plotly.js, embedded from the R plotly package, so the page needs no network
 <li><b>Normal breadth</b> (weight 0 by default): 1 - percentile rank of the <b>median</b> % normal mature cells over the mature cell types. Absence uses the worst single type; normal breadth catches genes expressed at a lower level but across many mature populations.</li>
 <li><b>Surface:</b> 1 = Bordeleau 2024 gene-level SPAT score &ge; 8 (Bordeleau's own cut-off), else 0. SPAT is a <i>prediction</i> of surface localisation (Bordeleau Table S4), so it covers genes their mass spectrometry did not detect (e.g. CD274 SPAT 10). Tick <i>also require detection in Bordeleau's AML mass spec</i> to count only proteins they detected on AML cells. Other studies (CSPA, Triana, de Boer) are not used.</li>
 <li><b>Isoform:</b> 1 = the gene has an AML-only novel isoform (present in an AML group, 0 counts in every normal-donor cell).</li>
-<li><b>Proteomics</b> (weight 0 by default): WEHI mass spectrometry of total (unsorted) samples, AML vs healthy (limma). WEHI's table lists only significant proteins (FDR &le; 0.05): __NPROT__ proteins, __NPROTS__ of them among the scored genes. Within a comparison, proteins up in AML score 0.5-1 and proteins down in AML 0-0.5, ordered by |log2FC|. Unlisted proteins score a neutral 0.5, because they may be unchanged or not measured. With both comparisons ticked, a protein takes its best value among those listing it. WEHI's transmembrane annotation is shown for listed proteins but does not enter the score.</li>
-<li><b>WEHI surface</b> (weight 0 by default): WEHI's own cell surface annotation, separate from the Bordeleau surface component. 1 = Yes, 0 = No, 0.5 = protein not in WEHI's significant-only list (no annotation available). It does not depend on the proteomics tick boxes. WEHI's table does not say how the annotation was assigned, and it is much broader than SPAT &ge; 8.</li>
 <li><b>Specificity</b> (weight 0 by default): strongly up in one contrast, not the others. Over the selected contrasts, x<sub>i</sub> = max(t<sub>i</sub>, 0) (untested = 0); <b>tau</b> = &Sigma; (1 &minus; x<sub>i</sub> / max x) / (n &minus; 1) (Yanai et al. 2005). The component is the percentile rank of max x &times; tau, so it needs strength as well as specificity. Needs &ge; 2 selected contrasts.</li>
 <li><b>Breadth</b> (weight 0 by default): up in every selected contrast, even weakly: percentile rank of the minimum t (untested = 0).</li>
 </ul>
 <p><b>Detection thresholds:</b> a cell counts as expressing a gene at &ge; k counts (UMIs); k = 1 is the default. The <b>penetrance</b> threshold applies to AML cells (and the dot sizes of the RNA dot plot), the <b>absence</b> threshold to normal mature cells (absence and normal breadth). A higher k favours deeply sequenced cells and highly expressed genes. Isoform panels stay at &ge; 1 count.</p>
 <p>The four contrasts are not independent: FLT3 HSC and FLT3 GMP share donors, and both HSC contrasts share the normal HSC reference. Percentile ranks are always computed over all genes, so the surface-only filter removes genes from the ranking without changing the other genes' components.</p>
-<p><b>Proteomics cohorts:</b> FLT3 vs normal has 7 AML donors (AH6638828, APOP641, HBDN474, APOP476, AWEI87, APOP586, HBDN621); TP53 vs normal has 1 (HBDN206); both use 3 normals (APOP619 healthy marrow; HBDN607 and HBDN557 CD34+). These are total samples, so they do not correspond to the HSC and GMP populations of the RNA contrasts. Mixed normal sample types may also contribute to differences through cell composition. TP53 rests on one patient. Overlap with the RNA cohort: APOP641, HBDN474 (RNA AWEI474), HBDN206, APOP619 (RNA HBDN619) and HBDN557; TP53's patient and 2 of 3 normals are in the RNA, so that comparison is not independent of it. AH6638828 is a different patient from RNA AH6248338.</p>
 <p><b>Clinical antigens</b> (black points): antigens targeted by therapeutic antibodies that entered AML clinical trials, Bordeleau et al. 2024 (Cell Reports, PMID 38838225) Table S3; filled = active trial.</p>
 <h3>The gene panels</h3>
 <ul>
@@ -716,13 +618,11 @@ var TQ = "", TSORT = null, TPAGE = 0, TPER = 15, REF_DRAWN = false;
 var TIER = ["surface (SPAT >= 8)", "not surface"];
 var TIER_COL = { "surface (SPAT >= 8)": "#D95F02", "not surface": "#BFBFBF" };
 var GROUP_COLS = { "normal HSC": "#2171B5", "TP53 HSC": "#B2182B", "FLT3 HSC": "#E08214", "FLT3/KRAS GMP": "#7B3294", other: "#D9D9D9" };
-var DEFAULT_W = { target: 1, penetrance: 1, absence: 1, surface: 1, isoform: 0.25, specificity: 0, breadth: 0, normal_breadth: 0, proteomics: 0, wehi_surface: 0 };
+var DEFAULT_W = { target: 1, penetrance: 1, absence: 1, surface: 1, isoform: 0.25, specificity: 0, breadth: 0, normal_breadth: 0 };
 var W_LABELS = [["target", "Target: up in AML vs matching normal"], ["penetrance", "Penetrance in AML group"],
   ["absence", "Absence in normal mature cells"], ["normal_breadth", "Normal breadth: low level across many mature types (median)"],
   ["surface", "Surface (Bordeleau 2024 SPAT)"], ["isoform", "AML-only novel isoform"],
-  ["specificity", "Specificity: strong in one contrast only (tau)"], ["breadth", "Breadth: up in all contrasts (min t)"],
-  ["proteomics", "Proteomics: WEHI DE vs normal, total samples"],
-  ["wehi_surface", "WEHI surface annotation (separate from SPAT)"]];
+  ["specificity", "Specificity: strong in one contrast only (tau)"], ["breadth", "Breadth: up in all contrasts (min t)"]];
 // Surface = SPAT > SPAT_CUT, i.e. SPAT >= 8 (SPAT scores are whole numbers).
 var SPAT_CUT = 7;
 var NB_PCT = 5, N_ISO = 6, GENO_LEVELS = ["Normal", "TP53", "FLT3", "KRAS/NRAS", "Other"];
@@ -811,7 +711,6 @@ function buildSidebar() {
   h += '<label for="k">Penetrance: an AML cell expresses a gene at</label>' + sel("k", kch, "k1");
   h += '<label for="k_abs">Absence: a normal mature cell expresses a gene at</label>' + sel("k_abs", kch, "k1");
   h += "<h6>Contrasts (target, specificity, breadth)</h6>" + opts("con", "checkbox", D.meta.aml_groups, D.meta.aml_groups);
-  h += "<h6>Proteomics comparisons (WEHI)</h6>" + opts("pcon", "checkbox", D.meta.prot, D.meta.prot.map(function (p) { return p[0]; }));
   h += "<h6>Groups for penetrance</h6>" + opts("grp", "checkbox", D.meta.aml_groups, D.meta.aml_groups);
   h += "<h6>Absence measured as</h6>" + opts("absm", "radio", [["pct", "max % normal mature cells (worst mature cell type)"], ["cpm", "max CPM (worst mature cell type)"]], "pct");
   // Surface is fixed at Bordeleau's cut-off, SPAT >= 8 (SPAT_CUT in readS).
@@ -819,7 +718,7 @@ function buildSidebar() {
   h += '<label class="opt"><input type="checkbox" id="need_ms"> also require detection in Bordeleau\'s AML mass spec</label>';
   h += opts("smode", "radio", [["weight", "surface as a weighted component"], ["only", "rank surface genes only"]], "weight");
   h += '<hr><label class="opt"><input type="checkbox" id="label_controls" checked> Label clinical antigens</label>';
-  h += '<p class="muted">Single-file version of the Shiny app; full per-gene plots for ' + fmtInt(D.meta.detail.length) + " genes (see Methods). Version 2 adds WEHI proteomics (weight 0 by default).</p>";
+  h += '<p class="muted">Single-file version of the Shiny app; full per-gene plots for ' + fmtInt(D.meta.detail.length) + " genes (see Methods).</p>";
   $("side").innerHTML = h;
   $("xr").innerHTML = opts("xrange", "radio", [["all", "all genes"], ["1000", "top 1000"], ["200", "top 200"]], "all").replace(/class="opt"/g, 'class="opt" style="display:inline;margin-right:12px"');
 }
@@ -828,7 +727,7 @@ function radio(name) { return checked(name)[0]; }
 function readS() {
   var w = {}; COMP.forEach(function (c) { w[c] = +$("w_" + c).value; });
   return { w: w, k: $("k").value, k_abs: $("k_abs").value, contrasts: checked("con"), groups: checked("grp"), absence: radio("absm"),
-           spat_cut: SPAT_CUT, need_ms: $("need_ms").checked, surface_only: radio("smode") === "only", prot: checked("pcon") };
+           spat_cut: SPAT_CUT, need_ms: $("need_ms").checked, surface_only: radio("smode") === "only" };
 }
 function bindUI() {
   COMP.forEach(function (c) {
@@ -839,7 +738,7 @@ function bindUI() {
   document.querySelectorAll('input[name="xrange"]').forEach(function (e) { e.addEventListener("change", drawHockey); });
   $("reset").addEventListener("click", function () {
     COMP.forEach(function (c) { $("w_" + c).value = DEFAULT_W[c]; $("wv_" + c).textContent = DEFAULT_W[c]; });
-    document.querySelectorAll('input[name="con"], input[name="grp"], input[name="pcon"]').forEach(function (e) { e.checked = true; });
+    document.querySelectorAll('input[name="con"], input[name="grp"]').forEach(function (e) { e.checked = true; });
     document.querySelector('input[name="absm"][value="pct"]').checked = true;
     document.querySelector('input[name="smode"][value="weight"]').checked = true;
     $("need_ms").checked = false; $("k").value = "k1"; $("k_abs").value = "k1";
@@ -921,7 +820,7 @@ var TCOLS = [["rank", "rank", function (i) { return R.rank[i]; }, 0], ["gene", "
   ["target", "target", function (i) { return R.c.target[i]; }, 2], ["pen", "pen", function (i) { return R.c.penetrance[i]; }, 2],
   ["absence", "absence", function (i) { return R.c.absence[i]; }, 2], ["surface", "surface", function (i) { return R.c.surface[i]; }, 0],
   ["SPAT", "SPAT", function (i) { return D.G.SPAT[i]; }, 0], ["MS", "MS", function (i) { return D.G.bordeleau_ms_detected[i] === true ? "yes" : "no"; }, -1],
-  ["iso", "iso", function (i) { return R.c.isoform[i]; }, 0], ["prot", "prot", function (i) { return R.c.proteomics[i]; }, 2], ["WEHI_surface", "WEHI surface", function (i) { return D.G.prot_cell_surface[i] || ""; }, -1], ["spec", "spec", function (i) { return R.c.specificity[i]; }, 2],
+  ["iso", "iso", function (i) { return R.c.isoform[i]; }, 0], ["spec", "spec", function (i) { return R.c.specificity[i]; }, 2],
   ["tau", "tau", function (i) { return R.tau[i]; }, 2], ["specific_to", "specific_to", function (i) { return R.spec_c[i] || ""; }, -1],
   ["breadth", "breadth", function (i) { return R.c.breadth[i]; }, 2], ["plots", "plots", function (i) { return D.isDetail[D.G.gene[i]] ? "yes" : ""; }, -1]];
 function tableRows() {
@@ -982,8 +881,6 @@ function drawGene() {
   extra.push("normal: worst " + R.abs_type[i] + " " + f(mx, 0) + "%, median " + f(R.med[i], 1) + "%, >= " + NB_PCT + "% in " + R.nexp[i] + " of " + nm + " mature types");
   extra.push(isNaN(D.G.SPAT[i]) ? "no SPAT >= 8 (Bordeleau)" : "SPAT " + D.G.SPAT[i]);
   extra.push(D.G.bordeleau_ms_detected[i] === true ? "detected in " + f(D.G.bordeleau_pct_AML[i], 0) + "% of Bordeleau AML specimens (MS)" : "not detected in Bordeleau MS");
-  D.meta.prot.forEach(function (p) { var fc = D.G["prot_log2FC_" + p[0]][i]; if (!isNaN(fc)) extra.push("proteomics " + p[0] + ": " + (fc > 0 ? "up" : "down") + " in AML (log2FC " + f(fc, 2) + ", FDR " + Number(D.G["prot_FDR_" + p[0]][i]).toPrecision(2) + ")"); });
-  if (D.G.prot_cell_surface[i]) extra.push("WEHI annotation: cell surface " + D.G.prot_cell_surface[i].toLowerCase() + ", transmembrane " + (D.G.prot_transmembrane[i] ? "yes" : "no"));
   var abs = D.cite.ab_of[CUR]; if (abs) extra.push("CITE: " + abs.join(", "));
   if (!D.isDetail[CUR]) extra.push("scores only in this file");
   $("gene_title").innerHTML = "<b>" + esc(CUR) + "</b> - " + rk + ' <span class="gt-sub">&nbsp;|&nbsp; ' + extra.map(esc).join(" &nbsp;|&nbsp; ") + "</span>";
@@ -1005,7 +902,7 @@ function drawViolins() {
   if (isNaN(R.rank[gi])) { msg(el, "Gene not in the current ranking (surface filter)."); return; }
   var lg = function (v) { return Math.log10(Math.max(v, 0) + 0.1) ; };
   var VARS = [["target (0-1)", R.c.target], ["penetrance (0-1)", R.c.penetrance], ["absence (0-1)", R.c.absence], ["normal breadth (0-1)", R.c.normal_breadth],
-    ["specificity (0-1)", R.c.specificity], ["breadth (0-1)", R.c.breadth], ["proteomics (0-1)", R.c.proteomics], ["score", R.score], ["best t (selected contrasts)", R.max_t],
+    ["specificity (0-1)", R.c.specificity], ["breadth (0-1)", R.c.breadth], ["score", R.score], ["best t (selected contrasts)", R.max_t],
     ["penetrance (% cells)", R.pen], ["max % normal mature cells or max CPM (log10 +0.1)", R.absv.map(lg)], ["median % normal mature cells (log10 +0.1)", R.med.map(lg)],
     ["tau", R.tau], ["min t", R.min_t]];
   var ord = R.order, ct = ord.filter(function (i) { return ctrlOf(i) !== null; }), tr = [], ann = [], lay = { margin: { t: 60, l: 40, r: 10, b: 10 }, showlegend: true,
@@ -1262,8 +1159,7 @@ methods <- rd("methods.html")
 stopifnot(!grepl("\\bscripts?\\b", methods, ignore.case = TRUE))
 for (kv in list(c("__NGENES__", format(nrow(genes), big.mark = ",")), c("__NDETAIL__", format(length(DETAIL), big.mark = ",")),
                 c("__NTOP__", format(params$n_detail, big.mark = ",")), c("__NSP__", format(params$n_sp, big.mark = ",")),
-                c("__NOTHER__", format(params$n_other, big.mark = ",")), c("__NPROT__", as.character(n_distinct(wehi$gene))), c("__NPROTS__", as.character(sum(unique(wehi$gene) %in% genes$gene))),
-                c("__MADE__", meta$made), c("__PAGEMADE__", as.character(Sys.time()))))
+                c("__NOTHER__", format(params$n_other, big.mark = ",")), c("__MADE__", meta$made), c("__PAGEMADE__", as.character(Sys.time()))))
   methods <- gsub(kv[1], kv[2], methods, fixed = TRUE)
 ui_js <- rd("ui.js"); score_js <- rd("score.js")
 # The interface script must at least parse (V8; it needs a browser to run).
@@ -1289,14 +1185,6 @@ kable(tibble(file = normalizePath(OUT_FILE), MB = round(file.size(OUT_FILE) / 1e
 
 - Per-gene plots only for the detail gene set (Table 1); other genes show scores, the
   score profile and values. The Shiny app has plots for every gene.
-- Proteomics: WEHI's table lists significant proteins only, so most genes sit at the
-  neutral 0.5 and unchanged cannot be told from unmeasured. TP53 vs normal rests on one
-  patient, and the samples are total, not HSC or GMP. A table of all tested proteins can
-  replace the file, but the render stops on it (it checks FDR <= 0.05) until the
-  component is revised.
-- WEHI surface covers only the proteins in that significant-only list; every other gene
-  sits at 0.5, and a No lowers a gene while an unlisted gene is unaffected.
-- These components exist only in this page, not in the Shiny app or script 61.
 - UMAPs show `r format(params$n_sp + params$n_other, big.mark = ",")` cells, so rare
   populations are thinner than in the app.
 - The data is a snapshot: after script 61 or 61.1 change, re-render this report to make a
